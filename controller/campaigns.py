@@ -21,13 +21,13 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from lib import paths
-from controller import campaign_contract as contract, campaign_lifecycle as lifecycle, campaign_planner as planner, campaign_store as store, catalog, events, hardware_class
+from controller import campaign_contract as contract, campaign_lifecycle as lifecycle, campaign_planner as planner, campaign_store as store, catalog, events, gpu_idle, hardware_class
 from controller.campaign_slurm import SlurmAdapter
 from controller.cluster_access import clean_ssh_host, clean_ssh_identity
 
 DEFAULTS = {"ssh_host": "unity", "ssh_identity": "", "account": "", "remote_root": "", "allowed_partitions": ["gpu", "gpu-preempt"],
             "cpu_partitions": ["cpu", "cpu-preempt"], "qos": "normal", "mail_user": "", "poll_seconds": 30, "catalog_max_age_seconds": 3600,
-            "max_active_tasks": 32, "max_active_gpus": 32, "max_new_tasks_per_pass": 4, "admission_budget_seconds": 10, "allow_preemptible": True, "sample_gpu_metrics": True, "retry_backoff_seconds": 60, "max_fetch_attempts": 5}
+            "max_active_tasks": 32, "max_active_gpus": 32, "max_new_tasks_per_pass": 4, "admission_budget_seconds": 10, "allow_preemptible": True, "sample_gpu_metrics": True, "gpu_idle_limit_seconds": gpu_idle.DEFAULT_LIMIT_SECONDS, "retry_backoff_seconds": 60, "max_fetch_attempts": 5}
 _thread = None
 _worker = None
 
@@ -78,7 +78,7 @@ def configure(changes):
     for key in ("allowed_partitions", "cpu_partitions"):
         if not isinstance(value[key], list) or not value[key] or not all(isinstance(p, str) and contract.TOKEN.fullmatch(p) for p in value[key]):
             raise contract.CampaignError(f"{key} must contain partition names")
-    for key, minimum, maximum in (("poll_seconds", 15, 3600), ("catalog_max_age_seconds", 60, 86400), ("max_active_tasks", 1, 128), ("max_active_gpus", 1, 128), ("max_new_tasks_per_pass", 1, 128), ("admission_budget_seconds", 1, 300), ("retry_backoff_seconds", 1, 86400), ("max_fetch_attempts", 1, 100)):
+    for key, minimum, maximum in (("poll_seconds", 15, 3600), ("catalog_max_age_seconds", 60, 86400), ("max_active_tasks", 1, 128), ("max_active_gpus", 1, 128), ("max_new_tasks_per_pass", 1, 128), ("admission_budget_seconds", 1, 300), ("retry_backoff_seconds", 1, 86400), ("max_fetch_attempts", 1, 100), ("gpu_idle_limit_seconds", 0, 86400)):
         contract._positive(value[key], key, maximum, minimum)
     for key in ("allow_preemptible", "sample_gpu_metrics"):
         if not isinstance(value[key], bool):
@@ -89,12 +89,13 @@ def configure(changes):
 
 def slurm_adapter(campaign=None, live=None):
     """The Slurm adapter for one campaign now: the campaign's frozen backend (alias,
-    identity, account, remote root) with the current mail policy. Without a
+    identity, account, remote root) with current mail and GPU idle policies. Without a
     campaign: the current backend settings, for the catalog refresh."""
     live = settings() if live is None else live
     if campaign is None:
         return SlurmAdapter(live)
-    return SlurmAdapter({**campaign["spec"]["backend"], "mail_user": live["mail_user"]})
+    return SlurmAdapter({**campaign["spec"]["backend"], "mail_user": live["mail_user"],
+                         "gpu_idle_limit_seconds": live["gpu_idle_limit_seconds"]})
 
 
 def probe(adapter=None):
@@ -203,7 +204,7 @@ def record_controller_artifacts(campaign, task):
     for attempt in [a for a in campaign.get("attempts", []) if a["task_id"] == task["task_id"]] + [task]:
         number = attempt.get("attempt", 0)
         if isinstance(number, int) and 0 < number <= task["attempt"]:
-            names.update((hardware_class.hardware_evidence(number), hardware_class.gpu_samples(number)))
+            names.update((hardware_class.hardware_evidence(number), hardware_class.gpu_samples(number), gpu_idle.evidence(number)))
         if attempt.get("job_name"):
             names.update(attempt["job_name"] + "." + suffix for suffix in ("out", "err"))
     local = store.root(campaign["id"]) / "results" / task["task_id"]
@@ -216,6 +217,8 @@ def record_controller_artifacts(campaign, task):
 def _collect(campaign, task, adapter, successful):
     local = adapter.collect(campaign, task)
     diagnostics = record_controller_artifacts(campaign, task)
+    if not successful and any(receipt["path"] == gpu_idle.evidence(task["attempt"]) for receipt in diagnostics):
+        raise contract.Conflict(gpu_idle.REASON)
     spec = task["spec"]
     hardware_path = local / hardware_class.hardware_evidence(task["attempt"])
     if not hardware_path.is_file():
@@ -276,12 +279,14 @@ def _reconcile(campaign, adapter, clock):
             observation = decision.step.fields["observation"]
             if decision.effect == lifecycle.SALVAGE:
                 # Checkpoints share one task output path. A retry never changes hardware.
+                diagnostics = []
                 try:
                     adapter.collect(campaign, task)
-                    record_controller_artifacts(campaign, task)
+                    diagnostics = record_controller_artifacts(campaign, task)
                 except Exception:
                     pass
-                step = lifecycle.salvaged(task, observation, cancelling=cancelling,
+                idle = any(receipt["path"] == gpu_idle.evidence(task["attempt"]) for receipt in diagnostics)
+                step = lifecycle.salvaged(task, observation, cancelling=cancelling, failure_reason=gpu_idle.REASON if idle else None,
                                           retry_backoff_seconds=backend["retry_backoff_seconds"], now=clock.wall())
             else:
                 try:
@@ -364,8 +369,7 @@ def tick(identity=None, adapter=None, clock=None):
             try:
                 campaign = store.worker_read(campaign_id)  # admission reads no attempt rows
                 backend = campaign["spec"]["backend"]
-                # Mail is current service policy, including for waiting tasks and
-                # retries in campaigns accepted before notifications were enabled.
+                # Mail and GPU idle limits apply to newly submitted attempts.
                 slurm = adapter or slurm_adapter(campaign, controller_limits)
                 states = {t["task_id"]: t["state"] for t in campaign["tasks"]}
                 running = sum(t["state"] in lifecycle.ACTIVE for t in campaign["tasks"])

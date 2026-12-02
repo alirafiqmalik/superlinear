@@ -186,7 +186,8 @@ bash prep.sh
 
 
 @pytest.mark.parametrize("settings,task,placement,expected", [
-    (SETTINGS, GPU_TASK, {"selected_partitions": ["gpu", "gpu-preempt"], "qos": "normal"}, GPU_EXPECTED),
+    ({**SETTINGS, "gpu_idle_limit_seconds": 0}, GPU_TASK,
+     {"selected_partitions": ["gpu", "gpu-preempt"], "qos": "normal"}, GPU_EXPECTED),
     ({**SETTINGS, "mail_user": "ops@example.org"}, CPU_TASK,
      {"selected_partitions": ["cpu"], "qos": "normal"}, CPU_EXPECTED),
 ], ids=["gpu", "cpu"])

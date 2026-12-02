@@ -113,8 +113,10 @@ def observed(task, observation, *, cancelling, max_attempts, now):
     return Decision(fetching, RETRIEVE)
 
 
-def salvaged(task, observation, *, cancelling, retry_backoff_seconds, now):
-    """After best-effort evidence collection: cancellation, or a bounded infrastructure retry."""
+def salvaged(task, observation, *, cancelling, retry_backoff_seconds, now, failure_reason=None):
+    """After best-effort evidence collection: cancellation, idle failure, or a bounded retry."""
+    if failure_reason and not cancelling:
+        return Step(FAILED, {"observation": observation, "error": failure_reason})
     if _ends_in_cancellation(observation, cancelling):
         return Step(CANCELLED, {"observation": observation})
     return Step(WAITING, {"eligible_at": now + _retry_delay(retry_backoff_seconds, task["attempt"]),

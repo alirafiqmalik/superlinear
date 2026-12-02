@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from controller import cluster_access, campaigns, campaign_lifecycle as lifecycle, campaign_store as store, events
+from controller import cluster_access, campaigns, campaign_lifecycle as lifecycle, campaign_store as store, events, gpu_idle
 from controller import catalog as catalog_module
 from controller.campaign_contract import CampaignError, Conflict
 from controller.campaign_slurm import SlurmAdapter, script
@@ -428,6 +428,130 @@ def test_script_quotes_argv_and_uses_exact_gres_with_preflight(setup, tmp_path):
     path = tmp_path / "job.sh"
     path.write_text(text)
     assert subprocess.run(["bash", "-n", str(path)]).returncode == 0
+
+
+@pytest.mark.parametrize("gpu_count, limit, persist, sampler, guard", [
+    (1, 1200, True, True, True),
+    (1, 0, True, True, False),
+    (1, 1200, False, True, True),
+    (1, 0, False, False, False),
+    (0, 1200, True, False, False),
+])
+def test_gpu_idle_script_settings(setup, gpu_count, limit, persist, sampler, guard):
+    spec, _ = setup
+    campaign = campaigns.create(spec)
+    task = campaigns._intent(campaign, campaign["tasks"][0])
+    task["spec"]["resources"]["gpu_count"] = gpu_count
+    settings = {**campaign["spec"]["backend"], "gpu_idle_limit_seconds": limit, "sample_gpu_metrics": persist}
+    text = script(settings, campaign, task, {"selected_partitions": ["test"], "qos": "normal"})
+    assert ('nvidia-smi --id=' in text) == sampler
+    assert ('trap ' in text) == sampler
+    assert (gpu_idle.evidence(task["attempt"]) in text) == guard
+    assert ('gpu-samples-1.csv' in text) == (sampler and persist)
+
+
+@pytest.mark.parametrize("limit", [-1, True, 1.5, 86401])
+def test_gpu_idle_limit_must_be_an_integer_in_range(setup, limit):
+    with pytest.raises(CampaignError, match="gpu_idle_limit_seconds"):
+        campaigns.configure({"gpu_idle_limit_seconds": limit})
+    assert campaigns.settings()["gpu_idle_limit_seconds"] == 1200
+    assert campaigns.configure({"gpu_idle_limit_seconds": 0})["gpu_idle_limit_seconds"] == 0
+
+
+@pytest.mark.parametrize("idle", [True, False])
+def test_generated_gpu_guard_runs_and_stops_descendants(setup, tmp_path, monkeypatch, idle):
+    spec, _ = setup
+    campaign = campaigns.create(spec)
+    task = campaigns._intent(campaign, campaign["tasks"][0])
+    remote = tmp_path / "remote with spaces"
+    base = remote / "campaigns/study"
+    source = base / "source"
+    source.mkdir(parents=True)
+    child_pid = tmp_path / "child.pid"
+    # Verify escalation: the direct child reaps nothing and its descendant ignores TERM.
+    program = """
+import signal, subprocess, sys
+if sys.argv[1] == "idle":
+    child = subprocess.Popen([sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"])
+    with open(sys.argv[2], "w") as f:
+        f.write(str(child.pid))
+    child.wait()
+else:
+    import time
+    time.sleep(1.5)
+    sys.exit(23 if input() == "quoted input" else 24)
+"""
+    task["spec"]["argv"] = ["python3", "-c", program, "idle" if idle else "busy", str(child_pid)]
+    path = tmp_path / "nvidia-smi"
+    path.write_text("""#!/usr/bin/env bash
+if [[ $1 == --query-gpu=* ]]; then
+    echo "0, GPU-test, NVIDIA A100-SXM4-80GB, 81151, 535.0"
+    exit 0
+fi
+echo "$$" > "$HPC_OUTPUT_DIR/sampler.pid"
+while true; do
+    echo "now, 1, GPU-other, 99 %, 10 MiB, 10 W"
+    echo "now, 0, GPU-test, """ + ("0" if idle else "13") + """ %, 40 MiB, 20 W"
+    sleep 0.1
+done
+""")
+    path.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + ":/usr/bin:/bin")
+    settings = {**campaign["spec"]["backend"], "remote_root": str(remote), "gpu_idle_limit_seconds": 1}
+    job = tmp_path / "job.sh"
+    job.write_text(script(settings, campaign, task, {"selected_partitions": ["gpu"], "qos": "normal"}))
+    result = subprocess.run(["bash", str(job)], input="quoted input\n", capture_output=True, text=True, timeout=20)
+    output = base / "outputs/model-a"
+    marker = output / gpu_idle.evidence(1)
+    assert result.returncode == (gpu_idle.EXIT_STATUS if idle else 23), result.stderr
+    assert marker.exists() == idle
+    if idle:
+        record = json.loads(marker.read_text())
+        assert record["reason"] == gpu_idle.REASON
+        assert record["limit_seconds"] == 1
+        assert record["window_end"] - record["window_start"] == pytest.approx(1)
+        assert record["sample_count"] >= len(record["last_samples"]) > 0
+        assert {sample["uuid"] for sample in record["last_samples"]} == {"GPU-test"}
+
+    def running(pid_path):
+        stat = Path("/proc") / pid_path.read_text().strip() / "stat"
+        try:
+            return stat.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except FileNotFoundError:
+            return False
+
+    processes = [output / "sampler.pid"] + ([child_pid] if idle else [])
+    for _ in range(30):
+        if not any(running(pid) for pid in processes):
+            break
+        time.sleep(0.1)
+    assert not any(running(pid) for pid in processes)
+
+
+@pytest.mark.parametrize("state, exit_code", [("FAILED", "87:0"), ("PREEMPTED", "0:15")])
+def test_gpu_idle_evidence_fails_without_retry(setup, state, exit_code):
+    spec, _ = setup
+    campaigns.create(spec)
+
+    class IdleSlurm(FakeSlurm):
+        def collect(self, campaign, task):
+            local = super().collect(campaign, task)
+            (local / gpu_idle.evidence(task["attempt"])).write_text(json.dumps({"reason": gpu_idle.REASON}))
+            return local
+
+    fake = IdleSlurm()
+    campaigns.tick("study", fake)
+    fake.terminal(state)
+    fake.observations[fake.submissions[0][0]]["exit_code"] = exit_code
+    campaigns.tick("study", fake)
+    campaigns.tick("study", fake)
+    saved = store.read("study")
+    task = saved["tasks"][0]
+    assert task["state"] == saved["attempts"][0]["state"] == "failed"
+    assert task["error"] == gpu_idle.REASON
+    assert len(fake.submissions) == 1
+    assert handle(Request("GET", "/api/v1/campaigns/study/artifacts",
+                          query={"task_id": ["model-a"], "path": [gpu_idle.evidence(1)]})).status == 200
 
 
 def test_constraint_gpu_submission_retains_exact_hardware_attestation(setup):
@@ -1394,7 +1518,7 @@ def test_slurm_collect_retrieves_declared_outputs_and_evidence_through_the_local
     output = base / "outputs/model-a"
     (output / "sub").mkdir(parents=True)
     (output / ".controller").mkdir()
-    files = ["results.jsonl", "sub/summary.json", "a[1].txt", "a1.txt", "secret.txt", ".controller/hardware-1.json"]
+    files = ["results.jsonl", "sub/summary.json", "a[1].txt", "a1.txt", "secret.txt", ".controller/hardware-1.json", gpu_idle.evidence(1)]
     for name in files:
         (output / name).write_text(name + "\n")
     (base / "logs").mkdir()
@@ -1404,7 +1528,7 @@ def test_slurm_collect_retrieves_declared_outputs_and_evidence_through_the_local
     adapter = SlurmAdapter({"remote_root": str(remote)}, transport=cluster_access.LocalShell())
     local = adapter.collect({"id": "study"}, task)
     assert sorted(str(p.relative_to(local)) for p in local.rglob("*") if p.is_file()) == [
-        ".controller/hardware-1.json", "a[1].txt", "job-a.out", "results.jsonl", "sub/summary.json",
+        gpu_idle.evidence(1), ".controller/hardware-1.json", "a[1].txt", "job-a.out", "results.jsonl", "sub/summary.json",
     ]
     for name in ["results.jsonl", "sub/summary.json", "a[1].txt", ".controller/hardware-1.json"]:
         assert (local / name).read_bytes() == (output / name).read_bytes()
@@ -1414,10 +1538,11 @@ def test_slurm_collect_retrieves_declared_outputs_and_evidence_through_the_local
 def test_slurm_adapter_provider_freezes_backend_and_takes_current_mail(setup, ssh_tools):
     spec, _ = setup
     campaigns.create(spec)
-    campaigns.configure({"mail_user": "operator@example.edu", "remote_root": "/work/elsewhere"})
+    campaigns.configure({"mail_user": "operator@example.edu", "remote_root": "/work/elsewhere", "gpu_idle_limit_seconds": 0})
     adapter = campaigns.slurm_adapter(store.read("study"))
     assert adapter.settings["remote_root"] == "/work/pi_test/controller"
     assert adapter.settings["mail_user"] == "operator@example.edu"
+    assert adapter.settings["gpu_idle_limit_seconds"] == 0
     assert campaigns.slurm_adapter().settings["remote_root"] == "/work/elsewhere"
     assert isinstance(adapter.transport, cluster_access.Ssh)
     assert adapter.transport.host == "unity"

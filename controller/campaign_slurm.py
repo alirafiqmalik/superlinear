@@ -13,7 +13,7 @@ import shlex
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from controller import campaign_store as store, catalog, cluster_access, hardware_class
+from controller import campaign_store as store, catalog, cluster_access, gpu_idle, hardware_class
 from controller.campaign_contract import CampaignError
 
 
@@ -53,13 +53,29 @@ def script(settings, campaign, task, placement):
            "HPC_EXPECT_GPU_NAME": resources.get("expected_gpu_name", ""), "HPC_EXPECT_GPU_MEMORY_MB": str(resources.get("expected_gpu_memory_mb", ""))}
     lines.extend(f"export {key}={shlex.quote(value)}" for key, value in env.items())
     lines.extend(["cd " + shlex.quote(base + "/source"), "mkdir -p " + shlex.quote(output), "python3 - " + shlex.quote(json.dumps(resources)) + " <<'HPC_PREFLIGHT'", hardware_class.ATTESTATION_PROGRAM, "HPC_PREFLIGHT"])
-    if resources["gpu_count"] and settings.get("sample_gpu_metrics", True):
-        metrics = output + "/" + hardware_class.gpu_samples(task["attempt"])
+    limit = settings.get("gpu_idle_limit_seconds", gpu_idle.DEFAULT_LIMIT_SECONDS) if resources["gpu_count"] else 0
+    if resources["gpu_count"] and (limit or settings.get("sample_gpu_metrics", True)):
         hardware = output + "/" + hardware_class.hardware_evidence(task["attempt"])
-        lines.extend(["HPC_GPU_IDS=$(python3 -c " + shlex.quote("import json,sys;print(','.join(g['uuid'] for g in json.load(open(sys.argv[1]))['gpus']))") + " " + shlex.quote(hardware) + ")",
-                      "nvidia-smi --id=\"${HPC_GPU_IDS}\" --query-gpu=timestamp,index,uuid,utilization.gpu,memory.used,power.draw --format=csv --loop=30 >" + shlex.quote(metrics) + " 2>/dev/null &", "HPC_SAMPLE_PID=$!", "trap 'kill \"${HPC_SAMPLE_PID}\" 2>/dev/null || true' EXIT"])
+        lines.append("HPC_GPU_IDS=$(python3 -c " + shlex.quote("import json,sys;print(','.join(g['uuid'] for g in json.load(open(sys.argv[1]))['gpus']))") + " " + shlex.quote(hardware) + ")")
+        cleanup = 'kill "${HPC_SAMPLE_PID}" 2>/dev/null || true'
+        if settings.get("sample_gpu_metrics", True):
+            metrics = shlex.quote(output + "/" + hardware_class.gpu_samples(task["attempt"]))
+        else:
+            lines.append("HPC_GPU_CSV=$(mktemp)")
+            metrics = '"${HPC_GPU_CSV}"'
+            cleanup += '; rm -f -- "${HPC_GPU_CSV}"'
+        if limit:
+            # The guard can open the file even before the sampler gets scheduled.
+            lines.append(": >" + metrics)
+        lines.extend(['nvidia-smi --id="${HPC_GPU_IDS}" --query-gpu=timestamp,index,uuid,utilization.gpu,memory.used,power.draw --format=csv --loop=30 >' + metrics + ' 2>/dev/null &',
+                      "HPC_SAMPLE_PID=$!", f"trap '{cleanup}' EXIT"])
     argv = [a.replace("{output_dir}", output).replace("{task_id}", task["task_id"]) for a in spec["argv"]]
-    lines.append(shlex.join(argv))
+    if limit:
+        guard = Path(gpu_idle.__file__).read_text()
+        marker = output + "/" + gpu_idle.evidence(task["attempt"])
+        lines.append("python3 -c " + shlex.quote(guard) + f' {limit} "${{HPC_GPU_IDS}}" {metrics} ' + shlex.join([marker, *argv]))
+    else:
+        lines.append(shlex.join(argv))
     return "\n".join(lines) + "\n"
 
 
