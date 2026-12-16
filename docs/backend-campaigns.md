@@ -50,6 +50,30 @@ scripts/hpc-campaign --url http://127.0.0.1:8301 configure backend.json
 scripts/hpc-campaign --url http://127.0.0.1:8301 probe
 ```
 
+### Campaign storage placement
+
+Set `storage_locations` in the backend settings to enable quota-aware placement for new campaigns. List locations in preference order. Keep the quota anchors and campaign roots inside the operator's owned directories.
+
+```json
+{
+  "storage_locations": [
+    {
+      "path": "/work/pi_yourlab_umass_edu/your-user/unity-controller",
+      "quota_anchor": "/work/pi_yourlab_umass_edu/your-user",
+      "quota_pool": "lab-work",
+      "headroom_bytes": 10737418240,
+      "job_io": true
+    }
+  ]
+}
+```
+
+Use one stable `quota_pool` and one `headroom_bytes` value for locations that share a quota. Mark a location with `job_io: false` to exclude it from placement. Unity home is for user initialization files. Choose a job-capable root for campaign data. [Unity storage guide](https://docs.unity.rc.umass.edu/documentation/cluster_specs/storage/#storage-summary-and-mountpoint-table)
+
+Set `storage_bytes` on each new declaration that uses placement. Include the peak temporary upload, extracted bundle, task results, checkpoints, and logs. Acceptance checks available quota, headroom, and active reservations before recording the campaign. Read `spec.backend.remote_root` in the response to see the selected location. The selected root stays part of the accepted campaign across retries and configuration changes.
+
+When no location fits, acceptance reports the capacity problem. Submit the same declaration when space becomes available. A plan checks the declaration and hardware without reserving space or contacting Unity. To use a single fixed location, set `remote_root` and omit `storage_locations`. [Storage placement design](campaign-storage-placement.md)
+
 ### Job email notifications
 
 `mail_user` sets the email recipient for every CPU and GPU job that this backend submits.

@@ -22,10 +22,11 @@ from urllib.parse import urlencode
 
 from lib import paths
 from controller import campaign_contract as contract, campaign_lifecycle as lifecycle, campaign_planner as planner, campaign_store as store, catalog, events, gpu_idle, hardware_class
+from controller import storage_placement
 from controller.campaign_slurm import SlurmAdapter
 from controller.cluster_access import clean_ssh_host, clean_ssh_identity
 
-DEFAULTS = {"ssh_host": "unity", "ssh_identity": "", "account": "", "remote_root": "", "allowed_partitions": ["gpu", "gpu-preempt"],
+DEFAULTS = {"ssh_host": "unity", "ssh_identity": "", "account": "", "remote_root": "", "storage_locations": [], "allowed_partitions": ["gpu", "gpu-preempt"],
             "cpu_partitions": ["cpu", "cpu-preempt"], "qos": "normal", "mail_user": "", "poll_seconds": 30, "catalog_max_age_seconds": 3600,
             "max_active_tasks": 32, "max_active_gpus": 32, "max_new_tasks_per_pass": 4, "admission_budget_seconds": 10, "allow_preemptible": True, "sample_gpu_metrics": True, "gpu_idle_limit_seconds": gpu_idle.DEFAULT_LIMIT_SECONDS, "retry_backoff_seconds": 60, "max_fetch_attempts": 5}
 _thread = None
@@ -75,6 +76,7 @@ def configure(changes):
     root = value["remote_root"]
     if root and (not isinstance(root, str) or not re.fullmatch(r"/[A-Za-z0-9_./-]+", root) or ".." in Path(root).parts or root == "/"):
         raise contract.CampaignError("remote_root must be an absolute directory without whitespace or parent traversal")
+    storage_placement.parse_locations(value["storage_locations"])
     for key in ("allowed_partitions", "cpu_partitions"):
         if not isinstance(value[key], list) or not value[key] or not all(isinstance(p, str) and contract.TOKEN.fullmatch(p) for p in value[key]):
             raise contract.CampaignError(f"{key} must contain partition names")
@@ -119,15 +121,12 @@ def lock():
 
 
 def create(raw):
-    specification = contract.validate(raw)
+    specification = contract.validate(raw, check_storage=False)
     bundle = contract.inventory(specification["bundle"])
     if specification["bundle"].get("sha256") and specification["bundle"]["sha256"] != bundle["sha256"]:
         raise contract.Conflict("bundle digest does not match declaration")
     request_hash = contract.digest({"spec": specification, "source_sha256": bundle["sha256"]})
     identity = specification["campaign_id"]
-    backend = settings()
-    if not backend["account"] or not backend["remote_root"]:
-        raise contract.CampaignError("configure controller backend account and remote_root before accepting campaigns")
     # An accepted declaration is immutable. Identical HTTP retries can read it
     # without waiting for a worker's bounded remote source-staging operation.
     try:
@@ -149,6 +148,19 @@ def create(raw):
             conflict = hardware_class.conflicting_class(hardware, locked)
             if conflict is not None:
                 raise contract.Conflict(f"model_class {conflict} is locked to different hardware; use an explicit new scientific regime")
+            backend = settings()
+            locations = storage_placement.parse_locations(backend.pop("storage_locations"))
+            if not backend["account"]:
+                raise contract.CampaignError("configure controller backend account before accepting campaigns")
+            budget = contract.validate_storage_bytes(specification)
+            if locations:
+                if budget is None or budget < bundle["size_bytes"]:
+                    raise contract.CampaignError(f"storage_bytes must be declared and cover the {bundle['size_bytes']}-byte bundle")
+                location = storage_placement.select(locations, budget, store.storage_reservations(),
+                                                    slurm_adapter(live=backend).command)
+                backend.update(remote_root=location.path, quota_anchor=location.quota_anchor, quota_pool=location.quota_pool)
+            elif not backend["remote_root"]:
+                raise contract.CampaignError("configure controller backend remote_root or storage_locations before accepting campaigns")
             directory = store.root(identity)
             directory.mkdir(parents=True, exist_ok=True)
             contract.snapshot(specification["bundle"], bundle, directory / "bundle.tar.gz")

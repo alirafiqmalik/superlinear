@@ -32,6 +32,7 @@ Do not add project-side dispatchers; projects talk to the controller through the
 | Rule | Enforcement |
 | --- | --- |
 | Discard each temporary source upload before publishing the snapshot. | `SlurmAdapter.stage` removes the archive before publication. `tests/test_campaign_source_cache.py` checks successful staging, failed extraction, and retry after a lost reply. |
+| Count one reservation per unfinished campaign against its shared quota pool. | Acceptance selects storage under `campaigns.lock` and records the reservation with the campaign. `tests/test_storage_placement.py` checks aliases, concurrent acceptance, retries, and terminal release. |
 
 ## Agent skills
 

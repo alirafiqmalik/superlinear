@@ -197,6 +197,22 @@ def identities_excluding(states):
         )]
 
 
+def storage_reservations():
+    states = tuple(sorted(lifecycle.CAMPAIGN_TERMINAL))
+    placeholders = ",".join("?" for _ in states)
+    with _read() as con:
+        rows = con.execute(f"""
+            SELECT json_extract(spec, '$.backend.quota_pool') AS pool,
+                   json_extract(spec, '$.storage_bytes') AS budget
+              FROM campaigns
+             WHERE state NOT IN ({placeholders}) AND pool IS NOT NULL
+            """, states)
+        reserved = {}
+        for pool, budget in rows:
+            reserved[pool] = reserved.get(pool, 0) + budget
+        return reserved
+
+
 def tasks_in_states(states):
     """Read capacity evidence without decoding campaign bundles or results. Each task row also
     carries "campaign_backend": its campaign's frozen backend settings, read once per campaign."""

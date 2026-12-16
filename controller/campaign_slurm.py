@@ -13,7 +13,7 @@ import shlex
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from controller import campaign_store as store, catalog, cluster_access, gpu_idle, hardware_class
+from controller import campaign_store as store, catalog, cluster_access, gpu_idle, hardware_class, storage_placement
 from controller.campaign_contract import CampaignError
 
 
@@ -96,6 +96,8 @@ class SlurmAdapter:
 
     def stage(self, campaign):
         base = remote_root(self.settings, campaign)
+        anchor = self.settings.get("quota_anchor")
+        check_root = storage_placement.quota_probe(anchor, self.settings["remote_root"]) + " >/dev/null; " if anchor else ""
         manifest_sha = campaign.get("spec", {}).get("bundle_manifest", {}).get("sha256", "")
         if not re.fullmatch(r"[a-f0-9]{64}", manifest_sha):
             raise RuntimeError("source cache requires the frozen bundle manifest digest")
@@ -128,14 +130,14 @@ class SlurmAdapter:
         locked = "exec 9>" + quote(cache_parent + "/locks/" + manifest_sha + ".lock") + "; flock 9;\n"
         directories = [base + "/" + name for name in ("jobs", "logs", "receipts", "outputs")]
         directories += [cache_parent, cache_parent + "/locks"]
-        initial = "set -e; umask 077; mkdir -p " + " ".join(quote(path) for path in directories)
+        initial = "set -e; umask 077; " + check_root + "mkdir -p " + " ".join(quote(path) for path in directories)
         result = self.command(initial + ";\n" + locked + ready + "\necho HPC_SOURCE_NEEDS_UPLOAD", timeout=600)
         if result.returncode:
             raise RuntimeError("remote source cache readiness failed: " + result.stderr[-1500:])
         lines = result.stdout.splitlines()
         if "HPC_SOURCE_NEEDS_UPLOAD" in lines:
             extract = "\n".join([
-                "set -e; umask 077; " + locked + ready,
+                "set -e; umask 077; " + check_root + locked + ready,
                 "HPC_STAGE_DIR=$(mktemp -d " + quote(cache_parent + "/.stage-" + manifest_sha + ".XXXXXX") + ")",
                 "trap 'chmod -R u+w -- \"${HPC_STAGE_DIR}\" || true; rm -rf -- \"${HPC_STAGE_DIR}\"' EXIT",
                 "trap 'exit 129' HUP", "trap 'exit 130' INT", "trap 'exit 143' TERM",

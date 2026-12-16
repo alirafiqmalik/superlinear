@@ -90,11 +90,19 @@ def expand_nodes(expression):
     return result
 
 
-def validate(raw):
+def validate_storage_bytes(value):
+    if "storage_bytes" in value:
+        return _positive(value["storage_bytes"], "storage_bytes", 2**63 - 1)
+    return None
+
+
+def validate(raw, *, check_storage=True):
     if not isinstance(raw, dict) or type(raw.get("schema_version")) is not int or raw["schema_version"] != 1:
         raise CampaignError("campaign schema_version must be 1")
     value = json.loads(json.dumps(raw))
     safe_id(value.get("campaign_id"), "campaign_id")
+    if check_storage:
+        validate_storage_bytes(value)
     bundle = value.get("bundle")
     if not isinstance(bundle, dict) or not isinstance(bundle.get("path"), str) or not bundle["path"].strip():
         raise CampaignError("bundle.path must name a local source directory")
