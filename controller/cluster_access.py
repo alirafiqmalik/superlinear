@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Protocol, Sequence
+from typing import BinaryIO, Protocol, Sequence
 
 #: Every unattended ssh: never prompt, bound the connect, notice a dead link.
 SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3")
@@ -31,9 +31,14 @@ TRANSFER_WAIT_S = 300
 
 class Transport(Protocol):
     """What the Slurm protocol and the Cluster session need from the cluster."""
-    def run(self, command: str, *, timeout: float, input: str | None = None) -> subprocess.CompletedProcess: ...
+    def run(self, command: str, *, timeout: float, input: str | BinaryIO | None = None) -> subprocess.CompletedProcess: ...
     def run_script(self, script: str, *, timeout: int) -> subprocess.CompletedProcess: ...
     def transfer(self, local, remote: str, *, pull: bool = False, include: Sequence[str] = ()) -> subprocess.CompletedProcess: ...
+
+
+def _run_command(argv, *, input, timeout, env):
+    stdin = {"input": input} if isinstance(input, str) else {"stdin": input}
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env, **stdin)
 
 
 def _ssh_words(identity: str, options=SSH_OPTIONS, *, identity_first: bool = True) -> list[str]:
@@ -391,8 +396,8 @@ class Ssh:
         return self._env
 
     def run(self, command, *, timeout, input=None):
-        return subprocess.run([*_ssh_words(self.identity, identity_first=False), self.host, command],
-                              input=input, capture_output=True, text=True, timeout=timeout, env=self._agent())
+        return _run_command([*_ssh_words(self.identity, identity_first=False), self.host, command],
+                            input=input, timeout=timeout, env=self._agent())
 
     def run_script(self, script, *, timeout):
         return subprocess.run(["timeout", "--foreground", str(int(timeout)), *_ssh_words(self.identity), self.host, "bash", "-s"],
@@ -417,7 +422,7 @@ class LocalShell:
         return {**os.environ, "PATH": os.pathsep.join([*self.path, os.environ.get("PATH", "")])}
 
     def run(self, command, *, timeout, input=None):
-        return subprocess.run(["bash", "-c", command], input=input, capture_output=True, text=True, timeout=timeout, env=self._env())
+        return _run_command(["bash", "-c", command], input=input, timeout=timeout, env=self._env())
 
     def run_script(self, script, *, timeout):
         return subprocess.run(["timeout", "--foreground", str(int(timeout)), "bash", "-s"], input=script, capture_output=True, text=True, env=self._env())

@@ -134,18 +134,22 @@ class SlurmAdapter:
             raise RuntimeError("remote source cache readiness failed: " + result.stderr[-1500:])
         lines = result.stdout.splitlines()
         if "HPC_SOURCE_NEEDS_UPLOAD" in lines:
-            self.transfer(archive, base + "/bundle.tar.gz")
             extract = "\n".join([
                 "set -e; umask 077; " + locked + ready,
-                "cd " + quote(base), "printf '%s  bundle.tar.gz\\n' " + sha_word + " | sha256sum -c -",
                 "HPC_STAGE_DIR=$(mktemp -d " + quote(cache_parent + "/.stage-" + manifest_sha + ".XXXXXX") + ")",
-                "mkdir \"${HPC_STAGE_DIR}/source\"", "tar -xzf bundle.tar.gz -C \"${HPC_STAGE_DIR}/source\"",
+                "trap 'chmod -R u+w -- \"${HPC_STAGE_DIR}\" || true; rm -rf -- \"${HPC_STAGE_DIR}\"' EXIT",
+                "trap 'exit 129' HUP", "trap 'exit 130' INT", "trap 'exit 143' TERM",
+                'HPC_ARCHIVE="${HPC_STAGE_DIR}/bundle.tar.gz"', 'cat >"${HPC_ARCHIVE}"',
+                "printf '%s  %s\\n' " + sha_word + ' "${HPC_ARCHIVE}" | sha256sum -c -',
+                'mkdir "${HPC_STAGE_DIR}/source"', 'tar -xzf "${HPC_ARCHIVE}" -C "${HPC_STAGE_DIR}/source"',
+                'rm -- "${HPC_ARCHIVE}"',
                 "printf '%s\\n' " + manifest_word + " >\"${HPC_STAGE_DIR}/.controller-source-manifest-sha256\"",
                 "printf '%s\\n' " + sha_word + " >\"${HPC_STAGE_DIR}/.bundle-sha256\"",
-                "chmod -R a-w \"${HPC_STAGE_DIR}\"", "mv \"${HPC_STAGE_DIR}\" " + cached,
+                'chmod -R a-w "${HPC_STAGE_DIR}"', 'mv -T -- "${HPC_STAGE_DIR}" ' + cached, "trap - EXIT",
                 publish, "echo HPC_SOURCE_CACHE_CREATED",
             ])
-            result = self.command(extract, timeout=600)
+            with archive.open("rb") as stream:
+                result = self.command(extract, timeout=900, input=stream)
             if result.returncode:
                 raise RuntimeError("remote bundle verification failed: " + result.stderr[-1500:])
             lines = result.stdout.splitlines()

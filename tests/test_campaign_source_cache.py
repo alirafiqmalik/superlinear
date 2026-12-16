@@ -20,17 +20,15 @@ class CountingShell(LocalShell):
         self.lose_activation_reply = False
 
     def run(self, command, *, timeout, input=None):
+        if input is not None:
+            self.transfers += 1
+            if self.barrier:
+                self.barrier.wait(timeout=10)
         result = super().run(command, timeout=timeout, input=input)
         if self.lose_activation_reply and "HPC_SOURCE_CACHE_CREATED" in command and not result.returncode:
             self.lose_activation_reply = False
             return subprocess.CompletedProcess([], 255, result.stdout, "connection lost after activation")
         return result
-
-    def transfer(self, local, remote, *, pull=False, include=()):
-        self.transfers += 1
-        if self.barrier:
-            self.barrier.wait(timeout=10)
-        return super().transfer(local, remote, pull=pull, include=include)
 
 
 def adapter(remote, barrier=None):
@@ -72,6 +70,7 @@ def test_same_manifest_reuses_one_immutable_cache_despite_different_archive_byte
     assert (second / "run.py").read_text() == "print('pinned scientific command')\n"
     assert not (second / "run.py").stat().st_mode & 0o222
     assert access.transport.transfers == 1
+    assert not list(remote.rglob("bundle.tar.gz"))
 
 
 def test_lost_activation_reply_recovers_without_second_transfer_or_source_replacement(bundles):
@@ -84,6 +83,27 @@ def test_lost_activation_reply_recovers_without_second_transfer_or_source_replac
     previous = source.lstat().st_ino
     assert access.stage(campaigns[0])["cache_hit"]
     assert source.lstat().st_ino == previous and access.transport.transfers == 1
+    assert not list(remote.rglob("bundle.tar.gz"))
+
+
+def test_failed_extraction_discards_upload_and_unpublished_source(bundles):
+    campaigns, remote = bundles
+    campaign = campaigns[0]
+    archive = store.root(campaign["id"]) / "bundle.tar.gz"
+    original = archive.read_bytes()
+    archive.write_bytes(original[:len(original) // 2])
+    access = adapter(remote)
+
+    with pytest.raises(RuntimeError, match="remote bundle verification failed"):
+        access.stage(campaign)
+
+    assert not list(remote.rglob("bundle.tar.gz"))
+    assert not list((remote / "source-cache").glob(".stage-*"))
+    source = Path(remote_root(access.settings, campaign)) / "source"
+    assert not source.exists()
+    archive.write_bytes(original)
+    assert not access.stage(campaign)["cache_hit"]
+    assert (source / "run.py").is_file()
 
 
 def test_corrupt_cache_marker_never_activates_or_replaces_source(bundles):
@@ -141,5 +161,6 @@ def test_concurrent_cold_stagers_publish_one_verified_cache(bundles):
     assert sum(receipt["cache_hit"] for receipt in receipts) == 1
     assert receipts[0]["cache_path"] == receipts[1]["cache_path"]
     assert not list((remote / "source-cache").glob(".stage-*"))
+    assert not list(remote.rglob("bundle.tar.gz"))
     for access, campaign in zip(adapters, campaigns):
         assert (Path(remote_root(access.settings, campaign)) / "source/run.py").is_file()

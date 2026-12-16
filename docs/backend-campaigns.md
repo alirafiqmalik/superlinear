@@ -461,8 +461,8 @@ The remote controller reuses source snapshots by their frozen bundle manifest di
 ```
 
 A separate lock protects publication for each digest.
-Cold staging checks the archive digest, extracts into a private partial directory, and removes write permissions.
-It then publishes the cache directory and campaign link atomically.
+Cold staging receives the archive in a private directory, checks its digest, and extracts the source.
+The same remote command discards the upload, removes write permissions, and publishes the cache directory and campaign link atomically.
 Metadata remains outside the source payload.
 Warm staging requires the matching manifest marker and real cache directories.
 Unexpected symlinks or mismatched markers stop staging and preserve existing files.

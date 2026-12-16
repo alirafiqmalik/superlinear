@@ -29,6 +29,10 @@ Do not add project-side dispatchers; projects talk to the controller through the
 - Bump the version in both plugin manifests when shipped code changes. `scripts/release-check` enforces this.
 - Never delete a branch whose name matches `bkup/*`. Create a `bkup/*` branch only when the user explicitly asks.
 
+| Rule | Enforcement |
+| --- | --- |
+| Discard each temporary source upload before publishing the snapshot. | `SlurmAdapter.stage` removes the archive before publication. `tests/test_campaign_source_cache.py` checks successful staging, failed extraction, and retry after a lost reply. |
+
 ## Agent skills
 
 Issues live in this repo's GitHub Issues, driven via the `gh` CLI. See `docs/agents/issue-tracker.md`.
