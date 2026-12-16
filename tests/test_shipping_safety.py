@@ -37,18 +37,16 @@ def _code_files():
 
 
 def _text_files():
-    """Every user-facing file in the plugin.
-
-    The plugin's own `tests/` are excluded: guard tests legitimately name these
-    placeholders inside their assertions, and a token in a test is an assertion
-    about the placeholder, not a placeholder shipped to a user.
-    """
-    for path in PLUGIN_ROOT.rglob("*"):
-        if not path.is_file() or SKIP_PARTS & set(path.parts):
+    result = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=PLUGIN_ROOT, capture_output=True, text=True, check=True,
+    )
+    for name in result.stdout.split("\0"):
+        relative = Path(name)
+        if "tests" in relative.parts or SKIP_PARTS & set(relative.parts) or relative.name in EXCLUDED:
             continue
-        if "tests" in path.parts or path.name in EXCLUDED:
-            continue
-        if path.suffix in {".md", ".sh", ".py", ""}:
+        path = PLUGIN_ROOT / relative
+        if path.is_file() and path.suffix in {".md", ".sh", ".py", ""}:
             yield path
 
 
