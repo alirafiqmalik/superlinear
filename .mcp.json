@@ -8,7 +8,7 @@
         "--with",
         "mcp>=1.0.0,<2",
         "python",
-        "${CLAUDE_PLUGIN_ROOT}/mcp/hpc_server.py"
+        "./mcp/hpc_server.py"
       ]
     }
   }

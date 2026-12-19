@@ -67,3 +67,20 @@ def test_the_two_declarations_agree():
     assert from_json == from_req, (
         f".mcp.json declares {sorted(from_json)} but requirements.txt declares "
         f"{sorted(from_req)} — keep them identical")
+
+
+PLUGIN_JSON = REPO_ROOT / ".claude-plugin" / "plugin.json"
+
+
+def test_plugin_and_project_launch_the_same_server():
+    """The plugin declares its server in plugin.json and the repo root keeps
+    `.mcp.json` for sessions opened here. Claude Code substitutes only the
+    exact `${CLAUDE_PLUGIN_ROOT}` token for a plugin, and leaves it unset for
+    a project config, so each file needs its own script path. Everything
+    else, the mcp pin included, must stay identical."""
+    plugin = json.loads(PLUGIN_JSON.read_text())["mcpServers"]["unity-hpc"]
+    project = json.loads(MCP_JSON.read_text())["mcpServers"]["unity-hpc"]
+    assert plugin["args"][-1] == "${CLAUDE_PLUGIN_ROOT}/mcp/hpc_server.py"
+    assert project["args"][-1] == "./mcp/hpc_server.py"
+    assert plugin["command"] == project["command"]
+    assert plugin["args"][:-1] == project["args"][:-1]
