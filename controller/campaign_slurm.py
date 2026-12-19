@@ -10,10 +10,11 @@ import hashlib
 import json
 import re
 import shlex
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from controller import campaign_store as store, catalog, cluster_access, gpu_idle, hardware_class, storage_placement
+from controller import bundle_storage, campaign_store as store, catalog, cluster_access, gpu_idle, hardware_class, storage_placement
 from controller.campaign_contract import CampaignError
 
 
@@ -104,12 +105,18 @@ class SlurmAdapter:
         cache_parent = self.settings["remote_root"].rstrip("/") + "/source-cache"
         cache = cache_parent + "/" + manifest_sha
         cache_source = cache + "/source"
-        archive = store.root(campaign["id"]) / "bundle.tar.gz"
-        with archive.open("rb") as stream:
-            sha = hashlib.file_digest(stream, "sha256").hexdigest()
+        legacy_archive = store.root(campaign["id"]) / "bundle.tar.gz"
+        reference = store.bundle_reference(campaign["id"])
+        if reference is None:
+            with legacy_archive.open("rb") as stream:
+                legacy_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+        else:
+            if reference["digest"] != manifest_sha:
+                raise RuntimeError("campaign bundle reference differs from its declaration")
+            legacy_sha = reference["legacy_archive_sha"] or ""
         quote = shlex.quote
         link, cached, source, marker = quote(base + "/source"), quote(cache), quote(cache_source), quote(cache + "/.controller-source-manifest-sha256")
-        legacy_marker, manifest_word, sha_word = quote(base + "/source/.bundle-sha256"), quote(manifest_sha), quote(sha)
+        legacy_marker, manifest_word, legacy_word = quote(base + "/source/.bundle-sha256"), quote(manifest_sha), quote(legacy_sha)
         # The cache is intact when each path has its type, is not a symlink, and the marker names the frozen manifest.
         checks = (("-d", cached), ("-d", source), ("-f", marker))
         intact = " && ".join(f"test {kind} {path} && ! test -L {path}" for kind, path in checks) + f" && test \"$(cat {marker})\" = {manifest_word}"
@@ -118,7 +125,7 @@ class SlurmAdapter:
         ready = "\n".join([
             f"if test -e {link} || test -L {link}; then",
             f"  if test -L {link} && test \"$(readlink {link})\" = {source} && {intact}; then echo HPC_SOURCE_CACHE_HIT; exit 0; fi",
-            f"  if ! test -L {link} && test -f {legacy_marker} && ! test -L {legacy_marker} && test \"$(cat {legacy_marker})\" = {sha_word}; then echo HPC_SOURCE_LEGACY_READY; exit 0; fi",
+            f"  if test -n {legacy_word} && ! test -L {link} && test -f {legacy_marker} && ! test -L {legacy_marker} && test \"$(cat {legacy_marker})\" = {legacy_word}; then echo HPC_SOURCE_LEGACY_READY; exit 0; fi",
             "  echo 'existing campaign source differs from its frozen snapshot; preserved' >&2; exit 1",
             "fi",
             f"if test -e {cached} || test -L {cached}; then",
@@ -136,22 +143,30 @@ class SlurmAdapter:
             raise RuntimeError("remote source cache readiness failed: " + result.stderr[-1500:])
         lines = result.stdout.splitlines()
         if "HPC_SOURCE_NEEDS_UPLOAD" in lines:
-            extract = "\n".join([
-                "set -e; umask 077; " + check_root + locked + ready,
-                "HPC_STAGE_DIR=$(mktemp -d " + quote(cache_parent + "/.stage-" + manifest_sha + ".XXXXXX") + ")",
-                "trap 'chmod -R u+w -- \"${HPC_STAGE_DIR}\" || true; rm -rf -- \"${HPC_STAGE_DIR}\"' EXIT",
-                "trap 'exit 129' HUP", "trap 'exit 130' INT", "trap 'exit 143' TERM",
-                'HPC_ARCHIVE="${HPC_STAGE_DIR}/bundle.tar.gz"', 'cat >"${HPC_ARCHIVE}"',
-                "printf '%s  %s\\n' " + sha_word + ' "${HPC_ARCHIVE}" | sha256sum -c -',
-                'mkdir "${HPC_STAGE_DIR}/source"', 'tar -xzf "${HPC_ARCHIVE}" -C "${HPC_STAGE_DIR}/source"',
-                'rm -- "${HPC_ARCHIVE}"',
-                "printf '%s\\n' " + manifest_word + " >\"${HPC_STAGE_DIR}/.controller-source-manifest-sha256\"",
-                "printf '%s\\n' " + sha_word + " >\"${HPC_STAGE_DIR}/.bundle-sha256\"",
-                'chmod -R a-w "${HPC_STAGE_DIR}"', 'mv -T -- "${HPC_STAGE_DIR}" ' + cached, "trap - EXIT",
-                publish, "echo HPC_SOURCE_CACHE_CREATED",
-            ])
-            with archive.open("rb") as stream:
-                result = self.command(extract, timeout=900, input=stream)
+            local = (bundle_storage.staging_archive(store.bundle_files(manifest_sha))
+                     if reference else nullcontext(legacy_archive))
+            with local as archive:
+                if reference:
+                    with archive.open("rb") as stream:
+                        sha_word = quote(hashlib.file_digest(stream, "sha256").hexdigest())
+                else:
+                    sha_word = legacy_word
+                extract = "\n".join([
+                    "set -e; umask 077; " + check_root + locked + ready,
+                    "HPC_STAGE_DIR=$(mktemp -d " + quote(cache_parent + "/.stage-" + manifest_sha + ".XXXXXX") + ")",
+                    "trap 'chmod -R u+w -- \"${HPC_STAGE_DIR}\" || true; rm -rf -- \"${HPC_STAGE_DIR}\"' EXIT",
+                    "trap 'exit 129' HUP", "trap 'exit 130' INT", "trap 'exit 143' TERM",
+                    'HPC_ARCHIVE="${HPC_STAGE_DIR}/bundle.tar.gz"', 'cat >"${HPC_ARCHIVE}"',
+                    "printf '%s  %s\\n' " + sha_word + ' "${HPC_ARCHIVE}" | sha256sum -c -',
+                    'mkdir "${HPC_STAGE_DIR}/source"', 'tar -xzf "${HPC_ARCHIVE}" -C "${HPC_STAGE_DIR}/source"',
+                    'rm -- "${HPC_ARCHIVE}"',
+                    "printf '%s\\n' " + manifest_word + " >\"${HPC_STAGE_DIR}/.controller-source-manifest-sha256\"",
+                    "printf '%s\\n' " + sha_word + " >\"${HPC_STAGE_DIR}/.bundle-sha256\"",
+                    'chmod -R a-w "${HPC_STAGE_DIR}"', 'mv -T -- "${HPC_STAGE_DIR}" ' + cached, "trap - EXIT",
+                    publish, "echo HPC_SOURCE_CACHE_CREATED",
+                ])
+                with archive.open("rb") as stream:
+                    result = self.command(extract, timeout=900, input=stream)
             if result.returncode:
                 raise RuntimeError("remote bundle verification failed: " + result.stderr[-1500:])
             lines = result.stdout.splitlines()

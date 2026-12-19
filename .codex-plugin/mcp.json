@@ -1,16 +1,8 @@
 {
   "mcpServers": {
     "unity-hpc": {
-      "command": "uv",
-      "args": [
-        "run",
-        "--quiet",
-        "--with",
-        "mcp>=1.0.0,<2",
-        "python",
-        "./mcp/hpc_server.py"
-      ],
-      "cwd": "."
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:8300/mcp"
     }
   }
 }

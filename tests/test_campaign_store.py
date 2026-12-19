@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from controller import campaigns, campaign_contract, campaign_lifecycle as lifecycle, campaign_store as store
+from controller import bundle_storage, campaigns, campaign_contract, campaign_lifecycle as lifecycle, campaign_store as store
 from controller.campaign_contract import Conflict
 from controller.http import Request, handle
 
@@ -60,7 +60,7 @@ def test_schema_one_journal_migrates_as_before(tmp_data_dir, tmp_path, monkeypat
     assert migrated["tasks"][0]["artifacts"]["complete"]
     connection = sqlite3.connect(copied)
     try:
-        assert connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == "2"
+        assert connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == "3"
     finally:
         connection.close()
 
@@ -176,81 +176,20 @@ def test_download_read_returns_one_tasks_paths_from_a_snapshot(tmp_data_dir):
         store.downloadable("../study", "a")
 
 
-def test_long_listing_does_not_fail_concurrent_reads_or_writes(tmp_data_dir, monkeypatch):
+def test_concurrent_listings_do_not_decode_declarations(tmp_data_dir, monkeypatch):
     _one_campaign()
-    started, release = threading.Event(), threading.Event()
-    decode_lock = threading.Lock()
-    original = store._decode
+    barrier = threading.Barrier(2)
 
-    def decode(row):
-        with decode_lock:
-            first = not started.is_set()
-            if first:
-                started.set()
-        if first:
-            assert release.wait(10)
-        return original(row)
-
-    monkeypatch.setattr(store, "_decode", decode)
-    listing = _start(store.listing)
-    try:
-        assert started.wait(5)
-
-        def concurrent_operations():
-            before = store.read("study")
-            store.record_transition("study", "a", "waiting", error="probe")
-            store.record_campaign_error("study", "reconcile", "probe")
-            return before, store.read("study")
-
-        before, after = _joined(_start(concurrent_operations))
-        assert before["error"] is None
-        assert after["error"] == "reconcile: probe"
-        assert after["tasks"][0]["error"] == "probe"
-    finally:
-        release.set()
-        listing[0].join(5)
-    assert _joined(listing)[0]["error"] is None
-
-
-def test_listings_are_serialized_to_limit_peak_memory(tmp_data_dir, monkeypatch):
-    _one_campaign()
-    first_decoding, second_started, second_decoding, release = (
-        threading.Event() for _ in range(4)
-    )
-    decode_lock = threading.Lock()
-    original = store._decode
-
-    def decode(row):
-        with decode_lock:
-            first = not first_decoding.is_set()
-            if first:
-                first_decoding.set()
-            else:
-                second_decoding.set()
-        if first:
-            assert release.wait(10)
-        return original(row)
-
-    def second_listing():
-        second_started.set()
+    def listing():
+        barrier.wait(5)
         return store.listing()
 
-    monkeypatch.setattr(store, "_decode", decode)
-    first = _start(store.listing)
-    second = None
-    try:
-        assert first_decoding.wait(5)
-        second = _start(second_listing)
-        assert second_started.wait(5)
-        assert not second_decoding.wait(0.2)
-        assert second[0].is_alive()
-    finally:
-        release.set()
-        first[0].join(5)
-        if second is not None:
-            second[0].join(5)
-    assert _joined(first) == _joined(second)
-    assert second_decoding.is_set()
+    def forbidden(*args):
+        pytest.fail("a campaign listing decoded a declaration")
+
+    monkeypatch.setattr(store, "_decode", forbidden)
+    pages = [_start(listing) for _ in range(2)]
+    assert [_joined(page)[0]["id"] for page in pages] == ["study", "study"]
 
 
 def test_schema_setup_runs_once_per_process_and_path(tmp_data_dir, tmp_path, monkeypatch):
@@ -308,7 +247,7 @@ def test_new_data_directory_gets_the_current_schema(tmp_path, monkeypatch):
     connection = sqlite3.connect(_db(fresh))
     try:
         assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-        assert connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == "2"
+        assert connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == "3"
         assert "observation" in {row[1] for row in connection.execute("PRAGMA table_info(attempts)")}
     finally:
         connection.close()
@@ -323,13 +262,14 @@ def test_unsupported_schema_version_is_refused_on_every_use(tmp_path, monkeypatc
     try:
         with connection:
             connection.execute("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT)")
-            connection.execute("INSERT INTO meta VALUES('schema_version','3')")
+            connection.execute("INSERT INTO meta VALUES('schema_version','4')")
         monkeypatch.setenv("UNITY_HPC_DATA", str(future))
         for _ in range(2):
             with pytest.raises(Conflict, match="unsupported campaigns database schema"):
                 store.listing()
         assert handle(Request("GET", "/api/v1/campaigns")).status == 409
-        assert connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == "3"
+        assert connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == "4"
+        assert connection.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == [("meta",)]
     finally:
         connection.close()
 
@@ -420,11 +360,11 @@ def test_transition_does_not_decode_the_task_declaration(tmp_data_dir):
         ("waiting", {"eligible_at": 60, "error": "x"})]
 
 
-def test_acceptance_compresses_without_holding_the_write_lock(accepting, tmp_data_dir, monkeypatch):
-    original = campaign_contract.snapshot
+def test_acceptance_publishes_without_holding_the_write_lock(accepting, tmp_data_dir, monkeypatch):
+    original = bundle_storage.publish
     probes = []
 
-    def snapshot(*args, **kwargs):
+    def publish(*args, **kwargs):
         connection = sqlite3.connect(_db(tmp_data_dir), timeout=0.1, isolation_level=None)
         try:
             connection.execute("BEGIN IMMEDIATE")
@@ -434,7 +374,7 @@ def test_acceptance_compresses_without_holding_the_write_lock(accepting, tmp_dat
             connection.close()
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(campaign_contract, "snapshot", snapshot)
+    monkeypatch.setattr(bundle_storage, "publish", publish)
     assert campaigns.create(accepting("study"))["id"] == "study"
     assert probes == [True]
 

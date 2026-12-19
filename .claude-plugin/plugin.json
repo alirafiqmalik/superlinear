@@ -1,6 +1,6 @@
 {
   "name": "unity-hpc",
-  "version": "0.19.14",
+  "version": "0.21.0",
   "description": "Headless Unity HPC campaigns: portable experiment bundles, fixed hardware classes, durable scheduling and incremental results.",
   "author": {
     "name": "Ali Hamza Malik"
@@ -18,15 +18,8 @@
   "repository": "https://github.com/alirafiqmalik/unity-hpc-controller",
   "mcpServers": {
     "unity-hpc": {
-      "command": "uv",
-      "args": [
-        "run",
-        "--quiet",
-        "--with",
-        "mcp>=1.0.0,<2",
-        "python",
-        "${CLAUDE_PLUGIN_ROOT}/mcp/hpc_server.py"
-      ]
+      "type": "http",
+      "url": "http://127.0.0.1:8300/mcp"
     }
   }
 }

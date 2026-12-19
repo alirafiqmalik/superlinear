@@ -204,11 +204,13 @@ def inventory(bundle):
             if path.is_symlink():
                 raise CampaignError(f"bundle symlinks are unsupported: {path.relative_to(root)}")
             if path.is_file():
-                data = path.read_bytes()
-                size += len(data)
-                if size > MAX_BUNDLE_BYTES:
-                    raise CampaignError("bundle exceeds 256 MiB; exclude model caches and large results")
-                files.append({"path": str(path.relative_to(root)), "sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "mode": path.stat().st_mode & 0o777})
+                with path.open("rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    size += info.st_size
+                    if size > MAX_BUNDLE_BYTES:
+                        raise CampaignError("bundle exceeds 256 MiB; exclude model caches and large results")
+                    sha = hashlib.file_digest(stream, "sha256").hexdigest()
+                files.append({"path": str(path.relative_to(root)), "sha256": sha, "size": info.st_size, "mode": info.st_mode & 0o777})
     if not files:
         raise CampaignError("bundle has no files after exclusions")
     return {"sha256": digest(files), "files": files, "size_bytes": size, "exclusions": list(exclusions)}

@@ -16,12 +16,14 @@ use the declared exact type, name, and memory. Other GPU requests retain typed G
 Start the controller from this checkout:
 
 ```bash
-scripts/hpc-controller --fg --no-tailscale --port 8301
+scripts/hpc-controller --fg --no-tailscale
 ```
 
 The default mode requires Python, SSH, rsync, and access to the configured cluster.
 It has no dashboard and no project registration.
 
+The controller listens on `127.0.0.1:8300`, and serves the agent tools at `http://127.0.0.1:8300/mcp`.
+Keep that default: the plugin manifests name it, so every agent reaches the same server without configuration.
 `UNITY_CONTROLLER` sets the HTTP client address when `--url` is absent.
 The CLI also accepts the older `UNITY_CONTROLLER_URL` value as a fallback.
 The controller resolves its data directory from `UNITY_HPC_DATA`.
@@ -46,8 +48,8 @@ Create a controller settings file:
 Configure the backend, then collect its live catalog:
 
 ```bash
-scripts/hpc-campaign --url http://127.0.0.1:8301 configure backend.json
-scripts/hpc-campaign --url http://127.0.0.1:8301 probe
+scripts/hpc-campaign configure backend.json
+scripts/hpc-campaign probe
 ```
 
 ### Campaign storage placement
@@ -103,11 +105,20 @@ Install a named user service to keep this deployment separate from other control
 
 ```bash
 UNITY_HPC_DATA=/absolute/controller-data scripts/hpc-controller \
-  --install-user-service --service-name unity-hpc-backend-refinement \
-  --port 8301 --no-tailscale
+  --install-user-service --service-name unity-hpc-backend-refinement --no-tailscale
 systemctl --user daemon-reload
 systemctl --user enable --now unity-hpc-backend-refinement
 ```
+
+Deploy a checkout to that unit with one command:
+
+```bash
+scripts/hpc-deploy unity-hpc-backend-refinement
+```
+
+It copies the checkout with rsync into a new folder under `~/.local/share/unity-hpc-releases/`, points `current` at it, sets the unit's `WorkingDirectory` to `current` in one drop-in (`release.conf`), restarts the unit, and waits for `/api/v1/health`.
+The previous release stays; to roll back, point `current` at it and restart.
+Do not add a drop-in per release: one later drop-in silently overrides the others.
 
 Stop an existing foreground or background instance on that port before starting the unit.
 The installer preserves the selected data directory, host, port, and Tailscale setting.
@@ -130,7 +141,7 @@ systemctl --user restart unity-hpc-backend-refinement
 
 The enabled user unit starts with the user's systemd session.
 Starting it before login requires user lingering, configured by the machine administrator.
-The refinement service is active and enabled on port 8301, with user lingering enabled.
+The refinement service is active and enabled on port 8300, with user lingering enabled.
 Its migration preserved all 17 then-submitted job identities and attempt numbers.
 The journal, immutable bundles, and artifact receipts remain under the selected data directory.
 When you update the controller source, keep that directory.
@@ -140,6 +151,40 @@ The controller refreshes it at the first scheduling pass with work after a start
 An absent, unreadable, or stale catalog blocks new submissions. Stale means that its observation time is older than `catalog_max_age_seconds` (default 3600 seconds).
 A failed or stale catalog does not stop accepted-job reconciliation or result retrieval.
 Each scheduling pass reads the catalog at most once, at its first placement, and checks all its tasks against that copy; a refresh after that read applies from the next pass.
+
+## Storage index
+
+Set `storage_index` in the backend settings to measure the owned roots:
+
+```json
+{
+  "storage_index": {
+    "roots": ["/work/pi_yourlab_umass_edu/<user>"],
+    "quota_path": "/work/pi_yourlab_umass_edu",
+    "headroom_bytes": 161061273600,
+    "classes": {
+      "/work/pi_yourlab_umass_edu/<user>/project-runtime": "runtime",
+      "/work/pi_yourlab_umass_edu/<user>/hf-cache": "model-cache"
+    }
+  }
+}
+```
+
+List only directories you own. The scan never reads other users' folders: their use is the quota's used bytes minus the owned roots.
+Other keys: `growth_limit_bytes` (warn when owned roots grow more in one day, default 50 GiB), `scan_hours` (default 24), `depth` (index rows below each root, default 3), `threads` (default 16), `reclaim_grace_hours` (default 48), and `auto_reclaim` (default `false`).
+The controller's remote root is always class `controller`. An item that no class names is `unclaimed`.
+
+The controller reads the quota with one `df` every 30 minutes. When the last scan is `scan_hours` old, it writes the scanner to `<remote_root>/storage-index/`, starts it detached on the login node with `nice`, and pulls the compressed result when it ends.
+A scan of 3.2 million directories took 13.5 minutes with 32 threads; serial `du` did not finish in 25 minutes.
+
+| Route | Answer |
+|---|---|
+| `GET /api/v1/storage` | Quota, owned and other users' bytes, classes, largest items, growth since the scan about a week before, removable bytes, warnings, and a `summary` text |
+| `GET /api/v1/storage?path=<folder>` | The indexed children of one folder |
+| `POST /api/v1/storage/scan` | Start a scan now (202) |
+| `POST /api/v1/storage/reclaim` | `{"apply": false}` lists unused source snapshots; `{"apply": true}` starts their removal (202) |
+
+`scripts/hpc-storage` prints the same answers. `unity_doctor` and the `storage-warning` event report free space under `headroom_bytes`, fast growth, and an index older than three scan periods.
 
 ## Collect historical telemetry
 
@@ -183,8 +228,9 @@ Call `POST /api/v1/telemetry/script` with `{"mode":"once"}` for the first collec
 This runs one bounded sample, pulls the files, and updates local summaries under one local sync lock.
 Read `GET /api/v1/telemetry` until `last_run.status` reports `ok`.
 
-Then enable `schedule_enabled` through the settings route.
-The controller schedules one collection every 15 minutes while its service runs.
+Enable `schedule_enabled` through the settings route if you need periodic cluster-wide snapshots.
+With the example interval, the controller schedules one collection every 15 minutes.
+Leave the schedule off if you only need the project usage report.
 The remote shell closes after 22.5 idle minutes.
 No resident collector runs on the login node.
 
@@ -206,6 +252,40 @@ Join accounting records to campaign attempts by `job_id` for experiment attribut
 The controller journal records that mapping before result transfer.
 Opaque Slurm job names do not encode dataset or model metadata.
 The frozen experiment manifest provides those scientific details.
+
+## Review GPU job usage
+
+Run `hpc-campaign usage /path/to/project` with the absolute `bundle.path` recorded in the campaign.
+Agents can call `unity_project_usage` with the same `project_path`.
+Use the [`get-feedback` skill](../skills/get-feedback/SKILL.md) to trace measurements to tasks and tune the project configuration for the next declaration.
+The controller reads attempts across campaigns and retries for that path.
+It queries Slurm in batches for their recorded job IDs and checks job identity before joining step measurements.
+The report creates no telemetry archive writes.
+Jobs submitted outside the controller have no journal entry that identifies their local project path.
+
+The default window is 14 days. Use `--days` for a window from 1 to 90 days.
+The controller selects attempts by their recorded job end time, or by attempt creation time when it has no recorded end.
+Use `next_offset` to read the next page.
+Each page summarizes finished GPU jobs and gives the number with both a request and a measurement for each metric.
+
+- Runtime compares Slurm elapsed time with the walltime limit.
+- RAM compares the highest reported step MaxRSS with requested RAM. MaxRSS may describe one task within a step.
+- For single-GPU jobs, VRAM compares the highest reported Slurm step value with the declared device capacity.
+- Multi-GPU Slurm values can combine devices. The report exposes their raw step high-water marks.
+- When an attempt has retrieved GPU samples, the report includes each attested device's sampled compute mean, VRAM peak, and sample counts.
+  The compute mean covers the available samples. Short jobs and gaps between samples can hide activity.
+
+Use the reported requests, measurements, outcomes, and bundle digest to compare similar workloads.
+Keep headroom for workload variability when reducing RAM or walltime.
+
+Run `hpc-campaign unity-usage-report` or call `unity_gpu_usage_report` for the emailed report.
+The email provides an account-wide comparison for its stated window. It contains no project paths or job IDs.
+The controller fetches the latest matching message from the configured mailbox over TLS and preserves Unity's published percentages.
+
+Set `UNITY_USAGE_IMAP_HOST`, `UNITY_USAGE_IMAP_USER`, and `UNITY_USAGE_IMAP_PASSWORD_FILE` in the controller service environment.
+Give the password file owner-only permissions and supply a mailbox credential supported by your provider.
+Set `UNITY_USAGE_IMAP_MAILBOX` to use a folder other than `INBOX`.
+The controller opens the folder read-only and returns only the parsed report figures and date.
 
 ## Declare a campaign
 
@@ -319,10 +399,10 @@ The first accepted result binds the reported device name and memory to the model
 Review placement, then submit the same request:
 
 ```bash
-scripts/hpc-campaign --url http://127.0.0.1:8301 plan request.json
-scripts/hpc-campaign --url http://127.0.0.1:8301 submit request.json
-scripts/hpc-campaign --url http://127.0.0.1:8301 watch formal-conjectures-small-a10080-v2
-scripts/hpc-campaign --url http://127.0.0.1:8301 queue formal-conjectures-small-a10080-v2
+scripts/hpc-campaign plan request.json
+scripts/hpc-campaign submit request.json
+scripts/hpc-campaign watch formal-conjectures-small-a10080-v2
+scripts/hpc-campaign queue formal-conjectures-small-a10080-v2
 ```
 
 Plan creation does not SSH or submit work.
@@ -340,15 +420,26 @@ Campaign acceptance returns HTTP 202 before remote execution starts.
 | `GET/PATCH /api/v1/backend` | Read or edit controller settings |
 | `POST /api/v1/backend/probe` | Refresh the live catalog |
 | `POST /api/v1/campaigns/plan` | Check a declaration without submission |
-| `GET/POST /api/v1/campaigns` | List or accept campaigns |
+| `GET /api/v1/campaigns` | Read one page of campaign summaries |
+| `POST /api/v1/campaigns` | Accept a campaign |
 | `GET /api/v1/campaigns/{id}` | Read tasks, attempts, evidence, and artifacts |
+| `GET /api/v1/campaigns/{id}/state` | Read a campaign's ID and current state |
+| `GET /api/v1/campaigns/{id}/queue` | Read cached job observations and task counts |
+| `GET /api/v1/jobs` | Read one page of recorded Slurm job and task identities |
 | `GET /api/v1/campaigns/{id}/results?after=0` | Read incremental events and result receipts |
 | `GET /api/v1/campaigns/{id}/artifacts?task_id=...&path=...` | Download a declared output or retrieved controller diagnostic |
 | `POST /api/v1/campaigns/{id}/cancel` | Cancel known jobs and fence waiting tasks |
 | `GET /api/v1/telemetry/accounting` | Query local historical accounting |
+| `GET /api/v1/usage/projects?project_path=...` | Read job usage for a recorded project bundle path. Optional filters are `days`, `limit`, and `offset`. |
+| `GET /api/v1/usage/unity-report` | Fetch the account-wide emailed Unity GPU Usage Report |
 
 The result cursor increases monotonically.
 Clients persist `next_cursor` and resume with `after`.
+Campaign listing responses also return `next_cursor`. Pass it as `after` and repeat the same filters.
+Use `limit` from 1 to 100, and choose `state` for a campaign or `task_state` for its tasks.
+`hpc-campaign list --limit 20 --task-state waiting` lists campaigns with waiting tasks.
+The listing omits declarations. Use the detail route for one complete declaration.
+The jobs listing has the same page limit and uses its own cursor.
 The watcher prints new events and stays quiet while state remains unchanged.
 Routine polls update stored measurements without adding duplicate events.
 Changes to pending reasons, start hints, nodes, retry delays, and artifact transfers still produce events.
@@ -433,16 +524,15 @@ The local store lives under `$UNITY_HPC_DATA/controller/`:
 backend.json
 backend-catalog.json
 campaigns.db
-campaigns/<campaign>/declaration.json
-campaigns/<campaign>/bundle.tar.gz
+bundle-objects/<prefix>/<file-sha256>
 campaigns/<campaign>/results/<task>/
 ```
 
-The SQLite database, bundles, and result files form one backup unit.
-The internal journal uses SQLite schema version 2.
+The SQLite database, bundle objects, and result files form one backup unit. Keep legacy archives for campaigns pending import or retirement.
+The internal journal uses SQLite schema version 3.
 The public campaign schema remains version 1.
 
-The controller migrates a version 1 journal once, when it starts or first opens it, and restores recoverable observations for each current attempt.
+Opening a version 1 journal restores recoverable observations for each current attempt. Opening a version 1 or 2 journal adds the storage schema. Follow the [storage migration guide](campaign-storage-migration.md) to import and retire existing source files.
 Campaign reads use a snapshot and do not wait for the worker's writes.
 Accepting a new campaign and cancelling one wait for the current Worker pass to finish.
 A pass usually takes seconds; a cold source upload or a large retrieval can hold it for many minutes, because each SSH operation can run to its own timeout.
@@ -499,8 +589,9 @@ It does not reread every cached file on each admission.
 This is an integrity boundary within the controller's Unix account, not isolation from that account's administrator.
 
 The `source_staged` event records the manifest digest, source path, cache result, and elapsed staging time.
-No automatic cache deletion applies.
-Keep cache directories while accepted jobs or retained campaign links reference them.
+The Storage index reports snapshots that no unfinished campaign uses.
+`hpc-storage reclaim` (or `unity_storage` with `action: reclaim`) lists them; with `--apply` (`apply: true`) the cluster removes each one under its staging lock, after it was unchanged for `reclaim_grace_hours`.
+With `storage_index.auto_reclaim` set, the controller removes them after each scan.
 Partial staging directories do not establish readiness.
 Retain them for diagnosis or remove them manually after confirming no staging process uses them.
 

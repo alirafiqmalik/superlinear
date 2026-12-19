@@ -252,9 +252,9 @@ def test_full_run_reconciles_and_builds_summaries(tmp_data_dir):
     report = migrate.run(stamp="2026-07-22")
     assert report["raw_jobs"] == report["task_run_rows"] == 7
     con = sqlite3.connect(paths.summaries_db())
-    n = con.execute("SELECT SUM(n) FROM task_profile").fetchone()[0]
+    n = con.execute("SELECT COUNT(*) FROM task_run").fetchone()[0]
     con.close()
-    assert n == 7, "every imported task run must reconcile into task_profile"
+    assert n == 7, "every imported job must remain in the archive"
     # originals retired, archive kept
     assert not (tmp_data_dir / "raw_jobs.db").exists()
     assert (paths.archive_dir() / "2026-07-22" / "raw_jobs.db").exists()

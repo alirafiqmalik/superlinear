@@ -21,14 +21,14 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from lib import paths
-from controller import campaign_contract as contract, campaign_lifecycle as lifecycle, campaign_planner as planner, campaign_store as store, catalog, events, gpu_idle, hardware_class
-from controller import storage_placement
+from controller import bundle_storage, campaign_contract as contract, campaign_lifecycle as lifecycle, campaign_planner as planner, campaign_store as store, catalog, events, gpu_idle, hardware_class
+from controller import storage_index, storage_placement
 from controller.campaign_slurm import SlurmAdapter
 from controller.cluster_access import clean_ssh_host, clean_ssh_identity
 
 DEFAULTS = {"ssh_host": "unity", "ssh_identity": "", "account": "", "remote_root": "", "storage_locations": [], "allowed_partitions": ["gpu", "gpu-preempt"],
             "cpu_partitions": ["cpu", "cpu-preempt"], "qos": "normal", "mail_user": "", "poll_seconds": 30, "catalog_max_age_seconds": 3600,
-            "max_active_tasks": 32, "max_active_gpus": 32, "max_new_tasks_per_pass": 4, "admission_budget_seconds": 10, "allow_preemptible": True, "sample_gpu_metrics": True, "gpu_idle_limit_seconds": gpu_idle.DEFAULT_LIMIT_SECONDS, "retry_backoff_seconds": 60, "max_fetch_attempts": 5}
+            "max_active_tasks": 32, "max_active_gpus": 32, "max_new_tasks_per_pass": 4, "admission_budget_seconds": 10, "allow_preemptible": True, "sample_gpu_metrics": True, "gpu_idle_limit_seconds": gpu_idle.DEFAULT_LIMIT_SECONDS, "retry_backoff_seconds": 60, "max_fetch_attempts": 5, "storage_index": {}}
 _thread = None
 _worker = None
 
@@ -77,6 +77,10 @@ def configure(changes):
     if root and (not isinstance(root, str) or not re.fullmatch(r"/[A-Za-z0-9_./-]+", root) or ".." in Path(root).parts or root == "/"):
         raise contract.CampaignError("remote_root must be an absolute directory without whitespace or parent traversal")
     storage_placement.parse_locations(value["storage_locations"])
+    try:
+        storage_index.parse(value["storage_index"])
+    except ValueError as exc:
+        raise contract.CampaignError(str(exc)) from exc
     for key in ("allowed_partitions", "cpu_partitions"):
         if not isinstance(value[key], list) or not value[key] or not all(isinstance(p, str) and contract.TOKEN.fullmatch(p) for p in value[key]):
             raise contract.CampaignError(f"{key} must contain partition names")
@@ -150,6 +154,7 @@ def create(raw):
                 raise contract.Conflict(f"model_class {conflict} is locked to different hardware; use an explicit new scientific regime")
             backend = settings()
             locations = storage_placement.parse_locations(backend.pop("storage_locations"))
+            backend.pop("storage_index", None)  # operator storage accounting, not part of a campaign's frozen backend
             if not backend["account"]:
                 raise contract.CampaignError("configure controller backend account before accepting campaigns")
             budget = contract.validate_storage_bytes(specification)
@@ -161,15 +166,11 @@ def create(raw):
                 backend.update(remote_root=location.path, quota_anchor=location.quota_anchor, quota_pool=location.quota_pool)
             elif not backend["remote_root"]:
                 raise contract.CampaignError("configure controller backend remote_root or storage_locations before accepting campaigns")
-            directory = store.root(identity)
-            directory.mkdir(parents=True, exist_ok=True)
-            contract.snapshot(specification["bundle"], bundle, directory / "bundle.tar.gz")
-            (directory / "bundle.tar.gz").chmod(0o600)
+            bundle_storage.publish(specification["bundle"], bundle)
             specification["bundle_manifest"] = bundle
             specification["backend"] = backend
-            _write_json(directory / "declaration.json", specification)
             store.accept(identity, specification, request_hash, hardware,
-                         {"source_sha256": bundle["sha256"], "task_count": len(specification["tasks"])})
+                         {"source_sha256": bundle["sha256"], "task_count": len(specification["tasks"])}, bundle_published=True)
     value = store.read(identity)
     value["idempotent"] = already
     return value

@@ -8,8 +8,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from controller import events, telemetry, campaigns, campaign_store, catalog
-from controller.campaign_contract import CampaignError
+from controller import events, telemetry, campaigns, campaign_lifecycle, campaign_store, catalog, mcp_tools, storage_index, unity_usage_email, usage
+from controller.campaign_contract import CampaignError, safe_id
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8300
@@ -21,6 +21,10 @@ class Request:
     path: str
     query: dict[str, list[str]] = field(default_factory=dict)
     body: bytes = b""
+    #: Lower-case header names. The MCP endpoint checks Origin and proxy headers.
+    headers: dict[str, str] = field(default_factory=dict)
+    #: The peer address; None for in-process calls.
+    client: str | None = None
 
 
 @dataclass
@@ -57,6 +61,13 @@ def _q(req: Request, key: str, default: str | None = None) -> str | None:
     return vals[0] if vals else default
 
 
+def _page_limit(req):
+    limit = int(_q(req, "limit", "50"))
+    if not 1 <= limit <= 100:
+        raise ValueError("limit must be between 1 and 100")
+    return limit
+
+
 def handle(req: Request) -> Response:
     """Route one request. Never talks to a socket."""
     method = req.method.upper()
@@ -77,6 +88,17 @@ _RETIRED_PREFIXES = ("/api/v1/projects", "/api/v1/jobs/delete")
 
 
 def _route(method: str, path: str, req: Request) -> Response:
+    if path == "/mcp":
+        return mcp_tools.handle(req)
+    if path == "/api/v1/storage" and method == "GET":
+        return _json(200, storage_index.status(_q(req, "path")))
+    if path == "/api/v1/storage/scan" and method == "POST":
+        return _json(202, storage_index.start_scan("request"))
+    if path == "/api/v1/storage/reclaim" and method == "POST":
+        body = _read_json(req)
+        if not isinstance(body.get("apply", False), bool):
+            raise ValueError("apply must be boolean")
+        return _json(202 if body.get("apply") else 200, storage_index.reclaim(apply=body.get("apply", False)))
     if path == "/api/v1/backend" and method == "GET":
         return _json(200, {"settings": campaigns.settings(), "catalog": catalog.load()})
     if path == "/api/v1/backend" and method == "PATCH":
@@ -86,7 +108,14 @@ def _route(method: str, path: str, req: Request) -> Response:
     if path == "/api/v1/campaigns/plan" and method == "POST":
         return _json(200, campaigns.plan(_read_json(req)))
     if path == "/api/v1/campaigns" and method == "GET":
-        return _json(200, {"campaigns": campaign_store.listing()})
+        limit = _page_limit(req)
+        after, state, task_state = (_q(req, name) for name in ("after", "state", "task_state"))
+        if state is not None and state not in campaign_lifecycle.CAMPAIGN_STATES:
+            raise ValueError("unknown campaign state; use task_state to filter tasks")
+        if task_state is not None and task_state not in campaign_lifecycle.TASK_STATES:
+            raise ValueError("unknown task state")
+        rows = campaign_store.listing(limit=limit + 1, after=after, state=state, task_state=task_state)
+        return _json(200, {"campaigns": rows[:limit], "next_cursor": rows[limit - 1]["id"] if len(rows) > limit else None})
     if path == "/api/v1/campaigns" and method == "POST":
         value = campaigns.create(_read_json(req))
         return _json(200 if value["idempotent"] else 202, {"campaign": value})
@@ -94,6 +123,10 @@ def _route(method: str, path: str, req: Request) -> Response:
         identity, _, rest = path.removeprefix("/api/v1/campaigns/").partition("/")
         if not rest and method == "GET":
             return _json(200, {"campaign": campaign_store.read(identity)})
+        if rest == "state" and method == "GET":
+            return _json(200, {"campaign": campaign_store.campaign_state(identity)})
+        if rest == "queue" and method == "GET":
+            return _json(200, campaign_store.queue(identity))
         if rest == "results" and method == "GET":
             return _json(200, campaign_store.results(identity, int(_q(req, "after", "0")), int(_q(req, "limit", "100"))))
         if rest == "artifacts" and method == "GET":
@@ -101,6 +134,11 @@ def _route(method: str, path: str, req: Request) -> Response:
         if rest == "cancel" and method == "POST":
             return _json(202, {"campaign": campaigns.cancel(identity)})
         return _error(404, "unknown campaign route")
+    if path == "/api/v1/usage/projects" and method == "GET":
+        return _json(200, usage.report(_q(req, "project_path"), int(_q(req, "days", "14")),
+                                       int(_q(req, "limit", "50")), int(_q(req, "offset", "0"))))
+    if path == "/api/v1/usage/unity-report" and method == "GET":
+        return _json(200, unity_usage_email.latest())
     if path == "/api/v1/telemetry/accounting" and method == "GET":
         from lib.telemetry_archive import historical_accounting
         rows = historical_accounting(user=_q(req, "user"), account=_q(req, "account"), partition=_q(req, "partition"), gpu_type=_q(req, "gpu_type"),
@@ -114,6 +152,8 @@ def _route(method: str, path: str, req: Request) -> Response:
             "ok": True,
             "service": "unity-hpc-controller",
             "mode": "backend",
+            "version": mcp_tools.version(),
+            "mcp": "/mcp",
             "campaign_schema_version": 1,
             "capabilities": ["gpu_request_by_constraint"],
             "ssh": {
@@ -172,11 +212,15 @@ def _route(method: str, path: str, req: Request) -> Response:
         return _json(200, telemetry.unlock_ssh(body.get("passphrase") or ""))
 
     if path == "/api/v1/jobs" and method == "GET":
-        jobs = [{**task, "campaign_id": campaign["id"]}
-                for campaign in campaign_store.listing()
-                for task in campaign_store.read(campaign["id"])["tasks"]
-                if task.get("job_id")]
-        return _json(200, {"jobs": jobs})
+        limit = _page_limit(req)
+        after = _q(req, "after")
+        if after is not None:
+            campaign_id, _, task_id = after.partition("/")
+            after = (safe_id(campaign_id, "campaign_id"), safe_id(task_id, "task_id"))
+        rows = campaign_store.jobs(limit=limit + 1, after=after)
+        page = rows[:limit]
+        cursor = "/".join((page[-1]["campaign_id"], page[-1]["task_id"])) if len(rows) > limit else None
+        return _json(200, {"jobs": page, "next_cursor": cursor})
 
     if path == "/api/v1/events" and method == "GET":
         try:

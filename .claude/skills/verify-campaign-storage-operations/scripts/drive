@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# != 1 ]]; then
+    printf 'Usage: %s NEW_EVIDENCE_DIRECTORY\n' "$0" >&2
+    exit 2
+fi
+evidence=$(realpath -m -- "$1")
+mkdir -- "$evidence"
+scratch=$(mktemp -d)
+cleanup() {
+    find -P "$scratch" -type d -exec chmod u+w {} +
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../../.." && pwd)
+cd -- "$repo"
+export PYTHONDONTWRITEBYTECODE=1 CAMPAIGN_STORAGE_EVIDENCE="$evidence/journey.json"
+python3 -m pytest -q tests/test_campaign_storage.py -k storage_operator_journey --basetemp "$scratch/data" | tee "$evidence/drive.txt"
+test -s "$evidence/journey.json"

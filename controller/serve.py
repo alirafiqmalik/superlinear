@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from controller import telemetry
+from controller import storage_index, telemetry
 from controller.http import DEFAULT_HOST, DEFAULT_PORT, Request, handle
 from lib import paths
 
@@ -50,6 +50,8 @@ class Handler(BaseHTTPRequestHandler):
             path=self.path.split("?", 1)[0],
             query=parse_qs(self.path.split("?", 1)[1] if "?" in self.path else ""),
             body=self._read_body() if method in ("POST", "PATCH", "PUT", "DELETE") else b"",
+            headers={key.lower(): value for key, value in self.headers.items()},
+            client=self.client_address[0],
         )
         resp = handle(req)
         with contextlib.ExitStack() as stack:
@@ -457,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
     # until an operator switches it on. ADR 0004.
     telemetry.start_scheduler()
     campaigns.start()
+    storage_index.start()
     ts_url = _tailscale_serve(port) if args.tailscale else None
     _print_urls(host, port, ts_url=ts_url, pid=os.getpid())
     print("  Ctrl-C to stop.")
@@ -467,6 +470,7 @@ def main(argv: list[str] | None = None) -> int:
         print("\nstopped.")
     finally:
         campaigns.stop()
+        storage_index.stop()
         telemetry.stop_scheduler()
         _clear_runtime()
     return 0

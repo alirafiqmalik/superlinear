@@ -1,6 +1,6 @@
 # Headless campaign architecture
 
-Version 0.19.0. The controller owns all cluster execution.
+Version 0.20.0. The controller owns all cluster execution.
 Projects provide portable argument vectors, source bundles, and scientific output declarations.
 Runner adapters translate experiment definitions into this contract.
 
@@ -112,12 +112,15 @@ The Planner and the Worker ask this module; neither reads the file nor judges ag
 `$UNITY_HPC_DATA/controller/campaigns.db` is the campaign journal: campaigns, tasks, attempts, hardware locks, and result events.
 `controller/campaign_store.py` is the only code that opens it. Callers use its named operations, and each operation is one SQLite transaction, so a reader sees a transition whole or not at all.
 Writes take `BEGIN IMMEDIATE`. Reads use a snapshot on a `query_only` connection and never take the write lock, so a long listing does not delay the worker, a campaign read, or a result read.
-Only one listing runs at a time, to bound memory; a second listing waits for the first.
-Schema setup and the version 1 migration run once for each process and database path.
-Campaign directories hold immutable bundles, scripts, receipts, and retrieved artifacts.
+Campaign listings read indexed summaries in bounded pages. Full declarations are available by campaign ID.
+Schema setup and migrations run once for each process and database path.
+The journal stores one ordered inventory per bundle digest. Each accepted campaign references its inventory.
+`controller/bundle_storage.py` owns immutable files under `controller/bundle-objects/`. It publishes and verifies those files before acceptance commits the reference.
+The Worker builds a temporary archive on a remote cache miss. The campaign lock also covers import and cleanup, and transfer processes read their private staging archive.
+Campaign directories hold retrieved artifacts and legacy archives until verified retirement. See the [storage migration guide](docs/campaign-storage-migration.md).
 `backend-catalog.json` is the stored Catalog: live hardware and policy observations and their observation time. `controller/catalog.py` is the only code that reads or writes it.
 `summaries.db` is the Telemetry archive: collected job and resource history.
-`lib/telemetry_archive.py` owns it: the schema and the `ensure` step, which creates missing tables, adds missing `task_run` columns, and writes nothing on a current archive; the five dated tables and how a day's rows are selected, with `task_accounting` rows following their day's `task_run` rows; the content of a per-day summary backup and the prune that local retention uses; the `task_profile` rebuild; and the reads that production uses (the accounting route, the fully-summarised gate of the remote prune, the Planner's wait and runtime history, and the rollup stamp in telemetry status).
+`lib/telemetry_archive.py` owns it: the schema and the `ensure` step, which creates missing tables, adds missing `task_run` columns, removes the retired derived profile table, and writes nothing on a current archive; the five dated tables and how a day's rows are selected, with `task_accounting` rows following their day's `task_run` rows; the content of a per-day summary backup and the prune that local retention uses; and the reads that production uses (the accounting route, the fully-summarised gate of the remote prune, the Planner's wait and runtime history, and the rollup stamp in telemetry status).
 `cluster-intel/rollup.py` computes rows from raw days and is the one other writer; its upserts stay next to the computation.
 `lib/local_retention.py` owns the backup files, their names, and the copy-and-replace of the live file.
 The test-only readers in `lib/queries.py` and the one-time tools `cluster-intel/migrate.py` and `cluster-intel/backfill_hardware.py` keep their own SQL.
@@ -127,10 +130,21 @@ The richer `task_accounting` table retains user/account, nodes, job metadata, re
 Readers use read-only SQLite connections. Unknown measurements remain absent or null.
 Slurm GPU high-water marks do not become time-weighted utilization percentages.
 
+`controller/usage.py` reads one page of attempts by the frozen bundle path.
+It queries Slurm through Cluster access and reads existing GPU evidence in each attempt's result directory.
+It computes resource comparisons on request without a telemetry archive write or a change to the Worker pass.
+`controller/unity_usage_email.py` fetches the account-wide Unity report separately from a configured mailbox.
+`$UNITY_HPC_DATA/controller/storage-index.db` is the Storage index ([ADR 0014](docs/adr/0014-storage-index-and-lifetimes.md)); `controller/storage_index.py` is the only code that opens it.
+Its thread reads the quota with one `df` every 30 minutes, starts a detached scan of the owned roots on the login node when the last one is a day old, and pulls the compressed result.
+`controller/storage_scan.py` is the scanner: standard library only, parallel, no symlinks followed, no filesystem crossed, one count per hard-linked file.
+Reclamation removes only source snapshots that no unfinished campaign names and that did not change for the grace period, each under its staging lock.
+
 ## Interfaces
 
 The HTTP contract lives in [backend operations](docs/backend-campaigns.md).
 CLI and MCP clients cross that same interface; neither submits directly to Slurm.
+The controller serves the MCP tools at `/mcp` (stateless Streamable HTTP, loopback only), so every agent shares one server ([ADR 0015](docs/adr/0015-one-mcp-endpoint-in-the-controller.md)).
+`controller/mcp_tools.py` owns the tool schemas; a tool call is a request to the controller's own routes through `http.handle`.
 The service starts without UI dependencies.
 Project registration routes and the retired cluster dashboard routes (`/api/v1/cluster`, `/api/v1/cluster/queue`, `/api/v1/cluster/usage`) answer HTTP 410 ([ADR 0012](docs/adr/0012-retire-the-cluster-dashboard-routes.md)).
 

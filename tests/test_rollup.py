@@ -200,7 +200,7 @@ def test_import_overlap_uses_mirror_ignores_imported_whole(tmp_data_dir, capsys)
     assert "a100" in ids and "IMPORTED" not in ids, "overlap must consume the mirror only"
 
 
-def test_task_runs_promote_into_task_profile(tmp_data_dir):
+def test_task_runs_promote_without_writing_a_profile(tmp_data_dir):
     runs = [{"job_id": "1", "project": "llm", "skill": "run", "partition": "gpu",
              "gpu_type": "a100", "submit": "2026-07-20T10:00:00Z",
              "start": "2026-07-20T10:05:00Z", "end": "2026-07-20T10:45:00Z",
@@ -211,12 +211,12 @@ def test_task_runs_promote_into_task_profile(tmp_data_dir):
                resource=_slots_for_day("2026-07-20", 4), task_runs=runs)
     rollup.run()
     con = sqlite3.connect(paths.summaries_db())
-    row = con.execute("SELECT n, runtime_p50, success_rate FROM task_profile "
-                      "WHERE project='llm' AND skill='run' AND hardware='a100'").fetchone()
+    row = con.execute("SELECT elapsed_s, state FROM task_run WHERE job_id='1'").fetchone()
+    assert con.execute("SELECT name FROM sqlite_master WHERE name='task_profile'").fetchone() is None
     tp = con.execute("SELECT task_runs_promoted FROM day_index "
                      "WHERE day_utc='2026-07-20'").fetchone()[0]
     con.close()
-    assert row == (1, 2400.0, 1.0)
+    assert row == (2400.0, "COMPLETED")
     assert tp == 1
 
 

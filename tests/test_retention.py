@@ -164,7 +164,7 @@ def test_local_retention_summary_backup_contains_only_expired_day(
     assert archived.execute("SELECT day_utc FROM task_run").fetchall() == [(old,)]
     assert archived.execute("SELECT day_utc FROM daily_resource").fetchall() == [(old,)]
     assert archived.execute("SELECT value FROM meta WHERE key='archive_day'").fetchone() == (old,)
-    assert archived.execute("SELECT n FROM task_profile").fetchall() == [(1,)]
+    assert archived.execute("SELECT name FROM sqlite_master WHERE name='task_profile'").fetchone() is None
     archived.close()
 
 
@@ -174,7 +174,7 @@ def test_local_retention_keeps_recent_rows_and_second_run_is_empty(retention_sam
     live = sqlite3.connect(paths.summaries_db())
     assert live.execute("SELECT day_utc FROM task_run").fetchall() == [(recent,)]
     assert live.execute("SELECT day_utc FROM daily_resource").fetchall() == [(recent,)]
-    assert live.execute("SELECT n FROM task_profile").fetchall() == [(1,)]
+    assert live.execute("SELECT name FROM sqlite_master WHERE name='task_profile'").fetchone() is None
     live.close()
     assert local_retention.run(90, today=date(2026, 9, 25))["days"] == []
 

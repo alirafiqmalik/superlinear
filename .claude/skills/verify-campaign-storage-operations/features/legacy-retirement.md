@@ -1,0 +1,17 @@
+# Legacy import and retirement
+
+## Sub-features
+
+Register a legacy archive, preview retirement, remove verified redundant files, and read the original Result events and artifacts.
+
+## How to get to it (user POV)
+
+Use `hpc-campaign-storage --data-dir` with `plan`, `import`, and `retire`. Read the result through the campaign artifact route.
+
+## Driving it with the journey
+
+Record the detail and Result cursor of a completed legacy campaign. Import it, preview retirement, apply it to the fixture, and compare the HTTP responses and artifact bytes to the originals.
+
+## Gotchas
+
+The journey applies retirement to its temporary data directory. Import accepts active campaigns and retirement holds their archives. A preview candidate still requires successful byte checks at apply time.

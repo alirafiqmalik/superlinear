@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Deploy this checkout to a user service: rsync a release, point `current` at it, restart, wait for health.
+#
+#   scripts/hpc-deploy SERVICE [--releases DIR] [--port PORT]
+#
+# The service's WorkingDirectory is <releases>/current, set by one drop-in
+# (release.conf). Each deploy is a new folder, so the previous release stays
+# for a rollback: point `current` back and restart. The data directory
+# (UNITY_HPC_DATA in the unit) is never touched.
+set -euo pipefail
+
+SERVICE="${1:-}"
+[[ -n "$SERVICE" && "$SERVICE" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "usage: hpc-deploy SERVICE [--releases DIR] [--port PORT]" >&2; exit 2; }
+shift
+RELEASES="${XDG_DATA_HOME:-$HOME/.local/share}/unity-hpc-releases"
+PORT=8300
+while (($#)); do
+  case "$1" in
+    --releases) RELEASES="$2"; shift 2 ;;
+    --port) PORT="$2"; shift 2 ;;
+    *) echo "unknown option $1" >&2; exit 2 ;;
+  esac
+done
+
+SOURCE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REVISION="$(git -C "$SOURCE" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+git -C "$SOURCE" diff --quiet HEAD 2>/dev/null || REVISION="$REVISION-dirty"
+NAME="$(date -u +%Y%m%dT%H%M%SZ)-$REVISION"
+mkdir -p "$RELEASES"
+rsync -a --delete \
+  --exclude .git --exclude .temp --exclude .research_notes --exclude .pytest_cache \
+  --exclude __pycache__ --exclude .venv --exclude tests --exclude '*.pyc' \
+  "$SOURCE/" "$RELEASES/$NAME/"
+PREVIOUS="$(readlink "$RELEASES/current" 2>/dev/null || true)"
+ln -sfn "$NAME" "$RELEASES/current.new"
+mv -T "$RELEASES/current.new" "$RELEASES/current"
+
+DROPINS="$HOME/.config/systemd/user/$SERVICE.service.d"
+mkdir -p "$DROPINS"
+printf '[Service]\nWorkingDirectory=%s\n' "$RELEASES/current" > "$DROPINS/release.conf"
+for other in "$DROPINS"/*.conf; do
+  [[ "$other" == "$DROPINS/release.conf" ]] && continue
+  if grep -q '^WorkingDirectory=' "$other"; then
+    echo "warning: $other also sets WorkingDirectory; remove it so release.conf decides" >&2
+  fi
+done
+systemctl --user daemon-reload
+systemctl --user restart "$SERVICE"
+
+for _ in $(seq 1 60); do
+  if python3 -c "import json,sys,urllib.request; r=json.load(urllib.request.urlopen('http://127.0.0.1:$PORT/api/v1/health', timeout=2)); sys.exit(0 if r.get('ok') else 1)" 2>/dev/null; then
+    echo "deployed $NAME to $SERVICE on 127.0.0.1:$PORT (previous: ${PREVIOUS:-none})"
+    exit 0
+  fi
+  sleep 1
+done
+echo "the service did not become healthy; roll back with: ln -sfn '$PREVIOUS' '$RELEASES/current' && systemctl --user restart $SERVICE" >&2
+exit 1

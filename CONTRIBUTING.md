@@ -7,9 +7,8 @@ The [documentation index](docs/README.md) links setup, operations, and evidence.
 
 ## Development
 
-Use Python 3.12, the version exercised by CI. The controller uses the standard
-library; the test suite needs pytest. The optional MCP client uses the dependency
-range in [mcp/requirements.txt](mcp/requirements.txt).
+Use Python 3.12, the version exercised by CI. The controller, its MCP endpoint
+included, uses the standard library; the test suite needs pytest.
 
 ```bash
 python3 -m venv .venv

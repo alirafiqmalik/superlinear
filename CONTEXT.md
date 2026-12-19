@@ -31,6 +31,7 @@ _Avoid_: workflow, status, phase
 **Experiment bundle**:
 An immutable snapshot of portable scientific code, configuration, and selected input data.
 The controller records its digest before execution.
+The digest identifies an ordered inventory of paths, modes, sizes, and file digests. Bundles can share identical file bytes.
 _Avoid_: repo, checkout, source tree
 
 **Runner**:
@@ -107,8 +108,18 @@ It is not a partition.
 _Avoid_: queue, backend
 
 **Plugin**:
-The LLM-facing skills and MCP tools. Every tool is an HTTP client of the controller.
+The LLM-facing skills and the address of the controller's MCP endpoint. The controller serves every tool at `/mcp`; the plugin runs no process.
 _Avoid_: agent, marketplace plugin, dispatcher
+
+**Storage index**:
+The controller's history of the owned roots on the cluster: scans, item sizes, growth, and quota readings in `storage-index.db`.
+Questions about space are answered from it, not from a live walk.
+_Avoid_: disk report, du output
+
+**Storage class**:
+What an owned item is for: `controller`, `runtime`, `model-cache`, `dataset`, or `scratch`. An item with no class is **unclaimed**.
+The class decides the item's lifetime and who may remove it.
+_Avoid_: category, type
 
 ## Retired terms
 

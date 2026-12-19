@@ -37,19 +37,19 @@ def test_rollup_output_matches_the_archive_written_before_the_module(tmp_data_di
         archive_golden.write_legacy_archive(db)
         rollup_at(NOW["legacy"])
         expected = GOLDEN["legacy"]
+    expected = {
+        "schema": [row for row in expected["schema"] if row[2] != "task_profile"],
+        "tables": {name: rows for name, rows in expected["tables"].items() if name != "task_profile"},
+    }
     assert canonical(dump(db)) == canonical(expected)
 
 
-@pytest.mark.parametrize("source", ["ensure", "old_rollup"])
-def test_ensure_writes_nothing_on_a_current_archive(tmp_path, source):
+def test_ensure_writes_nothing_on_a_current_archive(tmp_path):
     db = tmp_path / "summaries.db"
-    if source == "ensure":
-        con = sqlite3.connect(db)
-        telemetry_archive.ensure(con)
-        con.commit()
-        con.close()
-    else:
-        shutil.copyfile(FIXTURES / "phase1-before.sqlite", db)
+    con = sqlite3.connect(db)
+    telemetry_archive.ensure(con)
+    con.commit()
+    con.close()
     before = db.read_bytes()
     con = sqlite3.connect(db)
     issued = []
@@ -60,7 +60,7 @@ def test_ensure_writes_nothing_on_a_current_archive(tmp_path, source):
     con.close()
     assert db.read_bytes() == before
     allowed = ("CREATE TABLE IF NOT EXISTS ", "CREATE INDEX IF NOT EXISTS ",
-               "PRAGMA table_info(task_run)", "COMMIT")
+               "PRAGMA table_info(task_run)", "DROP TABLE IF EXISTS task_profile", "COMMIT")
     assert issued and all(s.strip().startswith(allowed) for s in issued), issued
 
 
@@ -80,7 +80,7 @@ def test_retention_moves_every_dated_table_and_its_accounting(tmp_data_dir, tmp_
     tables = {name for (name,) in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     con.close()
     day_linked = set(telemetry_archive.DATED_TABLES) | {"task_accounting"}
-    assert tables == day_linked | {"task_profile", "meta"}, "a new table needs a retention rule"
+    assert tables == day_linked | {"meta"}, "a new table needs a retention rule"
 
     local_retention.run(90, today=date(2026, 9, 25))
 

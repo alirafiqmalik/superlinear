@@ -117,10 +117,7 @@ def main(argv: list[str]) -> int:
             con.executemany(
                 "UPDATE task_run SET hardware=?, partition=? WHERE job_id=?",
                 changed)
-            # task_profile is keyed on hardware, so its old buckets are stale.
-            con.execute("DELETE FROM task_profile")
-        print(f"updated {len(changed)} rows; cleared task_profile "
-              f"(the next rollup rebuilds it from the corrected rows)")
+        print(f"updated {len(changed)} rows")
     finally:
         con.close()
     return 0

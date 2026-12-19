@@ -19,7 +19,17 @@ CREATE TABLE IF NOT EXISTS tasks(campaign_id TEXT,task_id TEXT,spec TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS attempts(campaign_id TEXT,task_id TEXT,attempt INTEGER,job_name TEXT,job_id TEXT,state TEXT,created_at TEXT,receipt TEXT,observation TEXT,PRIMARY KEY(campaign_id,task_id,attempt));
 CREATE TABLE IF NOT EXISTS hardware_locks(model_class TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,observed TEXT);
 CREATE TABLE IF NOT EXISTS events(cursor INTEGER PRIMARY KEY AUTOINCREMENT,campaign_id TEXT,task_id TEXT,kind TEXT,payload TEXT,created_at TEXT);
+CREATE TABLE IF NOT EXISTS bundle_inventories(digest TEXT PRIMARY KEY,files TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS campaign_bundles(
+    campaign_id TEXT PRIMARY KEY REFERENCES campaigns(id),
+    digest TEXT NOT NULL REFERENCES bundle_inventories(digest),
+    legacy_archive_sha TEXT
+);
 CREATE INDEX IF NOT EXISTS events_campaign ON events(campaign_id,cursor);
+CREATE INDEX IF NOT EXISTS campaigns_page ON campaigns(created_at DESC,id DESC,state,staged,error);
+CREATE INDEX IF NOT EXISTS campaigns_page_anchor ON campaigns(id,created_at,state);
+CREATE INDEX IF NOT EXISTS tasks_in_state ON tasks(state,campaign_id);
+CREATE INDEX IF NOT EXISTS jobs_page ON tasks(campaign_id,task_id) WHERE job_id IS NOT NULL;
 """
 
 
@@ -33,9 +43,6 @@ def root(identity):
 
 _prepared = set()
 _prepare_lock = threading.Lock()
-# Listings decode every frozen declaration, so two at once would double peak
-# memory; a second listing waits for the first. No other operation takes this lock.
-_listing_lock = threading.Lock()
 
 
 def _path():
@@ -45,6 +52,8 @@ def _path():
 def _connect(path):
     connection = sqlite3.connect(path, timeout=30, isolation_level=None)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys=ON")
+    connection.execute("PRAGMA synchronous=FULL")
     return connection
 
 
@@ -60,11 +69,14 @@ def _ready():
         path.parent.mkdir(parents=True, exist_ok=True)
         connection = _connect(path)
         try:
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone():
+                current = connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+                if current and current[0] not in ("1", "2", "3"):
+                    raise Conflict("unsupported campaigns database schema")
             connection.execute("PRAGMA journal_mode=WAL")
-            connection.executescript(SCHEMA)  # outside the txn: executescript would COMMIT an open txn
-            connection.execute("BEGIN IMMEDIATE")
+            connection.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
             version = connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-            if version and version[0] not in ("1", "2"):
+            if version and version[0] not in ("1", "2", "3"):
                 raise Conflict("unsupported campaigns database schema")
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(attempts)")}
             if "observation" not in columns:
@@ -78,8 +90,8 @@ def _ready():
                     connection.execute("UPDATE attempts SET state=?,observation=? WHERE campaign_id=? AND task_id=? AND attempt=?",
                                        (lifecycle.attempt_outcome(task["state"], observation), json.dumps(observation, sort_keys=True) if observation else None,
                                         task["campaign_id"], task["task_id"], task["attempt"]))
-            if version is None or version[0] == "1":
-                connection.execute("INSERT OR REPLACE INTO meta VALUES('schema_version','2')")
+            if version is None or version[0] != "3":
+                connection.execute("INSERT OR REPLACE INTO meta VALUES('schema_version','3')")
             connection.execute("COMMIT")
         except BaseException:
             if connection.in_transaction:
@@ -137,13 +149,21 @@ def _decode(row):
     return value
 
 
-def _campaign(con, identity, attempts=None):
+def _campaign(con, identity, attempts=None, *, full_declaration=False):
     """The campaign row, its task rows, and the named attempt columns, if any, read in one snapshot."""
     row = con.execute("SELECT * FROM campaigns WHERE id=?", (identity,)).fetchone()
     if row is None:
         raise FileNotFoundError(f"unknown campaign: {identity}")
     value = _decode(row)
     value["tasks"] = [_decode(t) for t in con.execute("SELECT * FROM tasks WHERE campaign_id=? ORDER BY rowid", (identity,))]
+    if full_declaration:
+        bundle = con.execute(
+            "SELECT files FROM campaign_bundles JOIN bundle_inventories USING(digest) WHERE campaign_id=?",
+            (identity,)
+        ).fetchone()
+        if bundle is not None:
+            value["spec"]["tasks"] = [task["spec"] for task in value["tasks"]]
+            value["spec"]["bundle_manifest"]["files"] = json.loads(bundle["files"])
     if attempts:
         value["attempts"] = [_decode(t) for t in con.execute(f"SELECT {attempts} FROM attempts WHERE campaign_id=? ORDER BY task_id,attempt", (identity,))]
     return value
@@ -153,9 +173,29 @@ def read(identity):
     """The full campaign snapshot: tasks, attempts with receipts and observations, and the Result cursor."""
     safe_id(identity, "campaign_id")
     with _read() as con:
-        value = _campaign(con, identity, "*")
+        value = _campaign(con, identity, "*", full_declaration=True)
         value["result_cursor"] = con.execute("SELECT COALESCE(MAX(cursor),0) FROM events WHERE campaign_id=?", (identity,)).fetchone()[0]
         return value
+
+
+def usage_attempts(project_path, since, limit, offset):
+    """Read one page of submitted attempts for a frozen source bundle path."""
+    with _read() as con:
+        return [_decode(row) for row in con.execute("""
+            SELECT a.campaign_id, a.task_id, a.attempt, a.job_id, a.job_name,
+                   a.created_at, a.state, a.observation, t.spec,
+                   json_extract(c.spec, '$.backend') AS backend,
+                   json_extract(c.spec, '$.bundle_manifest.sha256') AS source_sha256
+              FROM attempts a
+              JOIN tasks t USING(campaign_id, task_id)
+              JOIN campaigns c ON c.id = a.campaign_id
+             WHERE json_extract(c.spec, '$.bundle.path') = ?
+               AND a.job_id IS NOT NULL
+               AND COALESCE(unixepoch(json_extract(a.observation, '$.end')),
+                            unixepoch(a.created_at)) >= ?
+             ORDER BY a.created_at DESC, a.campaign_id, a.task_id, a.attempt DESC
+             LIMIT ? OFFSET ?
+            """, (project_path, since, limit, offset))]
 
 
 def downloadable(identity, task_id):
@@ -181,10 +221,71 @@ def worker_read(identity, *, attempt_identities=False):
         return _campaign(con, identity, "task_id,attempt,job_name" if attempt_identities else None)
 
 
-def listing():
-    with _listing_lock:
-        with _read() as con:
-            return [_decode(row) for row in con.execute("SELECT * FROM campaigns ORDER BY created_at DESC")]
+def listing(*, limit=50, after=None, state=None, task_state=None):
+    """One page of campaign summaries, ordered by creation time and identity."""
+    conditions, arguments = [], []
+    with _read() as con:
+        if after is not None:
+            anchor = con.execute("SELECT created_at FROM campaigns WHERE id=?", (after,)).fetchone()
+            if anchor is None:
+                raise ValueError("unknown campaign page cursor")
+            conditions.append("(created_at,id) < (?,?)")
+            arguments.extend((anchor["created_at"], after))
+        if state is not None:
+            conditions.append("state=?")
+            arguments.append(state)
+        if task_state is not None:
+            conditions.append("id IN (SELECT campaign_id FROM tasks WHERE state=?)")
+            arguments.append(task_state)
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        return [dict(row) for row in con.execute(
+            "SELECT id,created_at,state,staged,substr(error,1,128) AS error FROM campaigns" +
+            where + " ORDER BY created_at DESC,id DESC LIMIT ?", (*arguments, limit)
+        )]
+
+
+def campaign_state(identity):
+    safe_id(identity, "campaign_id")
+    with _read() as con:
+        row = con.execute("SELECT id,state FROM campaigns WHERE id=?", (identity,)).fetchone()
+    if row is None:
+        raise FileNotFoundError(f"unknown campaign: {identity}")
+    return dict(row)
+
+
+def queue(identity):
+    """Read cached job observations without rebuilding the campaign declaration."""
+    safe_id(identity, "campaign_id")
+    active = tuple(sorted(lifecycle.ACTIVE))
+    marks = ",".join("?" for _ in active)
+    with _read() as con:
+        row = con.execute("SELECT id AS campaign_id,state,error FROM campaigns WHERE id=?",
+                          (identity,)).fetchone()
+        if row is None:
+            raise FileNotFoundError(f"unknown campaign: {identity}")
+        counts = dict(con.execute("SELECT state,count(*) FROM tasks WHERE campaign_id=? GROUP BY state", (identity,)))
+        tasks = [_decode(task) for task in con.execute(
+            f"SELECT task_id,job_id,state,observation FROM tasks WHERE campaign_id=? "
+            f"AND job_id IS NOT NULL AND state IN ({marks}) ORDER BY rowid", (identity, *active)
+        )]
+    jobs = []
+    for task in tasks:
+        observed = task["observation"] or {}
+        jobs.append({"task_id": task["task_id"], "job_id": task["job_id"], "state": observed.get("state", task["state"]),
+                     **{key: observed.get(key) for key in ("pending_reason", "node_list", "estimated_start", "observed_at")}})
+    return {**dict(row), "task_counts": counts, "jobs": jobs,
+            "estimate_note": "Slurm start hints can change. Missing estimates remain unknown. This command reads cached controller observations."}
+
+
+def jobs(*, limit, after=None):
+    """A page of Slurm job identities and task state, without declarations or receipts."""
+    where = " AND (campaign_id,task_id) > (?,?)" if after is not None else ""
+    with _read() as con:
+        return [dict(row) for row in con.execute(
+            "SELECT campaign_id,task_id,attempt,job_id,job_name,state,substr(error,1,128) AS error "
+            "FROM tasks WHERE job_id IS NOT NULL" + where + " ORDER BY campaign_id,task_id LIMIT ?",
+            (*(after or ()), limit)
+        )]
 
 
 def identities_excluding(states):
@@ -211,6 +312,19 @@ def storage_reservations():
         for pool, budget in rows:
             reserved[pool] = reserved.get(pool, 0) + budget
         return reserved
+
+
+def storage_references():
+    """Campaign state by identity, and the bundle digests that unfinished campaigns still need.
+    Reads the covering index for states and decodes no declaration."""
+    terminal = tuple(sorted(lifecycle.CAMPAIGN_TERMINAL))
+    placeholders = ",".join("?" for _ in terminal)
+    with _read() as con:
+        states = dict(con.execute("SELECT id, state FROM campaigns"))
+        pinned = {digest for (digest,) in con.execute(
+            f"SELECT json_extract(spec, '$.bundle_manifest.sha256') FROM campaigns WHERE state NOT IN ({placeholders})", terminal)
+            if digest}
+    return states, pinned
 
 
 def tasks_in_states(states):
@@ -309,11 +423,96 @@ def prior_acceptance(identity, model_classes):
         return (row[0] if row else None), locked
 
 
-def accept(identity, specification, request_hash, hardware_locks, event):
+def _compact_declaration(specification):
+    compact = {key: value for key, value in specification.items() if key != "tasks"}
+    compact["bundle_manifest"] = {key: value for key, value in specification["bundle_manifest"].items() if key != "files"}
+    return json.dumps(compact, sort_keys=True)
+
+
+def _register_bundle(con, identity, manifest, legacy_archive_sha=None):
+    con.execute("INSERT OR IGNORE INTO bundle_inventories VALUES(?,?)",
+                (manifest["sha256"], json.dumps(manifest["files"], sort_keys=True, separators=(",", ":"))))
+    con.execute("INSERT INTO campaign_bundles VALUES(?,?,?)", (identity, manifest["sha256"], legacy_archive_sha))
+
+
+def bundle_reference(identity):
+    """Read the small reference used to choose a staging path."""
+    with _read() as con:
+        row = con.execute("SELECT digest,legacy_archive_sha FROM campaign_bundles WHERE campaign_id=?", (identity,)).fetchone()
+        return dict(row) if row else None
+
+
+def bundle_files(digest):
+    with _read() as con:
+        row = con.execute("SELECT files FROM bundle_inventories WHERE digest=?", (digest,)).fetchone()
+    if row is None:
+        raise FileNotFoundError("bundle inventory is missing")
+    return json.loads(row["files"])
+
+
+def import_bundle(identity, specification, request_hash, legacy_archive_sha):
+    """Attach a verified inventory to an accepted legacy campaign without accepting it again."""
+    with _write() as con:
+        row = con.execute("SELECT request_hash FROM campaigns WHERE id=?", (identity,)).fetchone()
+        if row is None or row["request_hash"] != request_hash:
+            raise Conflict("legacy campaign identity changed during import")
+        if con.execute("SELECT 1 FROM campaign_bundles WHERE campaign_id=?", (identity,)).fetchone():
+            return False
+        _register_bundle(con, identity, specification["bundle_manifest"], legacy_archive_sha)
+        con.execute("UPDATE campaigns SET spec=? WHERE id=?", (_compact_declaration(specification), identity))
+    return True
+
+
+def storage_page(limit, after=None, *, identity=None):
+    """Inspect a legacy or current journal without setting up or migrating its schema."""
+    path = _path()
+    if not path.is_file():
+        raise FileNotFoundError("campaign journal does not exist")
+    con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+    con.row_factory = sqlite3.Row
+    try:
+        con.execute("BEGIN")
+        registered = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaign_bundles'").fetchone()
+        join = " LEFT JOIN campaign_bundles b ON b.campaign_id=c.id" if registered else ""
+        fields = "b.digest,b.legacy_archive_sha" if registered else "NULL AS digest,NULL AS legacy_archive_sha"
+        where, arguments = "", (limit,)
+        if identity is not None:
+            where, arguments = " WHERE c.id = ?", (identity, limit)
+        elif after is not None:
+            where, arguments = " WHERE c.id > ?", (after, limit)
+        return [dict(row) for row in con.execute(
+            f"SELECT c.id,c.state,{fields} FROM campaigns c{join}{where} ORDER BY c.id LIMIT ?", arguments
+        )]
+    finally:
+        con.close()
+
+
+def known_campaigns():
+    path = _path()
+    con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+    try:
+        return {identity for (identity,) in con.execute("SELECT id FROM campaigns")}
+    finally:
+        con.close()
+
+
+def referenced_objects():
+    """All stored bundle inventories retain their bytes, including terminal campaigns."""
+    with _read() as con:
+        return {row[0] for row in con.execute(
+            "SELECT json_extract(entry.value,'$.sha256') FROM bundle_inventories, json_each(files) entry"
+        )}
+
+
+def accept(identity, specification, request_hash, hardware_locks, event, *, bundle_published=False):
     with _write() as con:
         for model_class, fingerprint in hardware_locks:
             con.execute("INSERT OR IGNORE INTO hardware_locks(model_class,fingerprint) VALUES(?,?)", (model_class, fingerprint))
-        con.execute("INSERT INTO campaigns(id,spec,request_hash,state,created_at) VALUES(?,?,?,?,?)", (identity, json.dumps(specification, sort_keys=True), request_hash, lifecycle.ACCEPTED, now()))
+        declaration = _compact_declaration(specification) if bundle_published else json.dumps(specification, sort_keys=True)
+        con.execute("INSERT INTO campaigns(id,spec,request_hash,state,created_at) VALUES(?,?,?,?,?)",
+                    (identity, declaration, request_hash, lifecycle.ACCEPTED, now()))
+        if bundle_published:
+            _register_bundle(con, identity, specification["bundle_manifest"])
         for task in specification["tasks"]:
             con.execute("INSERT INTO tasks(campaign_id,task_id,spec,state) VALUES(?,?,?,?)", (identity, task["task_id"], json.dumps(task, sort_keys=True), lifecycle.WAITING))
         _event(con, identity, None, lifecycle.ACCEPTED, event)

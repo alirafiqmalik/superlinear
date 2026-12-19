@@ -6,16 +6,7 @@ UPSERTS summaries.db. A routine run never DELETEs (I9); --full-rebuild discards
 prior summaries and is migration-only. Builds summaries.db.tmp then os.replace()
 (I3). Serialised by flock on locks/sync.lock unless --no-lock (the sync driver
 holds the lock for us). Stdlib only for byte-level determinism.
-The schema, its `ensure` step and the profile rebuild live in
-`lib/telemetry_archive.py`; this file keeps the computation and its upserts.
-
-Note on project/skill: task_runs.project/skill are currently emitted as None
-by the cluster-side collector, which has no way to know which plugin project
-or skill submitted a given SLURM job. task_profile groups by
-(project, skill, hardware) and tolerates None in either column today (an
-"unknown" bucket) rather than crashing or fabricating values. Enrichment via
-job-name tagging or campaign-DB correlation is a future task; the schema and
-grouping already accommodate real values once they arrive.
+The schema and its migration live in `lib/telemetry_archive.py`.
 """
 
 from __future__ import annotations
@@ -379,7 +370,6 @@ def run(*, full_rebuild: bool = False) -> None:
                   f"ignoring imported copy whole")
         for day in sorted(sources):
             _process_day(conn, day, sources[day])
-        telemetry_archive.rebuild_profile(conn)
         _update_meta(conn, sources)
         conn.commit()
     finally:

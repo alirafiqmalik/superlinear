@@ -1,23 +1,15 @@
 """Shipped runner instructions must reference available plugin resources."""
 
-import ast
 import re
 from pathlib import Path
+
+from controller import mcp_tools
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_skills_reference_registered_tools_and_existing_docs():
-    module = ast.parse((ROOT / "mcp" / "hpc_server.py").read_text())
-    registered = {
-        keyword.value.value
-        for node in ast.walk(module)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "Tool"
-        for keyword in node.keywords
-        if keyword.arg == "name" and isinstance(keyword.value, ast.Constant)
-    }
+    registered = {tool["name"] for tool in mcp_tools.TOOLS}
     for path in (ROOT / "skills").glob("*/SKILL.md"):
         text = path.read_text()
         tools = set(re.findall(r"mcp__unity-hpc__(unity_\w+)", text))

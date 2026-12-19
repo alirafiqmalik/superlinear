@@ -878,16 +878,20 @@ def test_accounting_terminal_state_releases_only_after_queue_disappears(setup):
 def test_compact_queue_cli_uses_controller_observation_without_ssh(setup, monkeypatch, capsys):
     from controller import campaign_cli
     spec, _ = setup
-    campaign = campaigns.create(spec)
-    campaign["tasks"][0].update(state="accepted", job_id="123", observation={"state": "PENDING", "pending_reason": "Priority", "estimated_start": None, "observed_at": "2026-10-06T04:00:00+00:00"})
+    campaigns.create(spec)
+    store.record_transition("study", "model-a", "accepted", job_id="123",
+                            observation={"state": "PENDING", "pending_reason": "Priority", "estimated_start": None,
+                                         "observed_at": "2026-10-06T04:00:00+00:00"})
     reads = []
     def read_controller(base, route, method="GET", payload=None):
         reads.append((route, method))
-        return {"campaign": campaign}
+        response = handle(Request(method, route))
+        assert response.status == 200
+        return json.loads(response.body)
     monkeypatch.setattr(campaign_cli, "request", read_controller)
     assert campaign_cli.main(["queue", "study"]) == 0
     result = json.loads(capsys.readouterr().out)
-    assert reads == [("/api/v1/campaigns/study", "GET")]
+    assert reads == [("/api/v1/campaigns/study/queue", "GET")]
     assert result["jobs"][0]["pending_reason"] == "Priority"
     assert result["jobs"][0]["estimated_start"] is None
     assert result["task_counts"] == {"accepted": 1}

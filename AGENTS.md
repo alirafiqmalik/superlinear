@@ -15,7 +15,8 @@ Guidance for coding agents working in this repository.
 - `controller/campaign_*.py`, `controller/campaigns.py`: the headless campaign service.
 - `controller/cluster_access.py`: how the controller reaches the cluster (SSH alias, identity, remote command, transfer); campaigns and telemetry share it.
 - `controller/telemetry.py`, `controller/cluster_session.py`, `cluster-intel/`: bounded telemetry collection and the local archive.
-- `mcp/hpc_server.py`, `skills/`: agent clients. Every MCP tool is an HTTP call to the controller.
+- `controller/mcp_tools.py`, `skills/`: agent clients. The controller serves every MCP tool at `/mcp`; each tool is a call to its own HTTP routes. Do not add a per-session server or a second `.mcp.json` (ADR 0015).
+- `controller/storage_index.py`, `controller/storage_scan.py`, `controller/storage_index_cli.py`, `scripts/hpc-storage`: the Storage index (ADR 0014). Do not confuse it with `controller/bundle_storage.py` and `controller/storage_cli.py`, which keep campaign bundles on the controller host (ADR 0013).
 - `scripts/hpc-controller`, `scripts/hpc-campaign`: service and command clients.
 
 There is no dashboard, no project registration, no scaffold template, and no agent persona.
@@ -32,6 +33,8 @@ Do not add project-side dispatchers; projects talk to the controller through the
 | Rule | Enforcement |
 | --- | --- |
 | Discard each temporary source upload before publishing the snapshot. | `SlurmAdapter.stage` removes the archive before publication. `tests/test_campaign_source_cache.py` checks successful staging, failed extraction, and retry after a lost reply. |
+| Every agent client uses the one MCP endpoint; no second server definition ships. | `tests/test_mcp_endpoint.py` checks both plugin manifests and the absence of a root `.mcp.json`. |
+| Answer storage questions from the Storage index, not a walk of the allocation. | `unity_storage` and `hpc-storage` read `storage-index.db`; reclamation removes only snapshots no unfinished campaign uses, after the grace period, under the staging lock (`tests/test_storage_index.py`). |
 | Count one reservation per unfinished campaign against its shared quota pool. | Acceptance selects storage under `campaigns.lock` and records the reservation with the campaign. `tests/test_storage_placement.py` checks aliases, concurrent acceptance, retries, and terminal release. |
 
 ## Agent skills
@@ -40,3 +43,4 @@ Issues live in this repo's GitHub Issues, driven via the `gh` CLI. See `docs/age
 Triage label strings are in `docs/agents/triage-labels.md`.
 Domain docs conventions are in `docs/agents/domain.md`.
 Before you change the campaign Worker pass, admission capacity, submission intent, reconciliation, or cancel, read `.claude/skills/verify-campaign-worker/SKILL.md` and run its checks.
+Before changing campaign bundle publication, migration, or cleanup, run [the storage verification checks](.claude/skills/verify-campaign-storage/SKILL.md).

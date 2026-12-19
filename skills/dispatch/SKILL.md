@@ -13,10 +13,11 @@ Announce the use of unity-hpc:dispatch to submit through the controller.
    Resolve errors before submission. A plan never submits jobs.
 3. If the user authorized the experiment, call `mcp__unity-hpc__unity_campaign_submit` with that same file.
    Preserve its `campaign_id`. Resending the same declaration is idempotent.
-4. Read `mcp__unity-hpc__unity_campaign_status` for the accepted campaign.
+4. Read `mcp__unity-hpc__unity_campaign_status` with the accepted `campaign_id`. With no ID, the tool returns a page of summaries.
    Consume `mcp__unity-hpc__unity_campaign_results` pages, saving each `next_cursor` for the next read.
 5. Use the project runner's collection command to retrieve and assemble declared results.
    Keep scheduler completion, artifact retrieval, and scientific evaluation outcomes separate.
+6. Use [`get-feedback`](../get-feedback/SKILL.md) to review resource use and tune the project's next campaign.
 
 The controller owns remote submissions, reconciliation, retries, and artifact retrieval.
 An uncertain submission requires reconciliation. A fresh campaign can duplicate expensive work when an existing attempt remains uncertain.

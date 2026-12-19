@@ -33,8 +33,8 @@ times. Application failures require a new campaign. See the
 ## Quickstart
 
 You need access to Unity, Python (CI uses **3.12**), OpenSSH, and rsync.
-The controller uses Python's standard library. The optional plugin's MCP client
-also needs `uv`; its dependency is declared in [mcp/requirements.txt](mcp/requirements.txt).
+The controller uses Python's standard library, and it serves the agent tools
+itself at `http://127.0.0.1:8300/mcp`.
 
 ### 1. Start the controller
 
@@ -146,8 +146,9 @@ See [architecture](ARCHITECTURE.md) for stores and recovery boundaries.
 |---|---|---|
 | Service | [`scripts/hpc-controller`](scripts/hpc-controller) | Run the persistent controller |
 | CLI | [`scripts/hpc-campaign`](scripts/hpc-campaign) | Configure, plan, submit, watch, retrieve events, cancel |
-| MCP | [`mcp/hpc_server.py`](mcp/hpc_server.py) | Expose the same HTTP operations to agent clients |
-| Skills | [`connect`](skills/connect/SKILL.md), [`dispatch`](skills/dispatch/SKILL.md), [`doctor`](skills/doctor/SKILL.md) | Prepare campaigns, manage their lifecycle, diagnose the backend |
+| CLI | [`scripts/hpc-storage`](scripts/hpc-storage) | Quota, owned storage by item and class, growth, and cleanup of unused snapshots |
+| MCP | `http://127.0.0.1:8300/mcp`, served by [the controller](controller/mcp_tools.py) | The same HTTP operations for every agent, from one server |
+| Skills | [`connect`](skills/connect/SKILL.md), [`dispatch`](skills/dispatch/SKILL.md), [`doctor`](skills/doctor/SKILL.md), [`get-feedback`](skills/get-feedback/SKILL.md) | Prepare campaigns, manage their lifecycle, diagnose the backend, tune project resource requests |
 
 The plugin is distributed through the
 [PhD Agentic Tools marketplace](https://github.com/alirafiqmalik/phd-agentic-tool).
@@ -165,7 +166,21 @@ codex plugin add unity-hpc@phd-agentic-tools
 ```
 
 The repository name is `unity-hpc-controller`; existing skill and MCP names stay
-`unity-hpc`. Both clients call the controller over HTTP.
+`unity-hpc`. The plugin starts no process: both clients connect to the
+controller's MCP endpoint, so every agent session shares one server and sees the
+tools of the running controller. A client without the plugin can add the URL
+directly, for example `codex mcp add unity-hpc --url http://127.0.0.1:8300/mcp`.
+See [ADR 0015](docs/adr/0015-one-mcp-endpoint-in-the-controller.md).
+
+## Storage
+
+The controller keeps a Storage index of the owned roots: a daily parallel scan
+on the login node, a quota reading every 30 minutes, and the history in
+`storage-index.db`. `scripts/hpc-storage` (or the `unity_storage` tool) shows quota
+use, owned bytes against other users, size and growth by item and class, and
+removable controller snapshots. Configure it with the `storage_index` backend
+setting; see [backend operations](docs/backend-campaigns.md#storage-index) and
+[ADR 0014](docs/adr/0014-storage-index-and-lifetimes.md).
 
 ## Telemetry with explicit limits
 
@@ -182,12 +197,11 @@ explains scheduled collection and retention.
 ## Repository map
 
 ```text
-controller/       Campaign contract, planner, journal, worker, HTTP service
+controller/       Campaign contract, planner, journal, worker, storage index, HTTP and MCP service
 cluster-intel/    Bounded collection, parsing, rollup, archive migration
 lib/              Shared paths, configuration, Telemetry archive, retention
 scripts/          Stable service and operator commands
-mcp/              HTTP-backed MCP tools and dependency declaration
-skills/           connect / dispatch / doctor
+skills/           connect / dispatch / doctor / get-feedback
 examples/         Executable campaign declarations and portable tasks
 docs/
   guides/         Setup and component ownership

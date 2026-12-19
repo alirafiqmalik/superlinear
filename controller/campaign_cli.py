@@ -26,7 +26,17 @@ def main(argv=None):
     for name in ("configure", "plan", "submit"):
         sub.add_parser(name).add_argument("file", type=Path, help="JSON declaration file")
     sub.add_parser("probe")
-    sub.add_parser("list")
+    listing = sub.add_parser("list")
+    listing.add_argument("--limit", type=int)
+    listing.add_argument("--after")
+    listing.add_argument("--state")
+    listing.add_argument("--task-state")
+    usage = sub.add_parser("usage", help="report job usage for a recorded bundle path")
+    usage.add_argument("project_path")
+    usage.add_argument("--days", type=int, default=14)
+    usage.add_argument("--limit", type=int, default=50)
+    usage.add_argument("--offset", type=int, default=0)
+    sub.add_parser("unity-usage-report", help="fetch Unity's emailed GPU Usage Report")
     for name in ("status", "queue", "cancel", "watch", "results"):
         command = sub.add_parser(name)
         command.add_argument("campaign_id")
@@ -35,12 +45,21 @@ def main(argv=None):
         if name == "watch":
             command.add_argument("--interval", type=int, default=30)
     args = parser.parse_args(argv)
-    routes = {"configure": ("/api/v1/backend", "PATCH"), "probe": ("/api/v1/backend/probe", "POST"), "plan": ("/api/v1/campaigns/plan", "POST"), "submit": ("/api/v1/campaigns", "POST"), "list": ("/api/v1/campaigns", "GET")}
+    routes = {"configure": ("/api/v1/backend", "PATCH"), "probe": ("/api/v1/backend/probe", "POST"), "plan": ("/api/v1/campaigns/plan", "POST"), "submit": ("/api/v1/campaigns", "POST"), "list": ("/api/v1/campaigns", "GET"),
+              "unity-usage-report": ("/api/v1/usage/unity-report", "GET")}
     try:
         if args.command in routes:
             route, method = routes[args.command]
+            if args.command == "list":
+                query = {key: getattr(args, key) for key in ("limit", "after", "state", "task_state")
+                         if getattr(args, key) is not None}
+                if query:
+                    route += "?" + urllib.parse.urlencode(query)
             payload = json.loads(args.file.read_text()) if hasattr(args, "file") else None
             result = request(args.url, route, method, payload)
+        elif args.command == "usage":
+            query = urllib.parse.urlencode({key: getattr(args, key) for key in ("project_path", "days", "limit", "offset")})
+            result = request(args.url, "/api/v1/usage/projects?" + query)
         else:
             base = "/api/v1/campaigns/" + urllib.parse.quote(args.campaign_id, safe="")
             if args.command == "watch":
@@ -50,22 +69,16 @@ def main(argv=None):
                     for event in events["events"]:
                         print(json.dumps(event, sort_keys=True), flush=True)
                     cursor = events["next_cursor"]
-                    campaign = request(args.url, base)["campaign"]
+                    campaign = request(args.url, base + "/state")["campaign"]
                     if campaign["state"] in ("completed", "failed", "cancelled"):
                         return 0 if campaign["state"] == "completed" else 1
                     time.sleep(max(15, args.interval))
-            route = base + ("/cancel" if args.command == "cancel" else "/results?after=" + str(args.after) if args.command == "results" else "")
+            route = base
+            if args.command in ("cancel", "queue"):
+                route += "/" + args.command
+            elif args.command == "results":
+                route += "/results?after=" + str(args.after)
             result = request(args.url, route, "POST" if args.command == "cancel" else "GET")
-            if args.command == "queue":
-                from collections import Counter
-                campaign = result["campaign"]
-                result = {"campaign_id": campaign["id"], "state": campaign["state"], "error": campaign.get("error"),
-                          "task_counts": dict(Counter(t["state"] for t in campaign["tasks"])),
-                          "jobs": [{"task_id": t["task_id"], "job_id": t["job_id"], "state": seen.get("state", t["state"]),
-                                    **{key: seen.get(key) for key in ("pending_reason", "node_list", "estimated_start", "observed_at")}}
-                                   for t in campaign["tasks"] if t.get("job_id") and t["state"] not in ("completed", "failed", "rejected", "cancelled", "blocked")
-                                   for seen in [t.get("observation") or {}]],
-                          "estimate_note": "Slurm start hints can change. Missing estimates remain unknown. This command reads cached controller observations."}
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
     except urllib.error.HTTPError as exc:

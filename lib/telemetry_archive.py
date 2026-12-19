@@ -2,9 +2,8 @@
 
 This module owns the schema and the `ensure` step, the dated tables and how a
 day's rows are selected (`task_accounting` rows go with their day's `task_run`
-rows), the content of a per-day summary backup and the prune that local
-retention uses, the `task_profile` rebuild, and the reads that production
-uses. Rollup computes rows from raw days and is the one other writer.
+rows), the per-day summary backup, the local retention prune, and the archive
+reads. Rollup computes rows from raw days and is the one other writer.
 Readers open the database read-only. Stdlib only; imports no controller or
 rollup code.
 """
@@ -13,7 +12,6 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import statistics
 
 from lib import paths
 
@@ -34,12 +32,6 @@ CREATE TABLE IF NOT EXISTS task_run(
   submit TEXT, start TEXT, "end" TEXT, elapsed_s REAL, wait_s REAL,
   cpu_eff REAL, mem_eff REAL, max_rss_mb REAL, state TEXT,
   exit_code INTEGER, day_utc TEXT, partition TEXT);
-CREATE TABLE IF NOT EXISTS task_profile(
-  project TEXT, skill TEXT, hardware TEXT, n INTEGER,
-  runtime_p50 REAL, runtime_p90 REAL, runtime_p95 REAL,
-  wait_p50 REAL, wait_p90 REAL, cpu_eff_p50 REAL, mem_eff_p50 REAL,
-  max_rss_p95 REAL, success_rate REAL,
-  PRIMARY KEY(project, skill, hardware));
 CREATE TABLE IF NOT EXISTS task_accounting(
   job_id TEXT PRIMARY KEY, user TEXT, account TEXT, node_list TEXT,
   job_name TEXT, qos TEXT, constraints TEXT, accounting_version INTEGER,
@@ -73,6 +65,7 @@ def ensure(conn) -> None:
     On a current archive this writes nothing.
     """
     conn.executescript(SCHEMA)
+    conn.execute("DROP TABLE IF EXISTS task_profile")
     have = {r[1] for r in conn.execute("PRAGMA table_info(task_run)")}
     if "partition" not in have:
         conn.execute("ALTER TABLE task_run ADD COLUMN partition TEXT")
@@ -90,34 +83,6 @@ def pctl(values: list[float], q: float) -> float | None:
     lo = int(pos)
     hi = min(lo + 1, len(s) - 1)
     return round(s[lo] + (s[hi] - s[lo]) * (pos - lo), 6)
-
-
-def rebuild_profile(conn) -> None:
-    """Recompute task_profile from every task_run row of `conn`."""
-    groups: dict[tuple, list[dict]] = {}
-    for r in conn.execute("SELECT project, skill, hardware, elapsed_s, wait_s, "
-                          "cpu_eff, mem_eff, max_rss_mb, state, exit_code FROM task_run"):
-        groups.setdefault((r[0], r[1], r[2]), []).append({
-            "elapsed": r[3], "wait": r[4], "cpu": r[5], "mem": r[6],
-            "rss": r[7], "state": r[8], "rc": r[9]})
-    for (proj, skill, hw), rows in sorted(groups.items()):
-        rt = [x["elapsed"] for x in rows if x["elapsed"] is not None]
-        wt = [x["wait"] for x in rows if x["wait"] is not None]
-        cpu = [x["cpu"] for x in rows if x["cpu"] is not None]
-        mem = [x["mem"] for x in rows if x["mem"] is not None]
-        rss = [x["rss"] for x in rows if x["rss"] is not None]
-        succ = [1 if (x["state"] == "COMPLETED" and x["rc"] == 0) else 0 for x in rows]
-        conn.execute(
-            "INSERT INTO task_profile VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(project,skill,hardware) DO UPDATE SET n=excluded.n, "
-            "runtime_p50=excluded.runtime_p50, runtime_p90=excluded.runtime_p90, "
-            "runtime_p95=excluded.runtime_p95, wait_p50=excluded.wait_p50, "
-            "wait_p90=excluded.wait_p90, cpu_eff_p50=excluded.cpu_eff_p50, "
-            "mem_eff_p50=excluded.mem_eff_p50, max_rss_p95=excluded.max_rss_p95, "
-            "success_rate=excluded.success_rate",
-            (proj, skill, hw, len(rows), pctl(rt, 0.5), pctl(rt, 0.9), pctl(rt, 0.95),
-             pctl(wt, 0.5), pctl(wt, 0.9), pctl(cpu, 0.5), pctl(mem, 0.5),
-             pctl(rss, 0.95), round(statistics.fmean(succ), 6) if succ else None))
 
 
 def _accounting_of_days(count: int) -> str:
@@ -159,7 +124,7 @@ def write_day(live, archive, day: str, orphan_ids=()) -> int:
 
     Copies the day's rows of every dated table, the day's accounting rows and
     the accounting rows named in `orphan_ids`, the live meta with
-    `archive_day`, and a profile of the day's task rows. Returns the number of
+    `archive_day`. Returns the number of
     dated and accounting rows copied. The caller commits.
     """
     count = 0
@@ -186,19 +151,13 @@ def write_day(live, archive, day: str, orphan_ids=()) -> int:
             count += _copy_rows(archive, live.execute(
                 f"SELECT * FROM task_accounting WHERE job_id IN ({marks})", chunk
             ), "task_accounting")
-    for table in ("task_profile", "meta"):
-        schema = live.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
-            (table,),
-        ).fetchone()[0]
-        archive.execute(schema)
+    archive.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
     archive.executemany("INSERT INTO meta VALUES(?,?)", live.execute(
         "SELECT key, value FROM meta"
     ))
     archive.execute(
         "INSERT OR REPLACE INTO meta VALUES('archive_day',?)", (day,)
     )
-    rebuild_profile(archive)
     return count
 
 
@@ -217,7 +176,7 @@ def task_run_job_ids(con) -> set[str]:
 
 
 def prune_days(con, days: list[str], orphan_ids=()) -> None:
-    """Delete `days` and their accounting, then rebuild the profile. The caller commits."""
+    """Delete `days` and their accounting. The caller commits."""
     accounting = _has_accounting(con)
     for batch_start in range(0, len(days), 500):
         batch = days[batch_start:batch_start + 500]
@@ -234,9 +193,6 @@ def prune_days(con, days: list[str], orphan_ids=()) -> None:
         chunk = orphan_ids[start:start + 500]
         marks = ",".join("?" * len(chunk))
         con.execute(f"DELETE FROM task_accounting WHERE job_id IN ({marks}) AND job_id NOT IN (SELECT job_id FROM task_run)", chunk)
-    con.execute("DELETE FROM task_profile")
-    # task_profile is derived from task_run. Rebuild it after the cut.
-    rebuild_profile(con)
 
 
 def is_fully_summarised(day: str) -> bool:

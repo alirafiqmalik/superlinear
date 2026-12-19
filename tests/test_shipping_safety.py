@@ -5,7 +5,7 @@ Ported from the phd-agentic-tools marketplace suite when plugins moved into
 standalone repositories.
 
 Scoped to the shipped code and the shipped documentation: lib/, scripts/,
-mcp/, controller/, cluster-intel/, skills/, docs/, tests/ and the root guides.
+controller/, cluster-intel/, skills/, docs/, tests/ and the root guides.
 """
 
 import subprocess
@@ -13,7 +13,7 @@ from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
-CODE_DIRS = ("lib", "scripts", "mcp", "tests", "controller", "cluster-intel")
+CODE_DIRS = ("lib", "scripts", "tests", "controller", "cluster-intel")
 DOC_DIRS = ("skills", "docs")
 ROOT_DOCS = ("README.md", "ARCHITECTURE.md", "CONTEXT.md")
 BANNED = ("pi_taqi_umass_edu", "ahmalik", "autoresearch")
