@@ -172,6 +172,17 @@ tools of the running controller. A client without the plugin can add the URL
 directly, for example `codex mcp add unity-hpc --url http://127.0.0.1:8300/mcp`.
 See [ADR 0015](docs/adr/0015-one-mcp-endpoint-in-the-controller.md).
 
+If a host gives its agents MCP servers from its own registry (for example a T3
+Code entry named `unity-hpc`), also add the server to Claude's user config with
+the same name:
+
+```bash
+claude mcp add --scope user --transport http unity-hpc http://127.0.0.1:8300/mcp
+```
+
+Claude then skips the plugin's copy, so each tool shows one time. Codex merges
+servers that have the same name and needs no extra step.
+
 ## Storage
 
 The controller keeps a Storage index of the owned roots: a daily parallel scan
