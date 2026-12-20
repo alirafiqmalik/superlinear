@@ -127,6 +127,35 @@ The manifest records the project, campaign, task, attempt, file IDs, sizes, SHA-
 
 The controller serializes writers, verifies existing objects and fills gaps on retry. It refuses conflicting content, extra files, duplicate names and shared folders. For a blocked attempt, inspect the receipt and resolve the conflict. Run `python3 -m controller.result_archive CAMPAIGN TASK ATTEMPT --retry-drive` to resume with the recorded identities. Keep older backups read-only and catalogue them by Drive ID, including same-name folders. A name match alone gives no evidence of equal content.
 
+#### Project folders and historical imports
+
+Run the following commands from the plugin directory with the controller's private settings and rclone configuration. The commands use the controller's Drive lock. Wait for any active transfer to finish.
+
+```sh
+python3 -m controller.drive_catalog projects
+python3 -m controller.drive_catalog init retrieval-study
+python3 -m controller.drive_catalog verify
+python3 -m controller.drive_catalog files retrieval-study
+python3 -m controller.drive_catalog duplicates
+python3 -m controller.drive_catalog --inventory-sha256 "$INVENTORY_DIGEST" restore "$SOURCE_ID" ./recovered.bin
+```
+
+Only `init` writes to Drive. It creates missing folders and a stable `project.json` for the chosen ID. Repeating it checks existing content and refuses conflicting metadata. The live `projects` command lists project IDs and Drive folder IDs. Initializing a folder does not submit a campaign or modify campaign settings.
+
+| Location under each project | Contents |
+| --- | --- |
+| `campaigns/` | Attempts with verified campaign, task and attempt identities |
+| `datasets/` | Research inputs |
+| `assets/` | Models, runtimes and reusable dependencies |
+| `studies/` | Experiment material spanning runs |
+| `legacy/` | Historical backups with incomplete run identity |
+
+The private `_catalog/` directory holds the import snapshot. Keep `projects.json`, `inventory.csv` and the dated records in `migration-history/` together. Use `files _unmapped` for imports without an established project. The snapshot covers historical imports. Later campaign attempts have their own manifests and controller receipts. Preserve a copy of the inventory digest and migration record outside Drive.
+
+Each inventory row records the original Drive ID and path, project, role, file size and SHA-256. It also gives the destination ID, path, object size, object SHA-256 and byte offset. Identical files can refer to a single verified object, even across projects. Some objects are uncompressed tar files with members named by SHA-256. Use the original file ID to select the correct range even when paths repeat. Restoring a historical compressed backup recovers the backup file itself.
+
+`verify` checks the pinned root, permissions, file identities, object sizes and hashes. Compare its inventory digest with the independent receipt. Supply `--inventory-sha256` before an inventory command to require an exact match. `restore` checks the containing object, reads the selected byte range, verifies the individual digest and publishes to a new local path. It never extracts member paths. `duplicates` groups nonempty source files by digest. Keep every original until a separate, owner-specific review authorizes cleanup. No catalogue command removes a file or changes sharing.
+
 ### Google API transport
 
 Without `rclone_remote`, the Google API routes use a single destination folder with generated file IDs and a journal on the controller. Route B uses Unity's credentials and uploads from the staged directory. Route A uses the verified controller copy and local credentials. A direct availability or authentication failure can fall back to A without copying a credential. A conflicting Drive object or failed digest check stops that transfer. Both routes journal [pre-generated Drive IDs](https://developers.google.com/workspace/drive/api/guides/create-file) before uploading binary files. Interrupted files may restart at byte zero under the same ID. Verification checks parent, identity, size and [SHA-256](https://developers.google.com/workspace/drive/api/reference/rest/v3/files), downloading to hash if necessary. The controller retries failures with increasing delays and retains data.

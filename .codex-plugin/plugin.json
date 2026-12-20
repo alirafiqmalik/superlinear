@@ -1,6 +1,6 @@
 {
   "name": "unity-hpc",
-  "version": "0.23.1",
+  "version": "0.24.0",
   "description": "Headless Unity HPC campaigns: portable experiment bundles, fixed hardware classes, durable scheduling and incremental results.",
   "author": {
     "name": "Ali Hamza Malik",
