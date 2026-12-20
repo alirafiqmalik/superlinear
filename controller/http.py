@@ -61,6 +61,14 @@ def _q(req: Request, key: str, default: str | None = None) -> str | None:
     return vals[0] if vals else default
 
 
+def _catalog_reply(req, observed):
+    if _q(req, "summary") != "true" or not observed:
+        return observed
+    return {"observed_at": observed.get("observed_at"),
+            "node_count": len(observed.get("nodes", [])),
+            "partition_count": len(observed.get("partitions", {}))}
+
+
 def _page_limit(req):
     limit = int(_q(req, "limit", "50"))
     if not 1 <= limit <= 100:
@@ -98,15 +106,25 @@ def _route(method: str, path: str, req: Request) -> Response:
         body = _read_json(req)
         if not isinstance(body.get("apply", False), bool):
             raise ValueError("apply must be boolean")
-        return _json(202 if body.get("apply") else 200, storage_index.reclaim(apply=body.get("apply", False)))
+        plan = storage_index.reclaim(apply=body.get("apply", False))
+        if _q(req, "summary") == "true":
+            plan["kept_for_unfinished_campaigns_count"] = len(plan.pop("kept_for_unfinished_campaigns"))
+        return _json(202 if body.get("apply") else 200, plan)
     if path == "/api/v1/backend" and method == "GET":
-        return _json(200, {"settings": campaigns.settings(), "catalog": catalog.load()})
+        return _json(200, {"settings": campaigns.settings(), "catalog": _catalog_reply(req, catalog.load())})
     if path == "/api/v1/backend" and method == "PATCH":
         return _json(200, {"settings": campaigns.configure(_read_json(req))})
     if path == "/api/v1/backend/probe" and method == "POST":
-        return _json(200, {"catalog": campaigns.probe()})
+        return _json(200, {"catalog": _catalog_reply(req, campaigns.probe())})
     if path == "/api/v1/campaigns/plan" and method == "POST":
-        return _json(200, campaigns.plan(_read_json(req)))
+        plan = campaigns.plan(_read_json(req))
+        if _q(req, "include_files") != "true":
+            plan["bundle"].pop("files")
+        if _q(req, "summary") == "true":
+            for task in plan["tasks"]:
+                for partition in task["placement"]["partitions"]:
+                    partition["matching_node_count"] = len(partition.pop("matching_nodes"))
+        return _json(200, plan)
     if path == "/api/v1/campaigns" and method == "GET":
         limit = _page_limit(req)
         after, state, task_state = (_q(req, name) for name in ("after", "state", "task_state"))
@@ -122,7 +140,8 @@ def _route(method: str, path: str, req: Request) -> Response:
     if path.startswith("/api/v1/campaigns/"):
         identity, _, rest = path.removeprefix("/api/v1/campaigns/").partition("/")
         if not rest and method == "GET":
-            return _json(200, {"campaign": campaign_store.read(identity)})
+            campaign = campaign_store.read(identity, include_files=_q(req, "include_files") == "true")
+            return _json(200, {"campaign": campaign})
         if rest == "state" and method == "GET":
             return _json(200, {"campaign": campaign_store.campaign_state(identity)})
         if rest == "queue" and method == "GET":

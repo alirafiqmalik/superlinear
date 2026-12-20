@@ -433,6 +433,19 @@ Campaign acceptance returns HTTP 202 before remote execution starts.
 | `GET /api/v1/usage/projects?project_path=...` | Read job usage for a recorded project bundle path. Optional filters are `days`, `limit`, and `offset`. |
 | `GET /api/v1/usage/unity-report` | Fetch the account-wide emailed Unity GPU Usage Report |
 
+### Reply contents
+
+By default the plan's `bundle` and the accepted campaign's `spec.bundle_manifest` contain `sha256`, `size_bytes`, and `exclusions`.
+This applies to HTTP, CLI, and MCP replies for plan, submit (including an identical resend), detail, and cancel.
+The controller keeps the ordered source inventory. To inspect its `files` array, use `POST /api/v1/campaigns/plan?include_files=true` before submission or `GET /api/v1/campaigns/{id}?include_files=true` for the frozen copy.
+These requests can return large responses. Task declarations, attempt records, result cursors, and artifact receipts are unchanged.
+
+The MCP tools request `?summary=true` on four HTTP routes.
+For `GET /api/v1/backend` and `POST /api/v1/backend/probe`, `unity_backend` reports `catalog.observed_at`, `node_count`, and `partition_count` when a catalog exists.
+For `POST /api/v1/campaigns/plan`, `unity_campaign_plan` reports `matching_node_count` for each candidate partition.
+For `POST /api/v1/storage/reclaim`, `unity_storage` reports `kept_for_unfinished_campaigns_count`, the number of distinct bundle digests protected by unfinished campaigns.
+Omit `summary` over HTTP to read the full catalog, the plan's `matching_nodes` names, or the `kept_for_unfinished_campaigns` digests.
+
 The result cursor increases monotonically.
 Clients persist `next_cursor` and resume with `after`.
 Campaign listing responses also return `next_cursor`. Pass it as `after` and repeat the same filters.

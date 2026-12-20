@@ -283,12 +283,12 @@ def _round_trip(recorder, checks, declaration, args, summary):
     checks.check("health", status == 200 and isinstance(health, dict) and health.get("ok") is True, status)
 
     # 1. Plan, then confirm that planning accepted nothing.
-    status, plan = recorder.call("plan", "POST", "/api/v1/campaigns/plan", declaration)
+    status, plan = recorder.call("plan", "POST", "/api/v1/campaigns/plan?include_files=true", declaration)
     if status == 200 and isinstance(plan, dict) and not plan.get("ready") and args.probe and _stale(plan):
         status, _ = recorder.call("probe", "POST", "/api/v1/backend/probe", learn=learn)
         checks.check("catalog probe", status == 200, status)
         recorder.call("backend", "GET", "/api/v1/backend", learn=learn)
-        status, plan = recorder.call("plan", "POST", "/api/v1/campaigns/plan", declaration)
+        status, plan = recorder.call("plan", "POST", "/api/v1/campaigns/plan?include_files=true", declaration)
     if status != 200 or not isinstance(plan, dict):
         raise Blocked(f"plan answered HTTP {status}: {plan if isinstance(plan, dict) else ''}")
     tasks = plan.get("tasks") or []

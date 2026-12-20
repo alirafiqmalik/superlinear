@@ -54,7 +54,7 @@ TOOLS: list[dict[str, Any]] = [
      "description": "Request cancellation of only the named controller campaign and its recorded jobs.",
      "inputSchema": {"type": "object", "properties": _IDENTITY, "required": ["campaign_id"]}},
     {"name": "unity_backend",
-     "description": "Read controller backend settings and the catalog age (status), or refresh the bounded live Slurm hardware and policy catalog (probe).",
+     "description": "Read backend settings and a catalog summary (status), or refresh the Slurm catalog and return its timestamp and node and partition counts (probe).",
      "inputSchema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["status", "probe"]}}}},
     {"name": "unity_accounting",
      "description": "Read archived Slurm accounting rows: requested and allocated resources, nodes, timing, and step high-water marks. Allocation counts are not time-weighted utilization.",
@@ -104,7 +104,7 @@ def _route(method: str, path: str, query: dict | None = None, payload: Any = Non
     return response.status, response.body.decode(errors="replace")
 
 
-def _campaign_file(value: Any, path: str) -> tuple[int, str]:
+def _campaign_file(value: Any, path: str, query: dict | None = None) -> tuple[int, str]:
     try:
         source = Path(str(value)).expanduser()
         if not source.is_absolute():
@@ -116,7 +116,7 @@ def _campaign_file(value: Any, path: str) -> tuple[int, str]:
             raise ValueError("campaign JSON must be an object")
     except (OSError, ValueError, TypeError) as exc:
         return 400, json.dumps({"ok": False, "error": f"cannot read campaign JSON: {exc}"})
-    return _route("POST", path, payload=specification)
+    return _route("POST", path, query, payload=specification)
 
 
 def _doctor() -> tuple[int, str]:
@@ -141,7 +141,7 @@ def _doctor() -> tuple[int, str]:
 def call(name: str, args: dict) -> tuple[int, str]:
     """Run one tool. Returns the controller's HTTP status and JSON text."""
     if name == "unity_campaign_plan":
-        return _campaign_file(args.get("specification_path"), "/api/v1/campaigns/plan")
+        return _campaign_file(args.get("specification_path"), "/api/v1/campaigns/plan", {"summary": "true"})
     if name == "unity_campaign_submit":
         return _campaign_file(args.get("specification_path"), "/api/v1/campaigns")
     if name == "unity_campaign_status":
@@ -159,9 +159,9 @@ def call(name: str, args: dict) -> tuple[int, str]:
     if name == "unity_backend":
         action = args.get("action", "status")
         if action == "probe":
-            return _route("POST", "/api/v1/backend/probe", payload={})
+            return _route("POST", "/api/v1/backend/probe", {"summary": "true"}, payload={})
         if action == "status":
-            return _route("GET", "/api/v1/backend")
+            return _route("GET", "/api/v1/backend", {"summary": "true"})
         return 400, json.dumps({"ok": False, "error": "action must be status or probe"})
     if name == "unity_accounting":
         keys = ("user", "account", "partition", "gpu_type", "since", "until", "limit", "offset")
@@ -178,7 +178,7 @@ def call(name: str, args: dict) -> tuple[int, str]:
         if action == "scan":
             return _route("POST", "/api/v1/storage/scan", payload={})
         if action == "reclaim":
-            return _route("POST", "/api/v1/storage/reclaim", payload={"apply": bool(args.get("apply"))})
+            return _route("POST", "/api/v1/storage/reclaim", {"summary": "true"}, payload={"apply": bool(args.get("apply"))})
         return 400, json.dumps({"ok": False, "error": "action must be status, scan, or reclaim"})
     if name == "unity_doctor":
         return _doctor()

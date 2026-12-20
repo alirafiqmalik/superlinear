@@ -149,31 +149,38 @@ def _decode(row):
     return value
 
 
-def _campaign(con, identity, attempts=None, *, full_declaration=False):
+def _campaign(con, identity, attempts=None):
     """The campaign row, its task rows, and the named attempt columns, if any, read in one snapshot."""
     row = con.execute("SELECT * FROM campaigns WHERE id=?", (identity,)).fetchone()
     if row is None:
         raise FileNotFoundError(f"unknown campaign: {identity}")
     value = _decode(row)
     value["tasks"] = [_decode(t) for t in con.execute("SELECT * FROM tasks WHERE campaign_id=? ORDER BY rowid", (identity,))]
-    if full_declaration:
-        bundle = con.execute(
-            "SELECT files FROM campaign_bundles JOIN bundle_inventories USING(digest) WHERE campaign_id=?",
-            (identity,)
-        ).fetchone()
-        if bundle is not None:
-            value["spec"]["tasks"] = [task["spec"] for task in value["tasks"]]
-            value["spec"]["bundle_manifest"]["files"] = json.loads(bundle["files"])
     if attempts:
         value["attempts"] = [_decode(t) for t in con.execute(f"SELECT {attempts} FROM attempts WHERE campaign_id=? ORDER BY task_id,attempt", (identity,))]
     return value
 
 
-def read(identity):
-    """The full campaign snapshot: tasks, attempts with receipts and observations, and the Result cursor."""
+def read(identity, *, include_files=False):
+    """Read the declaration, tasks, attempts and Result cursor in one snapshot.
+    Only storage verification and explicit inventory requests need source files.
+    """
     safe_id(identity, "campaign_id")
     with _read() as con:
-        value = _campaign(con, identity, "*", full_declaration=True)
+        value = _campaign(con, identity, "*")
+        spec = value["spec"]
+        if "tasks" not in spec:
+            spec["tasks"] = [task["spec"] for task in value["tasks"]]
+        if include_files:
+            bundle = con.execute(
+                "SELECT files FROM campaign_bundles JOIN bundle_inventories USING(digest) WHERE campaign_id=?",
+                (identity,)
+            ).fetchone()
+            if bundle is not None:
+                spec["bundle_manifest"]["files"] = json.loads(bundle["files"])
+        else:
+            # Before import, legacy declarations still carry the inventory inline.
+            spec.get("bundle_manifest", {}).pop("files", None)
         value["result_cursor"] = con.execute("SELECT COALESCE(MAX(cursor),0) FROM events WHERE campaign_id=?", (identity,)).fetchone()[0]
         return value
 

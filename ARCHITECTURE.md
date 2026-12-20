@@ -112,7 +112,8 @@ The Planner and the Worker ask this module; neither reads the file nor judges ag
 `$UNITY_HPC_DATA/controller/campaigns.db` is the campaign journal: campaigns, tasks, attempts, hardware locks, and result events.
 `controller/campaign_store.py` is the only code that opens it. Callers use its named operations, and each operation is one SQLite transaction, so a reader sees a transition whole or not at all.
 Writes take `BEGIN IMMEDIATE`. Reads use a snapshot on a `query_only` connection and never take the write lock, so a long listing does not delay the worker, a campaign read, or a result read.
-Campaign listings read indexed summaries in bounded pages. Full declarations are available by campaign ID.
+Campaign listings read indexed summaries in bounded pages. A detail read reconstructs the declared tasks by campaign ID.
+Campaign detail reads load a registered source inventory only on request. Storage verification and cold staging retain access to the full inventory. Legacy declarations can still contain an inline inventory, which ordinary replies omit.
 Schema setup and migrations run once for each process and database path.
 The journal stores one ordered inventory per bundle digest. Each accepted campaign references its inventory.
 `controller/bundle_storage.py` owns immutable files under `controller/bundle-objects/`. It publishes and verifies those files before acceptance commits the reference.

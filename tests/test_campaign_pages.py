@@ -16,7 +16,7 @@ def seed(identity):
     store.accept(identity, {"tasks": [task], "bundle_manifest": source}, identity, [], {"task_count": 1})
 
 
-def test_campaign_pages_preserve_order_and_keep_inventories_in_detail(tmp_data_dir, monkeypatch):
+def test_campaign_pages_preserve_order_and_legacy_inventories_are_opt_in(tmp_data_dir, monkeypatch):
     monkeypatch.setattr(store, "now", lambda: "2026-01-01T00:00:00+00:00")
     for identity in ("old", "middle", "latest"):
         seed(identity)
@@ -29,7 +29,10 @@ def test_campaign_pages_preserve_order_and_keep_inventories_in_detail(tmp_data_d
     assert status == 200
     assert [row["id"] for row in last["campaigns"]] == ["latest"]
     assert last["next_cursor"] is None
-    status, detail, _ = get(route + "/old")
+    status, detail, size = get(route + "/old")
+    assert status == 200 and size < 4096
+    assert "files" not in detail["campaign"]["spec"]["bundle_manifest"]
+    status, detail, _ = get(route + "/old", include_files="true")
     assert status == 200
     assert detail["campaign"]["spec"]["bundle_manifest"]["files"][0]["path"] == "frozen-input"
 

@@ -48,7 +48,7 @@ def import_campaign(identity, reserve_bytes):
     with campaigns.lock():
         if store.bundle_reference(identity) is not None:
             return {"outcome": "already_registered"}
-        campaign = store.read(identity)
+        campaign = store.read(identity, include_files=True)
         specification, request_hash = _identity(campaign)
         manifest = specification["bundle_manifest"]
         bundle_storage.verified_files(manifest)
@@ -67,7 +67,7 @@ def retire_campaign(identity):
         pending = [(path, info) for path, info in files if info is not None]
         if not pending:
             return {"outcome": "already_absent", "bytes": 0}
-        campaign = store.read(identity)
+        campaign = store.read(identity, include_files=True)
         reference = store.bundle_reference(identity)
         if campaign["state"] not in lifecycle.CAMPAIGN_TERMINAL or not reference or not reference["legacy_archive_sha"]:
             raise contract.Conflict("legacy files require a terminal campaign and a verified import")

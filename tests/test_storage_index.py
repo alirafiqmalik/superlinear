@@ -184,3 +184,17 @@ def test_growth_is_unknown_without_a_previous_scan(owned):
     report = storage.status()
     assert report["items"][0]["growth"] is None and "change" not in report["items"][0]
     assert report["classes"][0]["growth"] is None and report["removed"] == []
+
+
+def test_reclaim_tool_counts_protected_snapshots_without_listing_them(owned, monkeypatch):
+    from controller import mcp_tools
+
+    pinned = {SHA[0]} | {f"{i:064x}" for i in range(1000)}
+    monkeypatch.setattr(storage, "_references", lambda: ({}, pinned))
+    status, text = mcp_tools.call("unity_storage", {"action": "reclaim"})
+    assert status == 200 and len(text.encode()) < 16 * 1024
+    plan = json.loads(text)
+    assert plan["kept_for_unfinished_campaigns_count"] == len(pinned)
+    assert "kept_for_unfinished_campaigns" not in plan
+    assert plan["snapshots"] == SHA[1:3] and not plan["applied"]
+    assert storage.reclaim()["kept_for_unfinished_campaigns"] == sorted(pinned)

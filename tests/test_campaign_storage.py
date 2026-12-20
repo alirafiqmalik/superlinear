@@ -63,8 +63,9 @@ def test_new_campaigns_share_objects_and_stage_the_frozen_source(tmp_data_dir, t
     assert one["spec"]["bundle_manifest"]["sha256"] != two["spec"]["bundle_manifest"]["sha256"]
     assert not (store.root("one") / "bundle.tar.gz").exists()
     shared = hashlib.sha256(common).hexdigest()
-    assert [item["sha256"] for item in one["spec"]["bundle_manifest"]["files"] if item["path"] == "data"] == [shared]
-    assert [item["sha256"] for item in two["spec"]["bundle_manifest"]["files"] if item["path"] == "data"] == [shared]
+    for campaign in (one, two):
+        files = store.bundle_files(campaign["spec"]["bundle_manifest"]["sha256"])
+        assert [item["sha256"] for item in files if item["path"] == "data"] == [shared]
     assert len(list(bundle_storage.object_dir().glob("*/*"))) == 3
     assert "files" not in store.worker_read("one")["spec"]["bundle_manifest"]
     adapter = SlurmAdapter({"remote_root": str(remote)}, transport=LocalShell())
@@ -85,22 +86,22 @@ def test_import_retirement_and_restore_preserve_results(tmp_data_dir, tmp_path, 
     raw = declaration(source, "past")
     archive, declaration_copy = seed_legacy(raw)
     artifact = complete_legacy("past")
-    before, events = store.read("past"), store.results("past", after=0, limit=100)
+    before, events = store.read("past", include_files=True), store.results("past", after=0, limit=100)
     assert storage_cli.retire_preview("past")["outcome"] == "held"
     assert storage_cli.import_campaign("past", 0)["outcome"] == "registered"
     assert storage_cli.import_campaign("past", 0)["outcome"] == "already_registered"
     assert storage_cli.retire_preview("past")["outcome"] == "candidate"
     assert archive.is_file() and declaration_copy.is_file()
-    assert store.read("past") == before and store.results("past", after=0, limit=100) == events
+    assert store.read("past", include_files=True) == before and store.results("past", after=0, limit=100) == events
     assert storage_cli.retire_campaign("past")["outcome"] == "retired"
     assert storage_cli.retire_campaign("past")["outcome"] == "already_absent"
     assert storage_cli.retire_preview("past")["outcome"] == "already_absent"
     assert not archive.exists() and not declaration_copy.exists() and artifact.is_file()
-    assert campaigns.create(raw) == {**before, "idempotent": True}
+    assert campaigns.create(raw) == {**store.read("past"), "idempotent": True}
     restore = tmp_path / "restore"
     shutil.copytree(tmp_data_dir, restore)
     monkeypatch.setenv("UNITY_HPC_DATA", str(restore))
-    restored = store.read("past")
+    restored = store.read("past", include_files=True)
     assert restored == before and store.results("past", after=0, limit=100) == events
     with campaigns.lock(), bundle_storage.staging_archive(restored["spec"]["bundle_manifest"]["files"]) as rebuilt:
         contract_bytes = bundle_storage.import_archive(rebuilt, restored["spec"]["bundle_manifest"])
@@ -116,7 +117,7 @@ def test_cleanup_preserves_archive_when_replacement_is_missing(tmp_data_dir, tmp
     archive, reported = seed_legacy(declaration(source, "past"))
     complete_legacy("past")
     storage_cli.import_campaign("past", 0)
-    manifest = store.read("past")["spec"]["bundle_manifest"]
+    manifest = store.read("past", include_files=True)["spec"]["bundle_manifest"]
     bundle_storage.object_path(manifest["files"][0]["sha256"]).unlink()
     with pytest.raises(FileNotFoundError):
         storage_cli.retire_campaign("past")
@@ -158,7 +159,7 @@ def test_cleanup_rechecks_references_after_interrupted_acceptance(tmp_data_dir, 
     assert len(preview["objects"]) == 1
     campaigns.create(raw)
     assert storage_cli.sweep_orphans(10, apply=True)["objects"] == []
-    assert store.read("study")["spec"]["bundle_manifest"]["files"][0]["sha256"] == preview["objects"][0]
+    assert store.read("study", include_files=True)["spec"]["bundle_manifest"]["files"][0]["sha256"] == preview["objects"][0]
 
 
 def test_retire_preserves_active_and_untracked_archives(tmp_data_dir, tmp_path):

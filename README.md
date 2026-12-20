@@ -109,6 +109,10 @@ exist on the **controller machine**; this example assumes the controller started
 at the repository root. For a remote controller, use a source path on that
 machine and select its address with `UNITY_CONTROLLER` or `--url`.
 
+Plan, submit, status by ID, and cancel report the bundle digest, byte size, and
+exclusions. For the full source file inventory, add `?include_files=true` to
+the HTTP plan or campaign detail request.
+
 Results include events and artifact identities. Save `next_cursor` and pass it
 to `results --after` to resume. See [the HTTP and artifact contract](docs/backend-campaigns.md)
 for retrieving files and declaring GPU tasks or dependencies.

@@ -168,3 +168,76 @@ def test_no_second_server_definition_ships():
     """A root .mcp.json would load a second `unity-hpc` next to the plugin's in this repo."""
     assert not (ROOT / ".mcp.json").exists()
     assert not (ROOT / "mcp").exists()
+
+
+def test_campaign_replies_stay_small_with_many_source_files(tmp_data_dir, tmp_path):
+    from controller import campaigns, campaign_store as store, catalog
+
+    campaigns.configure({"account": "pi_test", "remote_root": "/work/pi_test/controller"})
+    campaigns._write_json(catalog.path(), {"nodes": [{"name": "cpu001", "partitions": ["cpu"],
+                                                       "cpus": 16, "memory_mb": 65536}]})
+    source = tmp_path / "source"
+    source.mkdir()
+    for index in range(512):
+        (source / f"input-{index}").write_bytes(b"x")
+    spec = {"schema_version": 1, "campaign_id": "study", "bundle": {"path": str(source)},
+            "tasks": [{"task_id": "evaluate", "argv": ["true"], "outputs": ["result.json"]}]}
+    path = tmp_path / "campaign.json"
+    path.write_text(json.dumps(spec))
+    by_path = {"specification_path": str(path)}
+    by_id = {"campaign_id": "study"}
+    route = "/api/v1/campaigns"
+    audit = handle(Request("POST", route + "/plan", {"include_files": ["true"]}, path.read_bytes()))
+    inventory = json.loads(audit.body)["bundle"]
+    assert len(inventory["files"]) == 512
+    summary = {key: inventory[key] for key in ("sha256", "size_bytes", "exclusions")}
+
+    for action, args, method, suffix in [
+        ("plan", by_path, "POST", "/plan"),
+        ("submit", by_path, "POST", ""),
+        ("status", {}, "GET", ""),
+        ("status", by_id, "GET", "/study"),
+        ("cancel", by_id, "POST", "/study/cancel"),
+        ("results", by_id, "GET", "/study/results"),
+    ]:
+        response = handle(Request(method, route + suffix, body=path.read_bytes() if args == by_path else b""))
+        assert response.status in (200, 202)
+        assert len(response.body) < 16 * 1024, (method, route + suffix)
+        name = "unity_campaign_" + action
+        status, reply = rpc("tools/call", {"name": name, "arguments": args})
+        assert status == 200 and not reply["result"]["isError"]
+        assert len(json.dumps(reply).encode()) < 16 * 1024, (name, suffix)
+        http_body = json.loads(response.body)
+        tool_body = json.loads(reply["result"]["content"][0]["text"])
+        if action == "plan":
+            assert http_body["tasks"][0]["placement"]["partitions"][0]["matching_nodes"] == ["cpu001"]
+            placement = tool_body["tasks"][0]["placement"]["partitions"][0]
+            assert placement["matching_node_count"] == 1 and "matching_nodes" not in placement
+        for body in (http_body, tool_body):
+            if action == "plan":
+                assert body["bundle"] == summary
+            elif "campaign" in body:
+                campaign = body["campaign"]
+                assert campaign["spec"]["bundle_manifest"] == summary
+                assert campaign["spec"]["tasks"] == [campaign["tasks"][0]["spec"]]
+
+    assert store.bundle_files(summary["sha256"]) == inventory["files"]
+    detail = handle(Request("GET", route + "/study", {"include_files": ["true"]}))
+    assert json.loads(detail.body)["campaign"]["spec"]["bundle_manifest"] == inventory
+
+
+@pytest.mark.parametrize("action", ["status", "probe"])
+def test_backend_tool_summarizes_the_catalog(tmp_data_dir, monkeypatch, action):
+    from controller import campaigns, catalog
+
+    observed = {"observed_at": "2026-01-01T00:00:00+00:00",
+                "nodes": [{"name": f"cpu{i}"} for i in range(2000)], "partitions": {"cpu": {}}}
+    monkeypatch.setattr(catalog, "load", lambda: observed)
+    monkeypatch.setattr(campaigns, "probe", lambda: observed)
+    error, report = call("unity_backend", {"action": action})
+    assert not error
+    assert len(json.dumps(report).encode()) < 16 * 1024
+    assert report["catalog"]["observed_at"] == observed["observed_at"]
+    assert report["catalog"]["node_count"] == 2000
+    assert report["catalog"]["partition_count"] == 1
+    assert json.loads(handle(Request("GET", "/api/v1/backend")).body)["catalog"] == observed
