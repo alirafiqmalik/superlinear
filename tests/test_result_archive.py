@@ -1,7 +1,9 @@
 """Managed attempts through terminal observation, staged files, local retrieval and archive."""
 
 import json
+import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -13,7 +15,7 @@ from controller.campaign_slurm import SlurmAdapter
 
 @pytest.fixture
 def attempt(tmp_data_dir, tmp_path, monkeypatch):
-    def prepare(role="home", direct=True, result_bytes=50, outcome="COMPLETED"):
+    def prepare(role="home", direct=True, result_bytes=50, outcome="COMPLETED", remote=None):
         def location(name):
             anchor = tmp_path / name
             anchor.mkdir()
@@ -23,13 +25,15 @@ def attempt(tmp_data_dir, tmp_path, monkeypatch):
         results = location(role)
         if role == "home":
             results["buffer_percent"] = 10
-        drive = archive.validate_drive({"folder_id": "fixture_folder", "direct": direct, "retention_seconds": 0})
+        drive = archive.validate_drive({"folder_id": "fixture_folder", "direct": direct, "retention_seconds": 0,
+                                        **({"rclone_remote": remote} if remote else {})})
         policy = {"scratch": scratch, "results": results, "drive": drive}
         backend = {**campaigns.DEFAULTS, "managed_storage": policy, "remote_root": scratch["path"],
                    "quota_pool": "scratch", "quota_anchor": scratch["quota_anchor"]}
         task = {"task_id": "prepare", "outputs": ["nested/result"], "argv": ["true"]}
         spec = contract.validate({"schema_version": 1, "campaign_id": "study", "bundle": {"path": str(tmp_path)},
-                                  "tasks": [task], "storage_bytes": 500, "result_bytes": result_bytes})
+                                  "tasks": [task], "storage_bytes": 500, "result_bytes": result_bytes,
+                                  **({"project_id": "thesis"} if remote else {})})
         spec["backend"] = backend
         store.accept("study", spec, "request", [], {})
         store.record_intent("study", "prepare", lifecycle.intent(1, "example"))
@@ -251,7 +255,13 @@ def test_direct_conflict_never_falls_back_or_reclaims(attempt, monkeypatch):
     archive.process(lambda _: adapter, upload=True)
     record, = store.read("study")["result_archives"]
     assert calls == [adapter]
-    assert record["state"] == "local" and record["error"]
+    assert record["state"] == "blocked" and "(conflict)" in record["error"]
+    archive.process(lambda _: adapter, upload=True)
+    assert calls == [adapter]
+    monkeypatch.setattr(sys, "argv", ["result_archive", "study", record["task_id"], str(record["attempt"]), "--retry-drive"])
+    archive.main()
+    resumed, = store.read("study")["result_archives"]
+    assert resumed["state"] == "local" and resumed["manifest"] == record["manifest"]
     assert (target / "nested/result").exists()
 
 
@@ -299,3 +309,123 @@ def test_large_managed_pull_scales_rsync_timeout(monkeypatch, tmp_path):
     adapter.transfer(tmp_path, "example", pull=True, size_bytes=10 * 1024 ** 3)
     assert observed == [300, 300 + 10 * 1024]
     assert cluster_access.transfer_timeout(15 * 10 ** 12) == 7 * 86400
+
+
+@pytest.fixture
+def layout(monkeypatch):
+    """Exercise result delivery with an in-memory archive transport."""
+    import controller
+    calls = []
+    module = types.ModuleType("controller.drive_layout")
+    state = {"fail_after": None, "mark": True}
+
+    def deliver(remote, root_id, project_id, campaign_id, task_id, attempt, local, manifest, save):
+        calls.append(("deliver", remote, root_id, project_id, campaign_id, task_id, attempt, local, manifest))
+        for number, row in enumerate(manifest):
+            if state["fail_after"] == number:
+                raise TimeoutError("credential details should be private")
+            if state["mark"]:
+                row.update(route="A", drive_id=f"id{number}", verified=True)
+            save()
+
+    def verify(remote, root_id, project_id, campaign_id, task_id, attempt, local, manifest):
+        calls.append(("verify", remote, root_id, project_id, campaign_id, task_id, attempt, local, list(manifest)))
+        if state.get("verify_error"):
+            raise RuntimeError("unverified")
+
+    module.deliver, module.verify = deliver, verify
+    monkeypatch.setitem(sys.modules, "controller.drive_layout", module)
+    monkeypatch.setattr(controller, "drive_layout", module, raising=False)
+    from controller import drive_transfer as drive
+    for name in ("generate_id", "upload", "verify"):
+        monkeypatch.setattr(drive, name, lambda *_a, **_kw: pytest.fail("API transport used for the layout route"))
+    return calls, state
+
+
+def test_validate_drive_remote_is_opt_in_strict_and_never_direct():
+    base = {"folder_id": "fixture_folder"}
+    assert "rclone_remote" not in archive.validate_drive(base)
+    assert archive.validate_drive({**base, "direct": True})["direct"] is True
+    assert archive.validate_drive({**base, "direct": False, "rclone_remote": "gdrive_1"})["rclone_remote"] == "gdrive_1"
+    for remote in ["gdrive:", "gdrive:path", "a/b", "", ".hidden", "-x", "a b", "x" * 65, None, 5]:
+        with pytest.raises(contract.CampaignError, match="rclone_remote"):
+            archive.validate_drive({**base, "direct": False, "rclone_remote": remote})
+    for direct in [{}, {"direct": True}]:
+        with pytest.raises(contract.CampaignError, match="direct"):
+            archive.validate_drive({**base, **direct, "rclone_remote": "gdrive"})
+
+
+def test_layout_delivery_is_verified_once_and_reclaim_reverifies(attempt, layout, monkeypatch):
+    calls, _ = layout
+    adapter, output, target, live = attempt(direct=False, remote="gdrive")
+    archive.process(lambda _: adapter)
+    archive.process(lambda _: adapter, upload=True)
+    record, = store.read("study")["result_archives"]
+    assert record["state"] == "verified"
+    assert record["manifest"][0]["verified"] is True
+    assert record["manifest"][0]["route"] == "A" and record["manifest"][0]["drive_id"] == "id0"
+    (kind, remote, root, project, campaign, task, number, local, manifest), = calls
+    assert (kind, remote, root, project, campaign, task, number) == ("deliver", "gdrive", "fixture_folder", "thesis", "study", "prepare", 1)
+    assert local == archive._local(record) and manifest[0]["path"] == "nested/result"
+    campaigns.tick("study", adapter=adapter)
+    assert not archive.reclaim(store.read("study"), "prepare", 1, adapter=adapter, live=live)["applied"]
+    assert len(calls) == 1
+    layout[1]["verify_error"] = True
+    with pytest.raises(RuntimeError, match="unverified"):
+        archive.reclaim(store.read("study"), "prepare", 1, adapter=adapter, live=live, apply=True)
+    assert (target / "nested/result").is_file() and (output / "nested/result").is_file()
+    layout[1]["verify_error"] = False
+    assert archive.reclaim(store.read("study"), "prepare", 1, adapter=adapter, live=live, apply=True)["applied"]
+    kind, remote, root, project, campaign, task, number, local, manifest = calls[-1]
+    assert (kind, remote, root, project, campaign, task, number) == ("verify", "gdrive", "fixture_folder", "thesis", "study", "prepare", 1)
+    assert manifest[0]["sha256"] and not (target / "nested/result").exists() and not (output / "nested/result").exists()
+    assert store.read("study")["result_archives"][0]["state"] == "reclaimed"
+
+
+def test_layout_failure_or_unmarked_rows_never_mark_verified(attempt, layout):
+    calls, state = layout
+    adapter, _, target, live = attempt(direct=False, remote="gdrive")
+    archive.process(lambda _: adapter)
+    state["fail_after"] = 0
+    archive.process(lambda _: adapter, upload=True)
+    record, = store.read("study")["result_archives"]
+    assert record["state"] == "local" and record["error"] and "credential details" not in json.dumps(store.read("study"))
+    state.update(fail_after=None, mark=False)
+    store.update_archive(record, "local")
+    archive.process(lambda _: adapter, upload=True)
+    record, = store.read("study")["result_archives"]
+    assert record["state"] == "local" and record["error"]
+    campaigns.tick("study", adapter=adapter)
+    with pytest.raises(contract.CampaignError, match="Drive verification"):
+        archive.reclaim(store.read("study"), "prepare", 1, adapter=adapter, live=live, apply=True)
+    state["mark"] = True
+    store.update_archive(record, "local")
+    archive.process(lambda _: adapter, upload=True)
+    assert store.read("study")["result_archives"][0]["state"] == "verified"
+    assert (target / "nested/result").exists() and len(calls) == 3
+
+
+def test_layout_requires_intact_local_copy_before_delivery(attempt, layout):
+    calls, _ = layout
+    adapter, _, _, _ = attempt(direct=False, remote="gdrive")
+    archive.process(lambda _: adapter)
+    record, = store.read("study")["result_archives"]
+    (archive._local(record) / "nested/result").write_text("changed")
+    archive.process(lambda _: adapter, upload=True)
+    assert calls == [] and store.read("study")["result_archives"][0]["state"] == "local"
+
+
+def test_absent_remote_keeps_api_transport(attempt, monkeypatch):
+    from controller import drive_transfer as drive
+    module = types.ModuleType("controller.drive_layout")
+    module.deliver = module.verify = lambda *_a, **_kw: pytest.fail("layout route used without rclone_remote")
+    monkeypatch.setitem(sys.modules, "controller.drive_layout", module)
+    adapter, _, _, live = attempt(direct=True)
+    monkeypatch.setattr(drive, "generate_id", lambda _: "preallocated")
+    monkeypatch.setattr(drive, "upload", lambda *_a, **_kw: None)
+    monkeypatch.setattr(drive, "verify", lambda *_a, **_kw: None)
+    archive.process(lambda _: adapter)
+    archive.process(lambda _: adapter, upload=True)
+    assert store.read("study")["result_archives"][0]["manifest"][0]["route"] == "B"
+    campaigns.tick("study", adapter=adapter)
+    assert not archive.reclaim(store.read("study"), "prepare", 1, adapter=adapter, live=live)["applied"]

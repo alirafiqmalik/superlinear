@@ -386,7 +386,13 @@ def _finished(con, before=None):
 # ---------------------------------------------------------------- cluster operations
 
 def _read_one_quota(backend, pool) -> dict:
-    result = _transport(backend).run("df -B1 --output=size,used,avail " + shlex.quote(pool["quota_path"]) + " | tail -n 1", timeout=60)
+    path = pool["quota_path"]
+    if re.match(r"^/scratch[0-9]*/", path):
+        from controller.storage_placement import quota_probe
+        command = quota_probe(path, path, "scratch")
+    else:
+        command = "df -B1 --output=size,used,avail " + shlex.quote(path) + " | tail -n 1"
+    result = _transport(backend).run(command, timeout=60)
     words = result.stdout.split()
     if result.returncode or len(words) != 3 or not all(w.isdigit() for w in words):
         raise RuntimeError(f"quota reading failed for pool {pool['name']}: " + (result.stderr or result.stdout)[-500:])

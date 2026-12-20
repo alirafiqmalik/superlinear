@@ -6,7 +6,7 @@ import subprocess
 import time
 from itertools import combinations
 
-from controller import campaign_contract as contract, storage_placement
+from controller import campaign_contract as contract, storage_placement, storage_scan
 
 SCRATCH_CAP_BYTES = 15_000_000_000_000
 COMMON_KEYS = {"path", "quota_anchor", "quota_pool", "headroom_bytes", "eligible"}
@@ -27,7 +27,8 @@ def _location(raw, name):
     if type(raw["eligible"]) is not bool:
         raise contract.CampaignError(f"{label}.eligible must be boolean")
     value = dict(raw)
-    if anchor.parts[1] != {"scratch": "scratch", "home": "home", "pi": "work"}[name]:
+    mount = {"scratch": r"scratch[0-9]*", "home": "home", "pi": "work"}[name]
+    if not re.fullmatch(mount, anchor.parts[1]):
         raise contract.CampaignError(f"{label} has the wrong quota anchor mount")
     if name == "pi" and len(anchor.parts) < 4:
         raise contract.CampaignError(f"{label} quota anchor must be inside an owned allocation folder")
@@ -70,12 +71,23 @@ def parse(raw):
     return value
 
 
+def _layout_project(spec):
+    """The deterministic Drive layout names the project, so it must be a plain path component."""
+    project = contract.safe_id(spec.get("project_id"), "project_id")
+    if project in (".", "..") or storage_scan.denied_path(project):
+        raise contract.CampaignError("project_id cannot name a credential path")
+    contract.reject_credentials(project)
+    return project
+
+
 def declaration(config, spec, bundle_size):
     from controller import managed_assets
     scratch_bytes = contract.validate_storage_bytes(spec)
     if scratch_bytes is None or scratch_bytes < bundle_size:
         raise contract.CampaignError(f"storage_bytes must be declared and cover the {bundle_size}-byte bundle")
     result_bytes = contract._positive(spec.get("result_bytes"), "result_bytes", 2**63 - 1)
+    if config.get("drive", {}).get("rclone_remote"):
+        _layout_project(spec)
     managed_assets.validate(spec)
     assets = managed_assets.resolve(config.get("assets", {}), spec)
     return scratch_bytes, result_bytes, assets

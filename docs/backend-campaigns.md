@@ -54,7 +54,7 @@ scripts/hpc-campaign probe
 
 ### Campaign storage placement
 
-For scratch execution, separate personal and shared result quotas, pinned inputs and verified Drive transfers, use [managed campaign storage](managed-campaign-storage.md). It requires both `storage_bytes` and `result_bytes`. The following ordered job locations apply when managed storage is disabled.
+For scratch execution, separate personal and shared result quotas, pinned inputs and verified Drive transfers, use [managed campaign storage](managed-campaign-storage.md). It requires both `storage_bytes` and `result_bytes`. The private Drive layout also requires a stable `project_id`. The following ordered job locations apply when managed storage is disabled.
 
 Set `storage_locations` in the backend settings to enable quota-aware placement for new campaigns. List locations in preference order. Keep the quota anchors and campaign roots inside the operator's owned directories.
 

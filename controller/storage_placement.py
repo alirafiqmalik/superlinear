@@ -55,7 +55,39 @@ def parse_locations(raw):
     return locations
 
 
-_PROBE = """\
+_SCRATCH_QUOTA = r"""
+import re
+import subprocess
+from decimal import Decimal
+
+def scratch_quota(mount, output, free):
+    # squota rounds values for display. Allow one displayed unit of error
+    # and bound both decimal and binary interpretations conservatively.
+    def bound(word, upper):
+        match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([KMGT]?)B", word)
+        if not match:
+            raise ValueError("unknown scratch quota unit")
+        amount, unit = match.groups()
+        value = Decimal(amount)
+        if not unit:
+            return int(value)
+        step = Decimal(1).scaleb(value.as_tuple().exponent)
+        return int((value + step if upper else value - step)
+                   * (1024 if upper else 1000) ** " KMGT".index(unit))
+
+    rows = [line.split() for line in output.splitlines() if line.split()[:1] == [mount]]
+    if len(rows) != 1 or len(rows[0]) != 5:
+        raise ValueError("missing or ambiguous scratch quota")
+    _, used, soft, hard, _ = rows[0]
+    used, total = bound(used, True), bound(hard, False)
+    if soft != "0B":
+        total = min(total, bound(soft, False))
+    if not 0 <= used < total <= 15_000_000_000_000:
+        raise ValueError("no verified scratch capacity")
+    return total, used, min(free, total - used)
+"""
+
+_PROBE = _SCRATCH_QUOTA + """\
 from contextlib import ExitStack
 import os
 import sys
@@ -97,7 +129,13 @@ with ExitStack() as stack:
     if managed:
         if managed == ["scratch"] and os.fstat(directory).st_uid != os.getuid():
             sys.exit("scratch workspace is not owned by the operator")
-        print(quota.f_blocks * quota.f_frsize, (quota.f_blocks - quota.f_bfree) * quota.f_frsize, quota.f_bavail * quota.f_frsize)
+        total = quota.f_blocks * quota.f_frsize
+        free = quota.f_bavail * quota.f_frsize
+        if managed == ["scratch"] and total > 15_000_000_000_000:
+            output = subprocess.check_output(["/modules/user-resources/bin/squota"], text=True, timeout=6)
+            print(*scratch_quota(anchor.split("/")[1], output, free))
+        else:
+            print(total, (quota.f_blocks - quota.f_bfree) * quota.f_frsize, free)
     else:
         print(quota.f_bavail * quota.f_frsize)
 """

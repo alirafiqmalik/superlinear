@@ -5,7 +5,7 @@ Use this mode for campaigns that compute in an allocated scratch directory, keep
 ## Before enabling the policy
 
 1. Verify ownership, directory-specific quota readings, permitted result staging, compute-node mounts, effective container mounts and connectivity with the site. Mark a location eligible only after those checks. Keep scratch, personal and group quota pool names distinct and stable. Confirm that scratch reports the user quota across allocations. A mount-wide reading cannot establish it.
-2. Record the actual scratch allocation path and expiry, with enough margin for queue delays, retries and transfers. Renew the allocation through the site and update the expiry for the same path and pool. The controller does not allocate or renew scratch. It rejects missing, unowned or expired scratch, or a reported scratch capacity above 15,000,000,000,000 bytes. Check the site's units before enabling it.
+2. Record the actual scratch allocation path and expiry, with enough margin for queue delays, retries and transfers. Renew the allocation through the site and update the expiry for the same path and pool. The controller does not allocate or renew scratch. It rejects missing, unowned or expired scratch, or an unverified scratch quota. On numbered scratch mounts such as `/scratch4`, the filesystem may report more than 15,000,000,000,000 bytes. The controller then reads the current user's `squota` row for that mount, rounds usage up and limits down, and also checks physical free space. An unknown reading blocks admission.
 3. Set up the local Drive route first. Enable direct transfer only when the isolated Unity Python, credentials, network and destination have passed a synthetic test. Both routes need access to the same Drive folder and file IDs. Keep the controller journal, bundle objects, local results and their backups outside the cluster.
 4. Pause new admissions for cutover. Resolve unfinished campaigns and outstanding transfers. Confirm every active runner submits both estimates. Preserve the previous settings and historical roots for rollback.
 
@@ -101,14 +101,37 @@ Read `result_archives` in campaign detail for status, routes and file counts. Re
 | `protected` | Staging failed and a verified local recovery copy exists. Restore capacity and wait for retry. If staging cannot resume, review the copy and use the recovery command below. |
 | `empty` | No selected files were available. Check scheduler outcome and missing outputs. |
 | `local` | Local verification succeeded. Drive work is pending or retrying. |
+| `blocked` | Drive reported a conflict, invalid input or failed verification. Keep all copies. |
 | `verified` | All selected Drive files verified. Retention and cleanup approval still apply. |
 | `reclaimed` | The operator reclaimed the exact retained files. Local copies and Drive remain. |
 
 With explicit approval to use the protected local copy, run `python3 -m controller.result_archive CAMPAIGN TASK ATTEMPT --use-recovery` on the controller. This queues route A and allows reconciliation to proceed. Cancellation also releases a protected attempt to route A. These exceptional copies always require manual cleanup review. Do not move an in-flight attempt. Monitor scratch expiry until all valuable data has a verified copy elsewhere.
 
-Route B uses Unity's credentials and uploads from the staged directory. Route A uses the verified controller copy and local credentials. A direct availability or authentication failure can fall back to A without copying a credential. A conflicting Drive object or failed digest check stops that transfer. Both routes journal [pre-generated Drive IDs](https://developers.google.com/workspace/drive/api/guides/create-file) before uploading binary files. Interrupted files may restart at byte zero under the same ID. Verification checks parent, identity, size and [SHA-256](https://developers.google.com/workspace/drive/api/reference/rest/v3/files), downloading to hash if necessary. The controller retries failures with increasing delays and retains data.
+### Private project archives
 
-### Credentials
+For a private My Drive archive, create one top-level `unity_experiments` folder. Pin its Google Drive ID, keep it private and configure a Google Drive remote in the controller service account's local rclone configuration. This mode uses the verified controller copy (route A). It requires Linux and rclone with Drive SHA-256, ownership, permissions and original ID support. Version 1.76.0 was tested. Set the following policy in private backend settings.
+
+```json
+{"folder_id":"REPLACE_WITH_DRIVE_FOLDER_ID","rclone_remote":"research","direct":false,"retention_seconds":604800}
+```
+
+Add a stable `project_id` such as `retrieval-study` to each new campaign. This is part of the declaration. Reuse the same identifier across campaigns in the same project. The controller writes each archive under
+
+```text
+My Drive/unity_experiments/<project_id>/campaigns/<campaign_id>/<task_id>/a<attempt>/
+  files/<original relative output or checkpoint path>
+  manifest.json
+```
+
+The manifest records the project, campaign, task, attempt, file IDs, sizes, SHA-256 hashes and relative paths. It is published last. The controller journal retains its ID and SHA-256. Inspect the campaign with `include_files=true` for receipts. To restore, download the manifest by its recorded ID, check the pinned folder and attempt, then restore each file by ID into a fresh directory, verifying its size and SHA-256. Preserve the journal independently.
+
+The controller serializes writers, verifies existing objects and fills gaps on retry. It refuses conflicting content, extra files, duplicate names and shared folders. For a blocked attempt, inspect the receipt and resolve the conflict. Run `python3 -m controller.result_archive CAMPAIGN TASK ATTEMPT --retry-drive` to resume with the recorded identities. Keep older backups read-only and catalogue them by Drive ID, including same-name folders. A name match alone gives no evidence of equal content.
+
+### Google API transport
+
+Without `rclone_remote`, the Google API routes use a single destination folder with generated file IDs and a journal on the controller. Route B uses Unity's credentials and uploads from the staged directory. Route A uses the verified controller copy and local credentials. A direct availability or authentication failure can fall back to A without copying a credential. A conflicting Drive object or failed digest check stops that transfer. Both routes journal [pre-generated Drive IDs](https://developers.google.com/workspace/drive/api/guides/create-file) before uploading binary files. Interrupted files may restart at byte zero under the same ID. Verification checks parent, identity, size and [SHA-256](https://developers.google.com/workspace/drive/api/reference/rest/v3/files), downloading to hash if necessary. The controller retries failures with increasing delays and retains data.
+
+### Google API credentials
 
 On each transfer host use only the account's private `~/.secrets/clouds/gdrive/`. Use mode 0700 on each directory from `.secrets` down and 0600 on each regular file. Use OAuth `client_secret.json` with `token.json`, or a suitable `service-account.json` alone. Symlinks, extra links, wrong owners and unsafe modes fail closed. No Unity Google credentials are needed for A. Use `google-api-python-client`, `google-auth`, `google-auth-httplib2` and `httplib2` in the transfer interpreter. The Unity helper runs isolated Python, so user site packages alone are insufficient. Token refresh stays in memory. Reauthorize privately if required.
 
@@ -118,4 +141,4 @@ Never put keys or tokens in campaign JSON, project files, command arguments, log
 
 Review a single terminal attempt with `python3 -m controller.result_archive CAMPAIGN TASK ATTEMPT`. Only after approval, add `--apply` to reverify Drive and local copies and remove matching selected files from its result directory and the final attempt's scratch output. Other scratch files, logs, shared assets, historical trees and unknown files stay in place. The separate `hpc-storage --pool NAME reclaim` operation covers only source snapshots. Neither operation authorizes historical cleanup.
 
-For rollback, pause admission, keep the journal and all roots, drain managed transfers and restore the previous settings for new work. Keep a compatible controller until every managed campaign and archive is resolved. Verify restore receipts, scientific evidence, model pins, dependencies and link reconstruction before presenting any historical path for removal.
+For rollback, pause admission, keep the journal and all roots, drain managed transfers and restore the previous settings for new work. Keep a controller that understands the frozen archive layout until every managed campaign and archive is resolved. Verify restore receipts, scientific evidence, model pins, dependencies and link reconstruction before presenting any historical path for removal.

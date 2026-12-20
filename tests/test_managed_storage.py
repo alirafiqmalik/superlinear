@@ -300,3 +300,76 @@ def test_runner_to_worker_to_verified_local_result(campaign, config, tmp_path, m
     assert len(submissions) == 1
     assert campaigns.artifact("study", "run", "result").read_bytes() == b"SAMPLE"
     assert final["result_archives"][0]["manifest"][0]["sha256"] == hashlib.sha256(b"SAMPLE").hexdigest()
+
+
+def test_drive_rclone_remote_is_opt_in_and_requires_direct_false(config):
+    assert "rclone_remote" not in managed_storage.parse(config)["drive"]
+    config["drive"] = {"folder_id": "fixture_folder", "direct": False, "rclone_remote": "gdrive"}
+    assert managed_storage.parse(config)["drive"]["rclone_remote"] == "gdrive"
+    for drive in [{"rclone_remote": "gdrive"}, {"direct": True, "rclone_remote": "gdrive"},
+                  {"direct": False, "rclone_remote": "gdrive:"}, {"direct": False, "rclone_remote": "my drive"}]:
+        config["drive"] = {"folder_id": "fixture_folder", **drive}
+        with pytest.raises(CampaignError, match="rclone_remote|direct"):
+            managed_storage.parse(config)
+
+
+@pytest.mark.parametrize("project", [None, 5, "", ".", "..", "a/b", ".secrets", "token.json", "client_secret.json",
+                                     "service-account.json", "x" * 102])
+def test_layout_declaration_requires_safe_project_id(config, project):
+    config["drive"] = {"folder_id": "fixture_folder", "direct": False, "rclone_remote": "gdrive"}
+    policy = managed_storage.parse(config)
+    spec = {"storage_bytes": 30, "result_bytes": 5, "tasks": []}
+    if project is not None:
+        spec["project_id"] = project
+    with pytest.raises(CampaignError):
+        managed_storage.declaration(policy, spec, 10)
+    assert managed_storage.declaration(policy, {**spec, "project_id": "thesis.v2"}, 10)[:2] == (30, 5)
+    legacy = managed_storage.parse({**config, "drive": {"folder_id": "fixture_folder"}})
+    assert managed_storage.declaration(legacy, spec, 10)[:2] == (30, 5)
+
+
+def test_layout_acceptance_checks_project_before_publication_and_retry_is_identical(campaign, config, monkeypatch):
+    config["drive"] = {"folder_id": "fixture_folder", "direct": False, "rclone_remote": "gdrive"}
+    campaigns.configure({"managed_storage": config})
+    quotas = Quotas()
+    monkeypatch.setattr(campaigns, "SlurmAdapter", lambda settings: quotas)
+    with monkeypatch.context() as patch:
+        patch.setattr(campaigns.bundle_storage, "publish", lambda *args: pytest.fail("published bundle"))
+        for project in (None, "..", ".secrets"):
+            with pytest.raises(CampaignError):
+                campaigns.create({**campaign, **({"project_id": project} if project else {})})
+        with pytest.raises(CampaignError, match="project_id"):
+            campaigns.plan(campaign)
+    request = {**campaign, "project_id": "thesis"}
+    assert campaigns.plan(request)["campaign_id"] == "study"
+    accepted = campaigns.create(request)
+    assert accepted["spec"]["project_id"] == "thesis"
+    assert accepted["spec"]["backend"]["managed_storage"]["drive"]["rclone_remote"] == "gdrive"
+    calls = list(quotas.calls)
+    # The settings may change later; an identical resubmission still reads the frozen declaration.
+    config["drive"] = {"folder_id": "fixture_folder"}
+    campaigns.configure({"managed_storage": config})
+    retried = campaigns.create(request)
+    assert retried["idempotent"] and quotas.calls == calls
+    with pytest.raises(CampaignError, match="different declaration"):
+        campaigns.create({**request, "project_id": "other"})
+
+
+def test_numbered_scratch_uses_only_matching_personal_quota(config):
+    from controller import storage_placement
+    config["scratch"].update(location("/scratch4/workspace/operator", "scratch"))
+    managed_storage.parse(config)
+    functions = {}
+    exec(storage_placement._SCRATCH_QUOTA, functions)
+    read = functions["scratch_quota"]
+    report = "Space Used Soft Quota %Full\nscratch3 1.0TB 0B 5.0TB 20%\nscratch4 1.0KB 0B 5.0TB 0%"
+    total, used, avail = read("scratch4", report, 10**14)
+    assert total == 4_900_000_000_000 and used >= 1024 and avail == total - used
+    assert read("scratch4", report, 100)[2] == 100
+    for value in ("", report + "\nscratch4 0B 0B 5.0TB 0%", report.replace("1.0KB", "?"),
+                  report.replace("5.0TB", "0B"), report.replace("1.0KB", "5.0TB")):
+        with pytest.raises(ValueError):
+            read("scratch4", value, 10**14)
+    config["scratch"].update(location("/scratch-user/workspace/operator", "scratch"))
+    with pytest.raises(CampaignError):
+        managed_storage.parse(config)

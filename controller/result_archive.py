@@ -17,13 +17,36 @@ from controller.campaign_slurm import output_dir, remote_root
 from lib import paths
 
 
+RCLONE_REMOTE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+
+
 def validate_drive(raw):
-    if (not isinstance(raw, dict) or raw.keys() - {"folder_id", "direct", "retention_seconds"}
+    """`rclone_remote` is opt-in. Without it, the frozen shape and the API transport stay unchanged."""
+    if (not isinstance(raw, dict) or raw.keys() - {"folder_id", "direct", "retention_seconds", "rclone_remote"}
             or not isinstance(raw.get("folder_id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{10,128}", raw["folder_id"])
             or type(raw.get("direct", False)) is not bool):
         raise contract.CampaignError("drive requires folder_id, optional direct and retention_seconds")
     retention = contract._positive(raw.get("retention_seconds", 604800), "retention_seconds", 2**31 - 1, 0)
-    return {"folder_id": raw["folder_id"], "direct": raw.get("direct", False), "retention_seconds": retention}
+    value = {"folder_id": raw["folder_id"], "direct": raw.get("direct", False), "retention_seconds": retention}
+    if "rclone_remote" in raw:
+        remote = raw["rclone_remote"]
+        if not isinstance(remote, str) or not RCLONE_REMOTE.fullmatch(remote):
+            raise contract.CampaignError("drive.rclone_remote must be a simple remote name without a colon")
+        if raw.get("direct", False) is not False or "direct" not in raw:
+            raise contract.CampaignError("drive.rclone_remote requires direct to be false")
+        value["rclone_remote"] = remote
+    return value
+
+
+def _layout(campaign):
+    """The pinned rclone remote, Drive root and project when this campaign froze the layout route, else None."""
+    policy = campaign["spec"]["backend"]["managed_storage"]["drive"]
+    remote = policy.get("rclone_remote")
+    if remote is None:
+        return None
+    if not isinstance(remote, str) or not RCLONE_REMOTE.fullmatch(remote) or policy.get("direct") is not False:
+        raise contract.CampaignError("frozen drive.rclone_remote is invalid")
+    return remote, policy["folder_id"], contract.safe_id(campaign["spec"].get("project_id"), "project_id")
 
 
 def _selected(task):
@@ -173,8 +196,27 @@ def use_recovery(record):
     store.update_archive(record, "local")
 
 
+def _deliver_layout(campaign, record, layout):
+    """The layout module uploads, verifies and records each row, saving after each step. Never fall back to the API."""
+    from controller import drive_layout
+    remote, root, project = layout
+    local = _local(record)
+    for item in record["manifest"]:
+        _verify(local / item["path"], item)
+    drive_layout.deliver(remote, root, project, campaign["id"], record["task_id"], record["attempt"],
+                         local, record["manifest"], lambda: store.update_archive(record, "local"))
+    if any(item.get("verified") is not True or item.get("route") != "A" for item in record["manifest"]):
+        raise ValueError("Drive delivery incomplete")
+    for item in record["manifest"]:
+        _verify(local / item["path"], item)
+    store.update_archive(record, "verified")
+
+
 def _deliver(adapter, campaign, record):
     from controller import drive_transfer as drive
+    layout = _layout(campaign)
+    if layout:
+        return _deliver_layout(campaign, record, layout)
     config = campaign["spec"]["backend"]["managed_storage"]["drive"]
     folder = config["folder_id"]
     for number, item in enumerate(record["manifest"]):
@@ -239,9 +281,16 @@ def process(adapter_for, *, upload=False, due_only=False):
                     if task["attempt"] != record["attempt"] or task["state"] != "fetching":
                         raise ValueError("attempt is not ready for staging")
                     _stage(adapter, campaign, task, record)
-            except Exception:
+            except Exception as exc:
+                from controller.drive_transfer_remote import DriveTransferError, CODES
                 message = ("Drive unverified, retaining all copies" if upload else
                            "result staging or local verification failed, check space and renew scratch before expiry")
+                if upload and isinstance(exc, DriveTransferError) and exc.code in CODES:
+                    message += f" ({exc.code})"
+                    if exc.code in {"conflict", "verification", "input"}:
+                        message += ". Repair the archive and run --retry-drive"
+                        store.update_archive(record, "blocked", error=message)
+                        continue
                 store.update_archive(record, record["state"], error=message)
 
 
@@ -307,14 +356,20 @@ def reclaim(campaign, task_id, attempt, *, live, adapter, apply=False):
     targets = [_destination(campaign, record)]
     if task["attempt"] == attempt:
         targets.append(output_dir(campaign["spec"]["backend"], campaign, task))
+    layout = _layout(campaign)
     if apply:
         with _exclusive("drive.lock") as available:
             if not available:
                 raise contract.CampaignError("transfer in progress")
             for item in record["manifest"]:
                 _verify(_local(record) / item["path"], item)
-                sender = adapter if item["route"] == "B" else None
-                drive.verify(sender, policy["drive"]["folder_id"], item["drive_id"], item["sha256"], item["size_bytes"])
+            if layout:
+                from controller import drive_layout
+                drive_layout.verify(*layout, campaign["id"], task_id, attempt, _local(record), record["manifest"])
+            else:
+                for item in record["manifest"]:
+                    sender = adapter if item["route"] == "B" else None
+                    drive.verify(sender, policy["drive"]["folder_id"], item["drive_id"], item["sha256"], item["size_bytes"])
             for source in targets:
                 _remote(adapter, "remove", source, names, expected=_receipts(record))
             store.update_archive(record, "reclaimed")
@@ -330,10 +385,19 @@ def main():
     parser.add_argument("attempt", type=int)
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--apply", action="store_true")
+    operation.add_argument("--retry-drive", action="store_true", help="retry after resolving a Drive conflict")
     operation.add_argument("--use-recovery", action="store_true", help="archive a protected local copy via route A")
     args = parser.parse_args()
     campaign = store.read(args.campaign)
     try:
+        if args.retry_drive:
+            with _exclusive("drive.lock") as available:
+                if not available:
+                    parser.exit(1, "Drive transfer in progress. Retry later.\n")
+                record = next(r for r in campaign["result_archives"] if r["task_id"] == args.task
+                              and r["attempt"] == args.attempt and r["state"] == "blocked")
+                store.update_archive(record, "local")
+                return
         if args.use_recovery:
             with _exclusive("staging.lock") as available:
                 if not available:
