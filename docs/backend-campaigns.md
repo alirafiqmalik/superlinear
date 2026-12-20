@@ -179,7 +179,7 @@ A scan of 3.2 million directories took 13.5 minutes with 32 threads; serial `du`
 
 | Route | Answer |
 |---|---|
-| `GET /api/v1/storage` | Quota, owned and other users' bytes, classes, largest items, growth since the scan about a week before, removable bytes, warnings, and a `summary` text |
+| `GET /api/v1/storage` | Quota, owned and other users' bytes, classes, largest items, growth since the scan about a week before (a new item grows from zero and is marked `change: added`; `removed` lists items gone since then, and their bytes count against class growth), removable bytes, warnings, and a `summary` text |
 | `GET /api/v1/storage?path=<folder>` | The indexed children of one folder |
 | `POST /api/v1/storage/scan` | Start a scan now (202) |
 | `POST /api/v1/storage/reclaim` | `{"apply": false}` lists unused source snapshots; `{"apply": true}` starts their removal (202) |

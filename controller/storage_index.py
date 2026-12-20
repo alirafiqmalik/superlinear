@@ -401,6 +401,20 @@ def _rows(con, scan_id):
         "SELECT path, allocated, files, dirs, newest_mtime FROM items WHERE scan_id=?", (scan_id,))}
 
 
+def _change(value, old, path, previous) -> dict:
+    """Growth of one item against the previous scan; an item absent from it grew from zero."""
+    if not previous:
+        return {"growth": None}
+    if path not in old:
+        return {"growth": value[0], "change": "added"}
+    return {"growth": value[0] - old[path][0]}
+
+
+def _removed(current, old):
+    """Items in the previous scan that the latest one no longer holds, largest first."""
+    return sorted(((p, v) for p, v in old.items() if p not in current), key=lambda kv: -kv[1][0])
+
+
 def _gib(value):
     return "–" if value is None else f"{value / GIB:,.1f} GiB"
 
@@ -437,8 +451,9 @@ def status(path: str | None = None) -> dict:
         old = _subtree(before, cfg["roots"], parent)
         report["path"] = parent
         report["children"] = [{"path": p, "allocated": v[0], "files": v[1], "dirs": v[2], "newest_write": _day(v[3]),
-                               "growth": v[0] - old[p][0] if p in old else None}
+                               **_change(v, old, p, previous)}
                               for p, v in sorted(children.items(), key=lambda kv: -kv[1][0])[:200]]
+        report["removed"] = [{"path": p, "allocated": v[0]} for p, v in _removed(children, old)][:200]
         direct = rows.get(parent)
         report["direct_files"] = direct and {"allocated": direct[0], "files": direct[1]}
         if not children and not direct:
@@ -452,14 +467,20 @@ def status(path: str | None = None) -> dict:
     entries, classes = [], {}
     for item, v in sorted(items.items(), key=lambda kv: -kv[1][0]):
         kind = classify(item, backend, cfg)
-        growth = v[0] - old[item][0] if previous else None
+        change = _change(v, old, item, previous)
         entries.append({"path": item, "class": kind, "allocated": v[0], "files": v[1], "dirs": v[2],
-                        "newest_write": _day(v[3]), "growth": growth})
+                        "newest_write": _day(v[3]), **change})
         bucket = classes.setdefault(kind, {"class": kind, "allocated": 0, "growth": 0 if previous else None, "items": 0})
         bucket["allocated"] += v[0]
         bucket["items"] += 1
         if previous:
-            bucket["growth"] += growth
+            bucket["growth"] += change["growth"]
+    removed = []
+    for item, v in _removed(items, old):  # gone since the previous scan: its class shrank by all of it
+        kind = classify(item, backend, cfg)
+        removed.append({"path": item, "class": kind, "allocated": v[0]})
+        bucket = classes.setdefault(kind, {"class": kind, "allocated": 0, "growth": 0, "items": 0})
+        bucket["growth"] -= v[0]
     states, pinned = _references()
     remote = backend.get("remote_root", "").rstrip("/")
     snapshots = _snapshot_sizes(remote + "/source-cache") if remote else {}
@@ -472,6 +493,7 @@ def status(path: str | None = None) -> dict:
                                   "note": "quota used minus owned roots; other users' folders are not scanned by policy"},
         "classes": sorted(classes.values(), key=lambda c: -c["allocated"]),
         "items": entries[:40],
+        "removed": removed[:40],
         "growth_since": previous and previous["finished_at"],
         "removable": {"unused_source_snapshots": {"count": len(unused), "bytes": sum(unused.values()),
                                                   "how": "unity_storage action reclaim (plan, applies the grace period), then apply=true"},
@@ -506,6 +528,9 @@ def _summary(report) -> list[str]:
                  f"{_gib(removable['unused_source_snapshots']['bytes'])} (unity_storage reclaim)")
     lines.append(f"  review: {removable['terminal_campaign_folders']['count']} finished campaign folders, "
                  f"{_gib(removable['terminal_campaign_folders']['bytes'])}")
+    if report.get("removed"):
+        lines.append(f"  removed since the previous scan: {len(report['removed'])} items, "
+                     f"{_gib(sum(r['allocated'] for r in report['removed']))}")
     if report.get("largest_growth"):
         lines.append("  largest growth: " + ", ".join(f"{e['path']} {_gib(e['growth'])}" for e in report["largest_growth"][:3]))
     for warning in report["warnings"]:

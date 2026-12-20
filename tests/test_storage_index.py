@@ -144,3 +144,43 @@ def test_scheduler_tick_reads_quota_and_starts_then_ingests_a_scan(owned):
     storage.tick()
     _wait(lambda: storage.poll_scan() or None)
     assert storage.status()["scan"]["latest"] is not None
+
+
+def test_growth_counts_added_and_removed_items_and_their_classes(owned):
+    """A folder new since the previous scan grows from zero; a folder gone from it shrinks to zero."""
+    base = {"format": 1, "roots": owned["cfg"]["roots"], "depth": 3, "seconds": 1.0, "errors": 0, "dirs": 1, "largest_files": []}
+    kept, added, gone = (str(owned["two"] / name) for name in ("adhoc-tmp", "acl2027", "scratch-old"))
+    models = str(owned["two"] / "models")
+
+    def row(path, size):
+        return {"path": path, "allocated": size, "apparent": size, "files": 1, "dirs": 1, "newest_mtime": 0}
+
+    storage.ingest("old", {**base, "started": time.time() - 8 * 86400,
+                           "rows": [row(kept, 100), row(gone, 300), row(models, 50)]})
+    storage.ingest("new", {**base, "started": time.time() - 60, "rows": [row(kept, 150), row(added, 700)]})
+    report = storage.status()
+    items = {e["path"]: e for e in report["items"]}
+    assert items[added]["growth"] == 700 and items[added]["change"] == "added"
+    assert items[kept]["growth"] == 50 and "change" not in items[kept]
+    assert report["removed"] == [{"path": gone, "class": "unclaimed", "allocated": 300},
+                                 {"path": models, "class": "model-cache", "allocated": 50}]
+    classes = {c["class"]: c for c in report["classes"]}
+    assert classes["unclaimed"] == {"class": "unclaimed", "allocated": 850, "growth": 450, "items": 2}
+    assert classes["model-cache"] == {"class": "model-cache", "allocated": 0, "growth": -50, "items": 0}
+    assert report["largest_growth"][0]["path"] == added
+    assert any("removed since" in line for line in report["summary"])
+
+    drill = storage.status(str(owned["two"]))
+    children = {c["path"]: c for c in drill["children"]}
+    assert children[added]["growth"] == 700 and children[added]["change"] == "added"
+    assert drill["removed"] == [{"path": gone, "allocated": 300}, {"path": models, "allocated": 50}]
+
+
+def test_growth_is_unknown_without_a_previous_scan(owned):
+    base = {"format": 1, "roots": owned["cfg"]["roots"], "depth": 3, "seconds": 1.0, "errors": 0, "dirs": 1, "largest_files": []}
+    item = str(owned["two"] / "acl2027")
+    storage.ingest("only", {**base, "started": time.time() - 60,
+                            "rows": [{"path": item, "allocated": 10, "apparent": 10, "files": 1, "dirs": 1, "newest_mtime": 0}]})
+    report = storage.status()
+    assert report["items"][0]["growth"] is None and "change" not in report["items"][0]
+    assert report["classes"][0]["growth"] is None and report["removed"] == []
