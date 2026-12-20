@@ -373,3 +373,19 @@ def test_numbered_scratch_uses_only_matching_personal_quota(config):
     config["scratch"].update(location("/scratch-user/workspace/operator", "scratch"))
     with pytest.raises(CampaignError):
         managed_storage.parse(config)
+
+
+def test_squota_cannot_consume_ssh_upload(tmp_path):
+    from controller import storage_placement
+    # Simulate a site quota helper that reads its stdin before reporting.
+    helper = tmp_path / "squota"
+    helper.write_text("#!/bin/sh\ncat >/dev/null\necho 'scratch4 0B 0B 5.0TB 0%'\n")
+    helper.chmod(0o700)
+    program = storage_placement._PROBE.replace("/modules/user-resources/bin/squota", str(helper))
+    program = program.replace("total > 15_000_000_000_000", "total > 0")
+    program = program.replace('anchor.split("/")[1]', '"scratch4"')
+    command = shlex.join(["python3", "-I", "-c", program, str(tmp_path), str(tmp_path), "scratch"])
+    payload = bytes(range(256)) * 64
+    result = subprocess.run(["bash", "-ec", command + " >/dev/null; cat"], input=payload,
+                            capture_output=True, check=True, timeout=10)
+    assert result.stdout == payload
