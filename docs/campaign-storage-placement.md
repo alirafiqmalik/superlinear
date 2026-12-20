@@ -1,5 +1,7 @@
 # Campaign storage placement
 
+This document describes ordered placement for job-capable roots. The separate [managed storage contract](managed-campaign-storage.md) defines active scratch, personal-first retained results, shared assets, and archive recovery.
+
 Choose a storage location for each new campaign before the controller accepts it. Prefer the first location that supports Slurm job I/O and can fit the campaign's peak writes. Record the chosen root and reservation with the campaign so every task and attempt finds the same inputs, receipts, logs, and outputs.
 
 ## What this solves

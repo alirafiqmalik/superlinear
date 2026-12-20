@@ -22,15 +22,17 @@ from urllib.parse import urlencode
 
 from lib import paths
 from controller import bundle_storage, campaign_contract as contract, campaign_lifecycle as lifecycle, campaign_planner as planner, campaign_store as store, catalog, events, gpu_idle, hardware_class
-from controller import storage_index, storage_placement
+from controller import managed_storage, storage_index, storage_placement
 from controller.campaign_slurm import SlurmAdapter
 from controller.cluster_access import clean_ssh_host, clean_ssh_identity
 
 DEFAULTS = {"ssh_host": "unity", "ssh_identity": "", "account": "", "remote_root": "", "storage_locations": [], "allowed_partitions": ["gpu", "gpu-preempt"],
+            "managed_storage": {},
             "cpu_partitions": ["cpu", "cpu-preempt"], "qos": "normal", "mail_user": "", "poll_seconds": 30, "catalog_max_age_seconds": 3600,
             "max_active_tasks": 32, "max_active_gpus": 32, "max_new_tasks_per_pass": 4, "admission_budget_seconds": 10, "allow_preemptible": True, "sample_gpu_metrics": True, "gpu_idle_limit_seconds": gpu_idle.DEFAULT_LIMIT_SECONDS, "retry_backoff_seconds": 60, "max_fetch_attempts": 5, "storage_index": {}}
 _thread = None
 _worker = None
+_transfers = []
 
 
 def settings():
@@ -74,13 +76,17 @@ def configure(changes):
         if value[key] and not contract.TOKEN.fullmatch(value[key]):
             raise contract.CampaignError(f"{key} must be a Slurm identifier")
     root = value["remote_root"]
+    contract.reject_credentials(root)
     if root and (not isinstance(root, str) or not re.fullmatch(r"/[A-Za-z0-9_./-]+", root) or ".." in Path(root).parts or root == "/"):
         raise contract.CampaignError("remote_root must be an absolute directory without whitespace or parent traversal")
     storage_placement.parse_locations(value["storage_locations"])
+    managed = managed_storage.parse(value["managed_storage"])
     try:
-        storage_index.parse(value["storage_index"])
+        index = storage_index.parse(value["storage_index"])
     except ValueError as exc:
         raise contract.CampaignError(str(exc)) from exc
+    if managed and (value["storage_locations"] or index["auto_reclaim"]):
+        raise contract.CampaignError("managed_storage requires empty storage_locations and disabled auto_reclaim")
     for key in ("allowed_partitions", "cpu_partitions"):
         if not isinstance(value[key], list) or not value[key] or not all(isinstance(p, str) and contract.TOKEN.fullmatch(p) for p in value[key]):
             raise contract.CampaignError(f"{key} must contain partition names")
@@ -112,7 +118,13 @@ def probe(adapter=None):
 
 
 def plan(raw):
-    return planner.plan(raw, settings())
+    backend = settings()
+    planned = planner.plan(raw, backend)
+    managed = managed_storage.parse(backend["managed_storage"])
+    if managed:
+        specification = contract.validate(raw)
+        managed_storage.declaration(managed, specification, planned["bundle"]["size_bytes"])
+    return planned
 
 
 @contextmanager
@@ -154,11 +166,30 @@ def create(raw):
                 raise contract.Conflict(f"model_class {conflict} is locked to different hardware; use an explicit new scientific regime")
             backend = settings()
             locations = storage_placement.parse_locations(backend.pop("storage_locations"))
+            managed = managed_storage.parse(backend.pop("managed_storage"))
             backend.pop("storage_index", None)  # operator storage accounting, not part of a campaign's frozen backend
             if not backend["account"]:
                 raise contract.CampaignError("configure controller backend account before accepting campaigns")
             budget = contract.validate_storage_bytes(specification)
-            if locations:
+            if managed:
+                from controller import managed_assets
+                if locations:
+                    raise contract.CampaignError("managed_storage requires empty storage_locations")
+                scratch_bytes, result_bytes, assets = managed_storage.declaration(managed, specification, bundle["size_bytes"])
+                scratch = managed["scratch"]
+                command = slurm_adapter(live=backend).command
+                hits = managed_assets.verified_cache(command, scratch["path"], assets) if scratch["eligible"] else set()
+                for asset in assets:
+                    if asset["sha256"] in hits:
+                        asset["cache_hit"] = True
+                placement = managed_storage.select(
+                    managed, scratch_bytes, result_bytes, assets, store.storage_reservations(),
+                    store.active_assets(scratch["path"]), command,
+                    walltime_seconds=max(task["resources"]["walltime_seconds"] for task in specification["tasks"]),
+                )
+                backend.update(remote_root=scratch["path"], quota_anchor=scratch["quota_anchor"],
+                               quota_pool=scratch["quota_pool"], managed_storage=placement, assets=assets)
+            elif locations:
                 if budget is None or budget < bundle["size_bytes"]:
                     raise contract.CampaignError(f"storage_bytes must be declared and cover the {bundle['size_bytes']}-byte bundle")
                 location = storage_placement.select(locations, budget, store.storage_reservations(),
@@ -227,8 +258,8 @@ def record_controller_artifacts(campaign, task):
     return diagnostics
 
 
-def _collect(campaign, task, adapter, successful):
-    local = adapter.collect(campaign, task)
+def _collect(campaign, task, adapter, successful, archive=None):
+    local = store.root(campaign["id"]) / "results" / task["task_id"] if archive else adapter.collect(campaign, task)
     diagnostics = record_controller_artifacts(campaign, task)
     if not successful and any(receipt["path"] == gpu_idle.evidence(task["attempt"]) for receipt in diagnostics):
         raise contract.Conflict(gpu_idle.REASON)
@@ -242,7 +273,15 @@ def _collect(campaign, task, adapter, successful):
         raise contract.Conflict(problem)
     if spec["resources"]["gpu_count"]:
         store.bind_observed(spec["model_class"], hardware_class.observed(hardware["gpus"]))
-    artifacts, missing = _file_receipts(campaign, task, local, spec["outputs"])
+    names = spec["outputs"]
+    if archive:
+        expected = {item["path"]: item["sha256"] for item in archive["manifest"]}
+        names = [name for name in names if name in expected]
+    artifacts, missing = _file_receipts(campaign, task, local, names)
+    if archive:
+        missing.extend(name for name in spec["outputs"] if name not in expected)
+        if any(expected[item["path"]] != item["sha256"] for item in artifacts):
+            raise contract.Conflict("local result differs from the verified snapshot")
     metadata = {"files": artifacts, "controller_files": diagnostics,
                 "missing": missing, "hardware": hardware, "attempt": task["attempt"], "job_id": task["job_id"]}
     step = lifecycle.delivered(metadata, successful=successful)
@@ -276,7 +315,12 @@ def _reconcile(campaign, adapter, clock):
     cancelling = campaign["state"] == lifecycle.CANCELLING
     active = [t for t in campaign["tasks"] if t["state"] in lifecycle.ACTIVE and t.get("job_name")]
     if active:
-        observations = adapter.observe(campaign, active)
+        # Once Slurm has ended a managed attempt, archive retries must outlive sacct history.
+        finished = {t["job_name"]: t["observation"] for t in active
+                    if backend.get("managed_storage") and t["state"] == lifecycle.FETCHING
+                    and (t.get("observation") or {}).get("state") in lifecycle.SLURM_TERMINAL}
+        outstanding = [t for t in active if t["job_name"] not in finished]
+        observations = {**finished, **(adapter.observe(campaign, outstanding) if outstanding else {})}
         for task in active:
             raw = observations.get(task["job_name"])
             if raw:
@@ -290,11 +334,17 @@ def _reconcile(campaign, adapter, clock):
             if decision.effect not in (lifecycle.SALVAGE, lifecycle.RETRIEVE):
                 continue
             observation = decision.step.fields["observation"]
+            archive = None
+            if backend.get("managed_storage"):
+                archive = store.request_archive(campaign["id"], task["task_id"], task["attempt"])
+                if archive["state"] in ("pending", "staged", "protected"):
+                    continue
             if decision.effect == lifecycle.SALVAGE:
                 # Checkpoints share one task output path. A retry never changes hardware.
                 diagnostics = []
                 try:
-                    adapter.collect(campaign, task)
+                    if not backend.get("managed_storage"):
+                        adapter.collect(campaign, task)
                     diagnostics = record_controller_artifacts(campaign, task)
                 except Exception:
                     pass
@@ -303,7 +353,7 @@ def _reconcile(campaign, adapter, clock):
                                           retry_backoff_seconds=backend["retry_backoff_seconds"], now=clock.wall())
             else:
                 try:
-                    _collect(campaign, task, adapter, lifecycle.scheduler_succeeded(observation))
+                    _collect(campaign, task, adapter, lifecycle.scheduler_succeeded(observation), archive)
                     continue
                 except Exception as exc:
                     # Fetch failure is recoverable independently of compute. No resubmit.
@@ -425,6 +475,9 @@ def tick(identity=None, adapter=None, clock=None):
                         break
                     if not campaign["staged"]:
                         try:
+                            if backend.get("managed_storage"):
+                                managed_storage.refresh_lease(backend, settings()["managed_storage"], clock.wall(),
+                                                              task["spec"]["resources"]["walltime_seconds"])
                             staged_at = clock.monotonic()
                             staged_receipt = slurm.stage(campaign)
                         except Exception as exc:
@@ -435,6 +488,14 @@ def tick(identity=None, adapter=None, clock=None):
                         store.record_staged(campaign["id"], evidence)
                         campaign["staged"] = 1
                         _resolved(campaign, "stage")
+                    if backend.get("managed_storage"):
+                        try:
+                            managed_storage.refresh_lease(backend, settings()["managed_storage"], clock.wall(),
+                                                          task["spec"]["resources"]["walltime_seconds"])
+                        except contract.CampaignError as exc:
+                            _campaign_failed(campaign_id, "scratch_lease", exc)
+                            break
+                        _resolved(campaign, "scratch_lease")
                     task = _intent(campaign, task)
                     admission_attempts += 1
                     try:
@@ -525,6 +586,7 @@ class Worker:
 
 
 def start():
+    from controller import result_archive
     global _worker, _thread
     if _thread and _thread.is_alive():
         return
@@ -536,6 +598,11 @@ def start():
     _worker = Worker()
     _thread = threading.Thread(target=_worker.run, name="portable-campaigns", daemon=True)
     _thread.start()
+    for mode in ("staging", "drive", "checkpoints"):
+        thread = threading.Thread(target=result_archive.run, args=(_worker.stop, slurm_adapter, mode),
+                                  name="campaign-" + mode, daemon=True)
+        thread.start()
+        _transfers.append(thread)
 
 
 def stop():
@@ -543,3 +610,6 @@ def stop():
         _worker.stop.set()
     if _thread:
         _thread.join(timeout=3)
+    for thread in _transfers:
+        thread.join(timeout=3)
+    _transfers.clear()

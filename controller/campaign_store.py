@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
@@ -17,6 +19,14 @@ CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);
 CREATE TABLE IF NOT EXISTS campaigns(id TEXT PRIMARY KEY,spec TEXT NOT NULL,request_hash TEXT NOT NULL,state TEXT NOT NULL,created_at TEXT NOT NULL,staged INTEGER DEFAULT 0,error TEXT);
 CREATE TABLE IF NOT EXISTS tasks(campaign_id TEXT,task_id TEXT,spec TEXT NOT NULL,state TEXT NOT NULL,attempt INTEGER DEFAULT 0,job_id TEXT,job_name TEXT,eligible_at REAL DEFAULT 0,error TEXT,observation TEXT,artifacts TEXT,PRIMARY KEY(campaign_id,task_id));
 CREATE TABLE IF NOT EXISTS attempts(campaign_id TEXT,task_id TEXT,attempt INTEGER,job_name TEXT,job_id TEXT,state TEXT,created_at TEXT,receipt TEXT,observation TEXT,PRIMARY KEY(campaign_id,task_id,attempt));
+CREATE TABLE IF NOT EXISTS result_archives(
+    campaign_id TEXT, task_id TEXT, attempt INTEGER, state TEXT NOT NULL, manifest TEXT NOT NULL,
+    staged_bytes INTEGER NOT NULL, error TEXT, updated REAL NOT NULL,
+    failures INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0, extra_bytes INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(campaign_id,task_id,attempt),
+    FOREIGN KEY(campaign_id,task_id,attempt) REFERENCES attempts(campaign_id,task_id,attempt)
+);
+CREATE INDEX IF NOT EXISTS archive_queue ON result_archives(state,updated);
 CREATE TABLE IF NOT EXISTS hardware_locks(model_class TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,observed TEXT);
 CREATE TABLE IF NOT EXISTS events(cursor INTEGER PRIMARY KEY AUTOINCREMENT,campaign_id TEXT,task_id TEXT,kind TEXT,payload TEXT,created_at TEXT);
 CREATE TABLE IF NOT EXISTS bundle_inventories(digest TEXT PRIMARY KEY,files TEXT NOT NULL);
@@ -169,6 +179,9 @@ def read(identity, *, include_files=False):
     with _read() as con:
         value = _campaign(con, identity, "*")
         spec = value["spec"]
+        if spec.get("backend", {}).get("managed_storage"):
+            value["result_archives"] = [_archive(row) for row in con.execute(
+                "SELECT * FROM result_archives WHERE campaign_id=? ORDER BY task_id,attempt", (identity,))]
         if "tasks" not in spec:
             spec["tasks"] = [task["spec"] for task in value["tasks"]]
         if include_files:
@@ -305,20 +318,105 @@ def identities_excluding(states):
         )]
 
 
-def storage_reservations():
+def _archive(row):
+    return {**dict(row), "manifest": json.loads(row["manifest"])}
+
+
+def request_archive(identity, task_id, attempt):
+    """A terminal observation fences the next attempt until the snapshot is safe locally."""
+    key = identity, task_id, attempt
+    with _write() as con:
+        con.execute("INSERT OR IGNORE INTO result_archives(campaign_id,task_id,attempt,state,manifest,staged_bytes,updated) "
+                    "VALUES(?,?,?,'pending','[]',0,?)",
+                    (*key, time.time()))
+        return _archive(con.execute(
+            "SELECT * FROM result_archives WHERE campaign_id=? AND task_id=? AND attempt=?", key).fetchone())
+
+
+def archive_queue(states, limit=32, *, due_only=False):
+    with _read() as con:
+        return [_archive(row) for row in con.execute(
+            f"SELECT * FROM result_archives WHERE state IN ({','.join('?' for _ in states)}) AND retry_at<=? ORDER BY updated LIMIT ?",
+            (*states, time.time() if due_only else float("inf"), limit))]
+
+
+def update_archive(record, state, *, error=None):
+    """Persist each Drive identity before upload. A stale worker cannot undo a later receipt."""
+    key = record["campaign_id"], record["task_id"], record["attempt"]
+    manifest = record["manifest"]
+    size = sum(item["size_bytes"] for item in manifest if not item.get("recovery"))
+    updated = time.time()
+    failures = (record["failures"] + 1) if error else (record["failures"] if state == record["state"] else 0)
+    retry = updated + min(1800, 30 * 2 ** min(failures - 1, 6)) if error else 0
+    with _write() as con:
+        changed = con.execute("""
+            UPDATE result_archives SET state=?,manifest=?,staged_bytes=?,error=?,updated=?,failures=?,retry_at=?
+             WHERE campaign_id=? AND task_id=? AND attempt=? AND state=? AND updated=?
+        """, (state, json.dumps(manifest), size, error, updated, failures, retry, *key, record["state"], record["updated"]))
+        if not changed.rowcount:
+            raise Conflict("result archive has changed")
+        if state != record["state"] or error != record["error"]:
+            _event(con, key[0], key[1], "result-archive", {"attempt": key[2], "state": state, "error": error})
+    record.update(state=state, staged_bytes=size, error=error, updated=updated, failures=failures, retry_at=retry)
+
+
+def reserve_retry_bytes(record, additional):
+    """Extend the retained reservation after a retry's measured output passes the locked quota check."""
+    key = record["campaign_id"], record["task_id"], record["attempt"]
+    with _write() as con:
+        changed = con.execute("""
+            UPDATE result_archives SET extra_bytes=extra_bytes+?
+             WHERE campaign_id=? AND task_id=? AND attempt=? AND state=? AND updated=? AND extra_bytes=?
+        """, (additional, *key, record["state"], record["updated"], record["extra_bytes"]))
+        if not changed.rowcount:
+            raise Conflict("result archive has changed")
+        _event(con, key[0], key[1], "result-reservation", {"attempt": key[2], "additional_bytes": additional})
+    record["extra_bytes"] += additional
+
+
+def consumed_result_budget(identity):
+    with _read() as con:
+        return con.execute("SELECT coalesce(sum(staged_bytes-extra_bytes),0) FROM result_archives WHERE campaign_id=?",
+                           (identity,)).fetchone()[0]
+
+
+def _storage_claims():
     states = tuple(sorted(lifecycle.CAMPAIGN_TERMINAL))
     placeholders = ",".join("?" for _ in states)
     with _read() as con:
-        rows = con.execute(f"""
+        return list(con.execute(f"""
             SELECT json_extract(spec, '$.backend.quota_pool') AS pool,
-                   json_extract(spec, '$.storage_bytes') AS budget
-              FROM campaigns
-             WHERE state NOT IN ({placeholders}) AND pool IS NOT NULL
-            """, states)
-        reserved = {}
-        for pool, budget in rows:
-            reserved[pool] = reserved.get(pool, 0) + budget
-        return reserved
+                   json_extract(spec, '$.storage_bytes') AS budget,
+                   json_extract(spec, '$.backend.remote_root') AS root,
+                   json_extract(spec, '$.backend.assets') AS assets,
+                   json_extract(spec, '$.backend.managed_storage.results.quota_pool') AS retained_pool,
+                   json_extract(spec, '$.result_bytes') AS retained,
+                   (SELECT coalesce(sum(staged_bytes-extra_bytes),0) FROM result_archives WHERE campaign_id=c.id) AS consumed
+              FROM campaigns c WHERE state NOT IN ({placeholders}) AND pool IS NOT NULL
+        """, states))
+
+
+def active_assets(scratch_path):
+    return {asset["sha256"] for row in _storage_claims() if row["root"] == scratch_path
+            for asset in json.loads(row["assets"] or "[]") if not asset.get("cache_hit")}
+
+
+def storage_reservations():
+    reserved, seen = Counter(), set()
+    for row in _storage_claims():
+        reserved[row["pool"]] += row["budget"]
+        if row["retained_pool"]:
+            # Terminal attempts cannot release the campaign until staging completes.
+            # Staged bytes already appear in the destination quota measurement.
+            reserved[row["retained_pool"]] += max(0, row["retained"] - row["consumed"])
+            for asset in json.loads(row["assets"] or "[]"):
+                if asset.get("cache_hit"):
+                    continue
+                key = row["root"], asset["sha256"]
+                if key not in seen:
+                    reserved[row["pool"]] += asset["size_bytes"]
+                    seen.add(key)
+    return dict(reserved)
 
 
 def storage_references():

@@ -8,6 +8,7 @@ description: Plan or submit an experiment campaign through the headless Unity co
 Announce the use of unity-hpc:dispatch to submit through the controller.
 
 1. Use the project's runner to build campaign JSON from its experiment YAML.
+   With [managed storage](../../docs/managed-campaign-storage.md), declare peak scratch `storage_bytes`, retained `result_bytes` across attempts and any named assets. Keep credentials out of declarations and bundles.
    For a new adapter, read [the campaign contract](../../docs/backend-campaigns.md).
 2. Call `mcp__unity-hpc__unity_campaign_plan` with the absolute `specification_path`.
    Resolve errors before submission. A plan never submits jobs.
@@ -17,6 +18,7 @@ Announce the use of unity-hpc:dispatch to submit through the controller.
    Consume `mcp__unity-hpc__unity_campaign_results` pages, saving each `next_cursor` for the next read.
 5. Use the project runner's collection command to retrieve and assemble declared results.
    Keep scheduler completion, artifact retrieval, and scientific evaluation outcomes separate.
+   For managed campaigns report `result_archives` separately. Check scratch expiry and alert the operator if staging or verification is blocked. Never infer cleanup authority from a completed campaign.
 6. Use [`get-feedback`](../get-feedback/SKILL.md) to review resource use and tune the project's next campaign.
 
 The controller owns remote submissions, reconciliation, retries, and artifact retrieval.

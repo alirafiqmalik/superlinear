@@ -79,6 +79,7 @@ TOOLS: list[dict[str, Any]] = [
                      "reclaim: list controller source snapshots that no unfinished campaign uses; with apply=true remove them on the cluster."),
      "inputSchema": {"type": "object", "properties": {
          "action": {"type": "string", "enum": ["status", "scan", "reclaim"]},
+         "pool": {"type": "string", "description": "Limit status or source reclamation to one configured quota pool."},
          "path": {"type": "string", "description": "status only: an absolute indexed folder to list."},
          "apply": {"type": "boolean", "description": "reclaim only: remove the listed items. Default false (plan only)."}}}},
     {"name": "unity_doctor",
@@ -105,10 +106,13 @@ def _route(method: str, path: str, query: dict | None = None, payload: Any = Non
 
 
 def _campaign_file(value: Any, path: str, query: dict | None = None) -> tuple[int, str]:
+    from controller import storage_scan
     try:
         source = Path(str(value)).expanduser()
         if not source.is_absolute():
             raise ValueError("specification_path must be absolute")
+        if storage_scan.denied_path(str(source)) or storage_scan.denied_path(str(source.resolve())):
+            raise ValueError("campaign JSON must be outside credential locations")
         if source.stat().st_size > _MAX_SPEC_BYTES:
             raise ValueError("campaign JSON exceeds 16 MiB")
         specification = json.loads(source.read_text())
@@ -174,11 +178,12 @@ def call(name: str, args: dict) -> tuple[int, str]:
     if name == "unity_storage":
         action = args.get("action", "status")
         if action == "status":
-            return _route("GET", "/api/v1/storage", {"path": args["path"]} if args.get("path") else None)
+            return _route("GET", "/api/v1/storage", {k: args[k] for k in ("path", "pool") if k in args})
         if action == "scan":
             return _route("POST", "/api/v1/storage/scan", payload={})
         if action == "reclaim":
-            return _route("POST", "/api/v1/storage/reclaim", {"summary": "true"}, payload={"apply": bool(args.get("apply"))})
+            payload = {k: args[k] for k in ("pool", "apply") if k in args}
+            return _route("POST", "/api/v1/storage/reclaim", {"summary": "true"}, payload=payload)
         return 400, json.dumps({"ok": False, "error": "action must be status, scan, or reclaim"})
     if name == "unity_doctor":
         return _doctor()

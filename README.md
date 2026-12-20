@@ -189,6 +189,8 @@ servers that have the same name and needs no extra step.
 
 ## Storage
 
+[Managed campaign storage](docs/managed-campaign-storage.md) runs active tasks on allocated scratch, stages results under the first eligible personal or PI root, and verifies a Google Drive archive. It requires separate scratch and retained byte estimates. The default configuration leaves this mode off.
+
 The controller keeps a Storage index of the owned roots: a daily parallel scan
 on the login node, a quota reading every 30 minutes, and the history in
 `storage-index.db`. `scripts/hpc-storage` (or the `unity_storage` tool) shows quota

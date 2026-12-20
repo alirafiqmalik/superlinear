@@ -14,7 +14,7 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from controller import bundle_storage, campaign_store as store, catalog, cluster_access, gpu_idle, hardware_class, storage_placement
+from controller import bundle_storage, campaign_store as store, catalog, cluster_access, gpu_idle, hardware_class, managed_assets, managed_storage, storage_placement
 from controller.campaign_contract import CampaignError
 
 
@@ -48,10 +48,23 @@ def script(settings, campaign, task, placement):
         typed = "" if resources.get("gpu_request_by_constraint") else f"{resources['gpu_type']}:"
         headers["gres"] = f"gpu:{typed}{resources['gpu_count']}"
     headers.update({key: resources[key] for key in ("constraint", "nodelist") if resources.get(key)})
-    lines = ["#!/usr/bin/env bash", *(f"#SBATCH --{k}" + (f"={v}" if v is not None else "") for k, v in headers.items()), "set -euo pipefail", "umask 077"]
-    env = {**spec["env"], "HPC_TASK_ID": task["task_id"], "HPC_OUTPUT_DIR": output, "HPC_ATTEMPT": str(task["attempt"]),
+    backend = campaign.get("spec", {}).get("backend", {})
+    guard = managed_storage.job_guard(backend, ((walltime + 59) // 60) * 60)
+    managed = bool(guard)
+    if managed:
+        headers["export"] = "NIL"
+    lines = ["#!/bin/bash" if managed else "#!/usr/bin/env bash", *(f"#SBATCH --{k}" + (f"={v}" if v is not None else "") for k, v in headers.items()), "set -euo pipefail", "umask 077"]
+    if guard:
+        lines.append(guard)
+    env = {**({} if managed else spec["env"]), "HPC_TASK_ID": task["task_id"], "HPC_OUTPUT_DIR": output, "HPC_ATTEMPT": str(task["attempt"]),
            "HPC_CAMPAIGN_ID": campaign["id"], "HPC_HARDWARE_PROFILE_ID": spec.get("model_class", "cpu"),
            "HPC_EXPECT_GPU_NAME": resources.get("expected_gpu_name", ""), "HPC_EXPECT_GPU_MEMORY_MB": str(resources.get("expected_gpu_memory_mb", ""))}
+    if managed:
+        assets = backend.get("assets", [])
+        runtime, scratch_env = managed_assets.launch_environment(base, task, assets, settings["remote_root"])
+        directories = sorted({value for key, value in scratch_env.items() if not key.startswith("HPC_ASSET_")})
+        lines.append(shlex.join(["mkdir", "-p", "--", *directories]))
+        env.update(scratch_env)
     lines.extend(f"export {key}={shlex.quote(value)}" for key, value in env.items())
     lines.extend(["cd " + shlex.quote(base + "/source"), "mkdir -p " + shlex.quote(output), "python3 - " + shlex.quote(json.dumps(resources)) + " <<'HPC_PREFLIGHT'", hardware_class.ATTESTATION_PROGRAM, "HPC_PREFLIGHT"])
     limit = settings.get("gpu_idle_limit_seconds", gpu_idle.DEFAULT_LIMIT_SECONDS) if resources["gpu_count"] else 0
@@ -71,6 +84,16 @@ def script(settings, campaign, task, placement):
         lines.extend(['nvidia-smi --id="${HPC_GPU_IDS}" --query-gpu=timestamp,index,uuid,utilization.gpu,memory.used,power.draw --format=csv --loop=30 >' + metrics + ' 2>/dev/null &',
                       "HPC_SAMPLE_PID=$!", f"trap '{cleanup}' EXIT"])
     argv = [a.replace("{output_dir}", output).replace("{task_id}", task["task_id"]) for a in spec["argv"]]
+    if managed:
+        if spec.get("container"):
+            # Preserve Slurm's device visibility inside Apptainer's clean environment.
+            lines.append('if [[ -v CUDA_VISIBLE_DEVICES ]]; then export APPTAINERENV_CUDA_VISIBLE_DEVICES="$CUDA_VISIBLE_DEVICES"; fi')
+            argv = managed_assets.container_argv(
+                argv, {**spec["env"], **env}, assets, settings["remote_root"],
+                base + "/source", output, runtime, spec["container"], resources["gpu_count"],
+            )
+        elif spec["env"]:
+            argv = ["env", "--", *(f"{key}={value}" for key, value in spec["env"].items()), *argv]
     if limit:
         guard = Path(gpu_idle.__file__).read_text()
         marker = output + "/" + gpu_idle.evidence(task["attempt"])
@@ -90,15 +113,22 @@ class SlurmAdapter:
     def command(self, command, timeout=90, input=None):
         return self.transport.run("export PAGER=NONE TZ=UTC LC_ALL=C; " + command, timeout=timeout, input=input)
 
-    def transfer(self, source, remote, pull=False, include=None):
-        result = self.transport.transfer(source, remote, pull=pull, include=include or ())
+    def transfer(self, source, remote, pull=False, include=None, *, size_bytes=None):
+        options = {} if size_bytes is None else {"timeout": cluster_access.transfer_timeout(size_bytes)}
+        result = self.transport.transfer(source, remote, pull=pull, include=include or (), **options)
         if result.returncode:
             raise RuntimeError("artifact transfer failed: " + result.stderr[-1500:])
 
     def stage(self, campaign):
         base = remote_root(self.settings, campaign)
+        backend = campaign.get("spec", {}).get("backend", {})
+        guard = managed_storage.job_guard(backend, 0)
         anchor = self.settings.get("quota_anchor")
-        check_root = storage_placement.quota_probe(anchor, self.settings["remote_root"]) + " >/dev/null; " if anchor else ""
+        check_root = guard + "\n" if guard else ""
+        if anchor:
+            check_root += storage_placement.quota_probe(
+                anchor, self.settings["remote_root"], "scratch" if guard else None,
+            ) + " >/dev/null; "
         manifest_sha = campaign.get("spec", {}).get("bundle_manifest", {}).get("sha256", "")
         if not re.fullmatch(r"[a-f0-9]{64}", manifest_sha):
             raise RuntimeError("source cache requires the frozen bundle manifest digest")
@@ -114,6 +144,10 @@ class SlurmAdapter:
             if reference["digest"] != manifest_sha:
                 raise RuntimeError("campaign bundle reference differs from its declaration")
             legacy_sha = reference["legacy_archive_sha"] or ""
+        if guard:
+            scratch = backend["managed_storage"]["scratch"]
+            managed_assets.stage(self, self.settings["remote_root"], backend.get("assets", []), check_root,
+                                 reserve_missing=lambda asset: managed_storage.verify_asset_replacement(scratch, asset, self.command))
         quote = shlex.quote
         link, cached, source, marker = quote(base + "/source"), quote(cache), quote(cache_source), quote(cache + "/.controller-source-manifest-sha256")
         legacy_marker, manifest_word, legacy_word = quote(base + "/source/.bundle-sha256"), quote(manifest_sha), quote(legacy_sha)
@@ -124,12 +158,13 @@ class SlurmAdapter:
         publish = "\n".join(["HPC_SOURCE_LINK=" + quote(base + "/.source-link-") + "$$", "ln -s " + source + " \"${HPC_SOURCE_LINK}\"", "mv -T \"${HPC_SOURCE_LINK}\" " + link])
         ready = "\n".join([
             f"if test -e {link} || test -L {link}; then",
-            f"  if test -L {link} && test \"$(readlink {link})\" = {source} && {intact}; then echo HPC_SOURCE_CACHE_HIT; exit 0; fi",
+            f"  if test -L {link} && test \"$(readlink {link})\" = {source} && {intact}; then touch -c {cached}; echo HPC_SOURCE_CACHE_HIT; exit 0; fi",
             f"  if test -n {legacy_word} && ! test -L {link} && test -f {legacy_marker} && ! test -L {legacy_marker} && test \"$(cat {legacy_marker})\" = {legacy_word}; then echo HPC_SOURCE_LEGACY_READY; exit 0; fi",
             "  echo 'existing campaign source differs from its frozen snapshot; preserved' >&2; exit 1",
             "fi",
             f"if test -e {cached} || test -L {cached}; then",
             f"  if {damaged}; then echo 'source cache marker differs from the frozen manifest; preserved' >&2; exit 1; fi",
+            f"  touch -c {cached}",
             publish,
             "  echo HPC_SOURCE_CACHE_HIT; exit 0",
             "fi",
@@ -182,12 +217,17 @@ class SlurmAdapter:
     def submit(self, campaign, task, placement):
         base = remote_root(self.settings, campaign)
         path = shlex.quote(base + "/jobs/" + task["job_name"] + ".sh")
-        result = self.command("umask 077; cat > " + path, input=script(self.settings, campaign, task, placement))
+        backend = campaign.get("spec", {}).get("backend", {})
+        # A cancellation before the script starts still has an empty output set.
+        prepare = ("mkdir -p -- " + shlex.quote(output_dir(self.settings, campaign, task)) + " && "
+                   if backend.get("managed_storage") else "")
+        result = self.command("umask 077; " + prepare + "cat > " + path, input=script(self.settings, campaign, task, placement))
         if result.returncode:
             return {"outcome": "rejected", "error": "job script staging failed: " + result.stderr[-1500:]}
         receipt, lock, pending = (shlex.quote(base + "/receipts/" + task["job_name"] + suffix) for suffix in ("", ".lock", ".tmp"))
+        sbatch = "sbatch --parsable --export=NIL " if backend.get("managed_storage") else "sbatch --parsable "
         code = "\n".join(["set -u", "exec 9>" + lock, "flock 9", "if test -s " + receipt + "; then cat " + receipt + "; exit 0; fi",
-                           "sbatch --parsable " + path + " >" + pending, "HPC_RC=$?", "if test \"$HPC_RC\" -ne 0; then echo HPC_SUBMISSION_REJECTED >&2; exit \"$HPC_RC\"; fi",
+                           sbatch + path + " >" + pending, "HPC_RC=$?", "if test \"$HPC_RC\" -ne 0; then echo HPC_SUBMISSION_REJECTED >&2; exit \"$HPC_RC\"; fi",
                            "mv " + pending + " " + receipt, "cat " + receipt])
         result = self.command("bash -c " + shlex.quote(code))
         match = re.fullmatch(r"\s*(\d+)(?:;[A-Za-z0-9_.-]+)?\s*", result.stdout)

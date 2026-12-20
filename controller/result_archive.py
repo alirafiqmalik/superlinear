@@ -1,0 +1,351 @@
+"""Managed result staging and verified Drive delivery outside the campaign lock."""
+
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
+import time
+
+from controller import campaign_contract as contract, campaign_store as store, events
+from controller import gpu_idle, hardware_class, managed_storage
+from controller.campaign_slurm import output_dir, remote_root
+from lib import paths
+
+
+def validate_drive(raw):
+    if (not isinstance(raw, dict) or raw.keys() - {"folder_id", "direct", "retention_seconds"}
+            or not isinstance(raw.get("folder_id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{10,128}", raw["folder_id"])
+            or type(raw.get("direct", False)) is not bool):
+        raise contract.CampaignError("drive requires folder_id, optional direct and retention_seconds")
+    retention = contract._positive(raw.get("retention_seconds", 604800), "retention_seconds", 2**31 - 1, 0)
+    return {"folder_id": raw["folder_id"], "direct": raw.get("direct", False), "retention_seconds": retention}
+
+
+def _selected(task):
+    spec = task["spec"]
+    return list(dict.fromkeys(spec["outputs"] + spec.get("checkpoints", [])))
+
+
+def _destination(campaign, record):
+    root = campaign["spec"]["backend"]["managed_storage"]["results"]["path"]
+    return f'{root}/results/{campaign["id"]}/{record["task_id"]}/a{record["attempt"]}'
+
+
+def _local(record):
+    return store.root(record["campaign_id"]) / "archives" / record["task_id"] / f'a{record["attempt"]}'
+
+
+def _remote(adapter, action, source, names, **kwargs):
+    request = dict(action=action, source=source, names=names, **kwargs)
+    program = Path(__file__).with_name("result_snapshot.py").read_text()
+    program += "\nprint(json.dumps(run(json.loads(" + repr(json.dumps(request)) + "))))\n"
+    timeout = min(7 * 86400, 3600 + kwargs.get("budget", 0) // (1024 * 1024))
+    result = adapter.command("python3 -I -B -S -", input=program, timeout=timeout)
+    if result.returncode:
+        raise RuntimeError("remote result operation failed")
+    files = json.loads(result.stdout)
+    if not isinstance(files, list) or len(files) > len(names):
+        raise ValueError("invalid result manifest")
+    seen = set()
+    for item in files:
+        if (item.keys() != {"path", "sha256", "size_bytes"} or item["path"] not in names or item["path"] in seen
+                or not re.fullmatch("[0-9a-f]{64}", item["sha256"])
+                or type(item["size_bytes"]) is not int or item["size_bytes"] < 0):
+            raise ValueError("invalid result receipt")
+        seen.add(item["path"])
+    return files
+
+
+def _verify(path, item):
+    if (path.resolve() != path.absolute() or not path.is_file() or path.stat().st_size != item["size_bytes"]
+            or path.stat().st_nlink != 1 or path.stat().st_uid != os.geteuid()):
+        raise ValueError("required local copy missing")
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != item["sha256"]:
+            raise ValueError("retrieved result differs from receipt")
+
+
+def _retrieve(adapter, source, local, item):
+    target = local / item["path"]
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if target.parent.resolve() != target.parent.absolute():
+        raise ValueError("unsafe local result path")
+    if not target.exists():
+        if shutil.disk_usage(target.parent).free < item["size_bytes"]:
+            raise OSError("insufficient controller space")
+        with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+            path = Path(temp) / "payload"
+            adapter.transfer(path, source + "/" + item["path"], pull=True, size_bytes=item["size_bytes"])
+            _verify(path, item)
+            os.replace(path, target)
+    _verify(target, item)
+
+
+def _receipts(record):
+    return [{key: item[key] for key in ("path", "size_bytes", "sha256")} for item in record["manifest"]]
+
+
+def _staging_budget(campaign, record, results, adapter, actual):
+    from controller import campaigns
+    with campaigns.lock():
+        remaining = campaign["spec"]["result_bytes"] - store.consumed_result_budget(campaign["id"])
+        additional = max(0, actual - remaining) if record["attempt"] > 1 else 0
+        reserved = store.storage_reservations().get(results["quota_pool"], 0)
+        managed_storage.verify_result_capacity(results, reserved + additional, adapter.command)
+        if additional:
+            store.reserve_retry_bytes(record, additional)
+        return remaining + additional
+
+
+def _stage(adapter, campaign, task, record):
+    backend = campaign["spec"]["backend"]
+    results = backend["managed_storage"]["results"]
+    source = output_dir(backend, campaign, task)
+    target = _destination(campaign, record)
+    if record["state"] == "protected" and campaign["state"] == "cancelling":
+        use_recovery(record)
+        return
+    recovery = False
+    if record["state"] in ("pending", "protected"):
+        names = _selected(task)
+        expected = _remote(adapter, "inspect", source, names, budget=campaign["spec"]["storage_bytes"])
+        size = sum(f["size_bytes"] for f in expected)
+        try:
+            remaining = _staging_budget(campaign, record, results, adapter, size)
+            manifest = _remote(adapter, "stage", source, names, target=target,
+                               anchor=results["quota_anchor"], budget=remaining)
+            if size > remaining or manifest != expected:
+                raise ValueError("unverified result snapshot")
+        except Exception:
+            if record["state"] == "protected":
+                raise
+            # Preserve a verified local rescue copy even if another writer consumed the quota.
+            recovery = True
+            manifest = expected
+            target = source
+        if not recovery:
+            record["manifest"] = manifest
+            store.update_archive(record, "staged")
+    else:
+        manifest = record["manifest"]
+
+    # Both routes retain a verified controller copy for the artifact API and offline fallback.
+    local = _local(record)
+    for item in manifest:
+        _retrieve(adapter, target, local, item)
+    attempt = record["attempt"]
+    evidence = [hardware_class.hardware_evidence(attempt), hardware_class.gpu_samples(attempt), gpu_idle.evidence(attempt)]
+    logs = [task["job_name"] + suffix for suffix in (".err", ".out")]
+    public = store.root(campaign["id"]) / "results" / task["task_id"]
+    public.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for directory, names in ((source, evidence), (remote_root(backend, campaign) + "/logs", logs)):
+        for item in _remote(adapter, "inspect", directory, names):
+            _retrieve(adapter, directory, public, item)
+    for item in manifest:
+        path = item["path"]
+        if path in task["spec"]["outputs"]:
+            dest = public / path
+            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
+                copy = Path(temp) / "file"
+                shutil.copyfile(local / path, copy)
+                _verify(copy, item)
+                os.replace(copy, dest)
+    if recovery and manifest:
+        record["manifest"] = [{**item, "recovery": True} for item in manifest]
+        store.update_archive(record, "protected", error="staging blocked, verified local recovery copy retained")
+        if campaign["state"] == "cancelling":
+            use_recovery(record)
+    else:
+        store.update_archive(record, "local" if manifest else "empty")
+
+
+def use_recovery(record):
+    if record["state"] != "protected":
+        raise contract.CampaignError("a verified local recovery copy is required")
+    for item in record["manifest"]:
+        _verify(_local(record) / item["path"], item)
+    store.update_archive(record, "local")
+
+
+def _deliver(adapter, campaign, record):
+    from controller import drive_transfer as drive
+    config = campaign["spec"]["backend"]["managed_storage"]["drive"]
+    folder = config["folder_id"]
+    for number, item in enumerate(record["manifest"]):
+        local = _local(record) / item["path"]
+        _verify(local, item)
+        if item.get("verified"):
+            continue
+        name = f'{campaign["id"]}-{record["task_id"]}-a{record["attempt"]}-{number}'
+        for sender in ([adapter, None] if config["direct"] and not item.get("recovery") else [None]):
+            try:
+                if "drive_id" not in item:
+                    file_id = drive.generate_id(sender)
+                    if not isinstance(file_id, str) or not re.fullmatch("[a-zA-Z0-9_-]{1,256}", file_id):
+                        raise ValueError("invalid Drive ID")
+                    item["drive_id"] = file_id
+                item["route"] = "A" if sender is None else "B"
+                store.update_archive(record, "local")
+                path = str(local) if sender is None else _destination(campaign, record) + "/" + item["path"]
+                drive.upload(sender, folder, item["drive_id"], path, name, item["sha256"], item["size_bytes"])
+                drive.verify(sender, folder, item["drive_id"], item["sha256"], item["size_bytes"])
+            except Exception as exc:
+                if sender is None or isinstance(exc, contract.Conflict):
+                    raise
+                code = exc.code if isinstance(exc, drive.DriveTransferError) else "unavailable"
+                if code in ("conflict", "verification", "input", "internal"):
+                    raise
+                item["direct_error"] = code
+                continue
+            item["verified"] = True
+            store.update_archive(record, "local")
+            break
+    store.update_archive(record, "verified")
+
+
+@contextlib.contextmanager
+def _exclusive(name):
+    locks = paths.controller_dir() / "locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    with (locks / name).open("a+b") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
+def process(adapter_for, *, upload=False, due_only=False):
+    """Separate queues keep a slow or unavailable Drive from delaying retrieval or Slurm."""
+    states = ("local",) if upload else ("pending", "staged", "protected")
+    with _exclusive("drive.lock" if upload else "staging.lock") as available:
+        if not available:
+            return
+        for record in store.archive_queue(states, due_only=due_only):
+            try:
+                campaign = store.worker_read(record["campaign_id"])
+                adapter = adapter_for(campaign)
+                if upload:
+                    _deliver(adapter, campaign, record)
+                else:
+                    task = next(t for t in campaign["tasks"] if t["task_id"] == record["task_id"])
+                    if task["attempt"] != record["attempt"] or task["state"] != "fetching":
+                        raise ValueError("attempt is not ready for staging")
+                    _stage(adapter, campaign, task, record)
+            except Exception:
+                message = ("Drive unverified, retaining all copies" if upload else
+                           "result staging or local verification failed, check space and renew scratch before expiry")
+                store.update_archive(record, record["state"], error=message)
+
+
+def run(stop, adapter_for, mode):
+    while not stop.is_set():
+        try:
+            if mode == "checkpoints":
+                _protect_running(adapter_for)
+            else:
+                process(adapter_for, upload=mode == "drive", due_only=True)
+        except Exception:
+            events.record("result-archive-error", f"{mode} pass failed, retained data for retry", ok=False)
+        stop.wait(30)
+
+
+def _protect_running(adapter_for):
+    from controller import checkpoint_recovery
+    from controller.campaign_lifecycle import CAMPAIGN_TERMINAL
+    from controller.campaigns import settings
+    live = settings().get("managed_storage", {}).get("scratch", {})
+    for identity in store.identities_excluding(CAMPAIGN_TERMINAL):
+        campaign = store.worker_read(identity)
+        policy = campaign["spec"]["backend"].get("managed_storage")
+        if not policy:
+            continue
+        scratch = policy["scratch"]
+        lease = live if live.get("path") == scratch["path"] else scratch
+        if time.time() + lease["margin_seconds"] >= lease["expires_at"]:
+            events.record("scratch-expiry", f"{identity} needs an immediate scratch renewal", ok=False)
+        for task in campaign["tasks"]:
+            if task["state"] == "running" and task["spec"].get("checkpoints"):
+                try:
+                    checkpoint_recovery.preserve(adapter_for(campaign), campaign, task)
+                except Exception:
+                    events.record("checkpoint-error", f"{identity}/{task['task_id']} checkpoint copy failed", ok=False)
+
+
+def reclaim(campaign, task_id, attempt, *, live, adapter, apply=False):
+    """One explicit attempt only. Never remove undeclared files, directories or shared caches."""
+    from controller import campaign_lifecycle as lifecycle
+    from controller import drive_transfer as drive
+    policy = campaign["spec"]["backend"]["managed_storage"]
+    record = next((r for r in campaign["result_archives"] if r["task_id"] == task_id and r["attempt"] == attempt), None)
+    if not record or record["state"] != "verified":
+        raise contract.CampaignError("complete Drive verification is required")
+    if any(item.get("recovery") for item in record["manifest"]):
+        raise contract.CampaignError("a recovery-only archive requires separate manual review")
+    if campaign["state"] not in lifecycle.CAMPAIGN_TERMINAL:
+        raise contract.CampaignError("an unfinished campaign still owns the files")
+    if time.time() < record["updated"] + policy["drive"]["retention_seconds"]:
+        raise contract.CampaignError("retention period has not elapsed")
+    current = live.get("managed_storage") or {}
+    role = "home" if "buffer_percent" in policy["results"] else "pi"
+    for source, approved in [(policy["results"], current.get(role, {})), (policy["scratch"], current.get("scratch", {}))]:
+        if any(approved.get(k) != source[k] for k in ("path", "quota_anchor", "quota_pool")) or not approved.get("eligible"):
+            raise contract.CampaignError("frozen storage is no longer approved")
+    if live["ssh_host"] != campaign["spec"]["backend"]["ssh_host"]:
+        raise contract.CampaignError("cluster has changed")
+    names = [f["path"] for f in record["manifest"]]
+    task = next(t for t in campaign["tasks"] if t["task_id"] == task_id)
+    if not set(names) <= set(_selected(task)) or not names:
+        raise contract.CampaignError("result manifest differs from declaration")
+    targets = [_destination(campaign, record)]
+    if task["attempt"] == attempt:
+        targets.append(output_dir(campaign["spec"]["backend"], campaign, task))
+    if apply:
+        with _exclusive("drive.lock") as available:
+            if not available:
+                raise contract.CampaignError("transfer in progress")
+            for item in record["manifest"]:
+                _verify(_local(record) / item["path"], item)
+                sender = adapter if item["route"] == "B" else None
+                drive.verify(sender, policy["drive"]["folder_id"], item["drive_id"], item["sha256"], item["size_bytes"])
+            for source in targets:
+                _remote(adapter, "remove", source, names, expected=_receipts(record))
+            store.update_archive(record, "reclaimed")
+    return {"directories": targets, "files": names, "applied": apply}
+
+
+def main():
+    import argparse
+    from controller import campaigns
+    parser = argparse.ArgumentParser(description="Review or reclaim verified files of one terminal attempt")
+    parser.add_argument("campaign")
+    parser.add_argument("task")
+    parser.add_argument("attempt", type=int)
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--apply", action="store_true")
+    operation.add_argument("--use-recovery", action="store_true", help="archive a protected local copy via route A")
+    args = parser.parse_args()
+    campaign = store.read(args.campaign)
+    try:
+        if args.use_recovery:
+            with _exclusive("staging.lock") as available:
+                if not available:
+                    parser.exit(1, "Staging in progress. Retry later.\n")
+                use_recovery(next(r for r in campaign["result_archives"]
+                                  if r["task_id"] == args.task and r["attempt"] == args.attempt))
+                return
+        print(json.dumps(reclaim(campaign, args.task, args.attempt, live=campaigns.settings(),
+                                 adapter=campaigns.slurm_adapter(campaign), apply=args.apply)))
+    except Exception:
+        parser.exit(1, "Unable to verify or reclaim this attempt. Inspect its archive status.\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -16,12 +16,13 @@ import re
 import tarfile
 from pathlib import Path, PurePosixPath
 
-from controller import hardware_class
+from controller import hardware_class, storage_scan
 
 ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$")
 TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 ENV = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-BASE_EXCLUDES = (".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache",
+PRIVATE_NAMES = (".secrets", "client_secret.json", "token.json", "service-account.json")
+BASE_EXCLUDES = (*PRIVATE_NAMES, ".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache",
                  ".env", ".env.*", ".ssh", "id_rsa", "id_ed25519", "id_ecdsa", "*.pyc", "*.pem", "*.key")
 MAX_BUNDLE_BYTES = 256 * 1024 * 1024
 
@@ -32,6 +33,22 @@ class CampaignError(ValueError):
 
 class Conflict(CampaignError):
     status = 409
+
+
+def reject_credentials(value):
+    """Reject credential locations and known credential fields before journaling a declaration."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if re.search(r"(^|[_-])(access_token|refresh_token|api_key|client_secret|password|private_key|token)$", key, re.I):
+                raise CampaignError("credential fields are forbidden in campaign JSON")
+            reject_credentials(key)
+            reject_credentials(item)
+    elif isinstance(value, list):
+        for item in value:
+            reject_credentials(item)
+    elif isinstance(value, str) and (any(name in value for name in PRIVATE_NAMES)
+                                    or re.search(r"(?:^|\s)--(?:api[-_]key|token|password|client[-_]secret)(?:[=\s]|$)", value, re.I)):
+        raise CampaignError("credential paths are forbidden in campaign JSON")
 
 
 def safe_id(value, label="identity"):
@@ -46,6 +63,8 @@ def relative(value):
     path = PurePosixPath(value)
     if path.is_absolute() or ".." in path.parts or str(path) == ".":
         raise CampaignError("output paths must stay inside the task output directory")
+    if storage_scan.denied_path(str(path)):
+        raise CampaignError("credential files cannot be declared as outputs")
     return str(path)
 
 
@@ -100,6 +119,7 @@ def validate(raw, *, check_storage=True):
     if not isinstance(raw, dict) or type(raw.get("schema_version")) is not int or raw["schema_version"] != 1:
         raise CampaignError("campaign schema_version must be 1")
     value = json.loads(json.dumps(raw))
+    reject_credentials(value)
     safe_id(value.get("campaign_id"), "campaign_id")
     if check_storage:
         validate_storage_bytes(value)
@@ -107,6 +127,7 @@ def validate(raw, *, check_storage=True):
     if not isinstance(bundle, dict) or not isinstance(bundle.get("path"), str) or not bundle["path"].strip():
         raise CampaignError("bundle.path must name a local source directory")
     source = Path(bundle["path"]).expanduser().resolve()
+    reject_credentials(str(source))
     if not source.is_dir():
         raise CampaignError("bundle.path must be an existing directory")
     bundle["path"] = str(source)
@@ -134,6 +155,10 @@ def validate(raw, *, check_storage=True):
         if not isinstance(outputs, list) or not outputs:
             raise CampaignError("task.outputs must declare at least one required file")
         task["outputs"] = [relative(x) for x in outputs]
+        if "checkpoints" in task:
+            if not isinstance(task["checkpoints"], list):
+                raise CampaignError("task.checkpoints must be a list of files")
+            task["checkpoints"] = [relative(x) for x in task["checkpoints"]]
         resources = task.setdefault("resources", {})
         if not isinstance(resources, dict):
             raise CampaignError("task.resources must be an object")
@@ -191,19 +216,23 @@ def digest(value):
 
 def inventory(bundle):
     root = Path(bundle["path"])
+    reject_credentials(str(root.resolve()))
     exclusions = (*BASE_EXCLUDES, *bundle.get("exclude", []))
     files, size = [], 0
     for directory, dirs, names in os.walk(root, followlinks=False):
         base = Path(directory).relative_to(root)
         def excluded(name):
             path = str(base / name)
-            return any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(path, p) for p in exclusions)
+            return (storage_scan.denied_path(path) or
+                    any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(path, p) for p in exclusions))
         dirs[:] = sorted(d for d in dirs if not excluded(d))
         for name in [*dirs, *sorted(name for name in names if not excluded(name))]:
             path = Path(directory) / name
             if path.is_symlink():
                 raise CampaignError(f"bundle symlinks are unsupported: {path.relative_to(root)}")
             if path.is_file():
+                if path.stat().st_nlink != 1:
+                    raise CampaignError("bundle files must not be hard links")
                 with path.open("rb") as stream:
                     info = os.fstat(stream.fileno())
                     size += info.st_size

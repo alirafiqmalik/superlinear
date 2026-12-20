@@ -21,7 +21,7 @@ class StorageLocation:
 def _path(value, label):
     if not isinstance(value, str) or not re.fullmatch(r"(?:/[A-Za-z0-9_.-]+)+", value):
         raise CampaignError(f"{label} must be a canonical absolute POSIX path")
-    if any(part in (".", "..") for part in value.split("/")):
+    if any(part in (".", "..", ".secrets") for part in value.split("/")):
         raise CampaignError(f"{label} must be a canonical absolute POSIX path")
     return PurePosixPath(value)
 
@@ -60,7 +60,7 @@ from contextlib import ExitStack
 import os
 import sys
 
-anchor, path = sys.argv[1:]
+anchor, path, *managed = sys.argv[1:]
 flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
 with ExitStack() as stack:
     def open_dir(name, parent=None):
@@ -73,12 +73,17 @@ with ExitStack() as stack:
         for part in anchor[1:].split("/"):
             root = open_dir(part, root)
         directory = root
-        device = os.fstat(root).st_dev
+        root_stat = os.fstat(root)
+        if managed and root_stat.st_uid != os.getuid():
+            sys.exit("quota anchor is not owned by the operator")
+        device = root_stat.st_dev
         relative = path[len(anchor) + 1:]
         for part in relative.split("/") if relative else ():
             try:
                 directory = open_dir(part, directory)
             except FileNotFoundError:
+                if managed == ["scratch"]:
+                    sys.exit("scratch workspace does not exist")
                 break
             if os.fstat(directory).st_dev != device:
                 sys.exit("campaign base crosses a filesystem boundary")
@@ -89,13 +94,18 @@ with ExitStack() as stack:
         sys.exit(exc.strerror)
     if quota.f_flag & os.ST_RDONLY or not (0 <= quota.f_bavail <= quota.f_blocks and quota.f_blocks > 0 and quota.f_frsize > 0):
         sys.exit("anchor has no writable filesystem with known capacity")
-    print(quota.f_bavail * quota.f_frsize)
+    if managed:
+        if managed == ["scratch"] and os.fstat(directory).st_uid != os.getuid():
+            sys.exit("scratch workspace is not owned by the operator")
+        print(quota.f_blocks * quota.f_frsize, (quota.f_blocks - quota.f_bfree) * quota.f_frsize, quota.f_bavail * quota.f_frsize)
+    else:
+        print(quota.f_bavail * quota.f_frsize)
 """
 
 
-def quota_probe(anchor, path):
+def quota_probe(anchor, path, kind=None):
     return shlex.join(["timeout", "--kill-after=1s", "8s", "python3", "-I", "-B", "-S", "-c", _PROBE,
-                       anchor, path])
+                       anchor, path, *([kind] if kind else [])])
 
 
 def _free_bytes(command, location):

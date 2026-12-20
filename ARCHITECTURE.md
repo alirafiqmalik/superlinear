@@ -1,6 +1,6 @@
 # Headless campaign architecture
 
-Version 0.20.0. The controller owns all cluster execution.
+Version 0.22.0. The controller owns all cluster execution.
 Projects provide portable argument vectors, source bundles, and scientific output declarations.
 Runner adapters translate experiment definitions into this contract.
 
@@ -136,9 +136,17 @@ It queries Slurm through Cluster access and reads existing GPU evidence in each 
 It computes resource comparisons on request without a telemetry archive write or a change to the Worker pass.
 `controller/unity_usage_email.py` fetches the account-wide Unity report separately from a configured mailbox.
 `$UNITY_HPC_DATA/controller/storage-index.db` is the Storage index ([ADR 0014](docs/adr/0014-storage-index-and-lifetimes.md)); `controller/storage_index.py` is the only code that opens it.
-Its thread reads the quota with one `df` every 30 minutes, starts a detached scan of the owned roots on the login node when the last one is a day old, and pulls the compressed result.
+Its thread reads each quota pool with a directory-specific `df` every 30 minutes, starts a detached scan of the owned roots on the login node when the last one is a day old, and pulls the compressed result.
 `controller/storage_scan.py` is the scanner: standard library only, parallel, no symlinks followed, no filesystem crossed, one count per hard-linked file.
 Reclamation removes only source snapshots that no unfinished campaign names and that did not change for the grace period, each under its staging lock.
+
+## Managed storage
+
+[Managed campaign storage](docs/managed-campaign-storage.md) is opt-in. `managed_storage.py` selects scratch and a result pool while acceptance holds the campaign lock. The frozen backend, unconsumed reservations and pinned asset references survive restart. `managed_assets.py` verifies shared files under a per-digest lock and binds them to managed tasks. Scratch lease checks fence new attempts. Running jobs retain their original paths.
+
+The Worker records a terminal observation as `fetching` and requests a per-attempt archive in the campaign journal. `result_archive.py` performs staging, checkpoint recovery and Drive delivery on separate threads outside the campaign lock. `result_snapshot.py` publishes exact files beneath the selected root. `checkpoint_recovery.py` preserves live checkpoints on the controller. The next Worker pass uses the terminal observation and local receipts. An infrastructure retry waits for collection. Scientific completion and Drive verification have separate evidence.
+
+`drive_transfer.py` and its standalone helper share the same credential checks and Drive protocol for local and direct transfers. The journal commits a Drive file ID before upload. Archive reclamation is a separate explicit operator action. Existing campaign directories, local bundle storage and fixed-root campaigns keep their original lifecycle.
 
 ## Interfaces
 

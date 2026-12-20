@@ -1,0 +1,121 @@
+# Managed campaign storage
+
+Use this mode for campaigns that compute in an allocated scratch directory, keep selected results under an owned result root, and archive them to Google Drive. Leave `managed_storage` empty to keep the existing fixed-root or ordered job placement behavior. Changing settings never relocates an accepted attempt.
+
+## Before enabling the policy
+
+1. Verify ownership, directory-specific quota readings, permitted result staging, compute-node mounts, effective container mounts and connectivity with the site. Mark a location eligible only after those checks. Keep scratch, personal and group quota pool names distinct and stable. Confirm that scratch reports the user quota across allocations. A mount-wide reading cannot establish it.
+2. Record the actual scratch allocation path and expiry, with enough margin for queue delays, retries and transfers. Renew the allocation through the site and update the expiry for the same path and pool. The controller does not allocate or renew scratch. It rejects missing, unowned or expired scratch, or a reported scratch capacity above 15,000,000,000,000 bytes. Check the site's units before enabling it.
+3. Set up the local Drive route first. Enable direct transfer only when the isolated Unity Python, credentials, network and destination have passed a synthetic test. Both routes need access to the same Drive folder and file IDs. Keep the controller journal, bundle objects, local results and their backups outside the cluster.
+4. Pause new admissions for cutover. Resolve unfinished campaigns and outstanding transfers. Confirm every active runner submits both estimates. Preserve the previous settings and historical roots for rollback.
+
+[Unity storage guidance](https://docs.unity.rc.umass.edu/documentation/cluster_specs/storage/) describes rolling snapshots of home and work. Scratch has no such protection. Verify permission to stage retained results in home separately from compute I/O.
+
+## Operator settings
+
+This is a synthetic fragment for `PATCH /api/v1/backend`. Replace the example locations, expiry, limits and folder ID in private settings. All three locations start disabled. The chosen scratch directory must already exist. Set each quota anchor to an existing owned directory that reports its pool's quota. Never scan the group allocation or a whole home directory.
+
+```json
+{
+  "storage_locations": [],
+  "managed_storage": {
+    "scratch": {
+      "path": "/scratch/operator/allocation/controller",
+      "quota_anchor": "/scratch/operator/allocation",
+      "quota_pool": "scratch", "eligible": false, "headroom_bytes": 100000000000,
+      "expires_at": 1893456000, "margin_seconds": 86400
+    },
+    "home": {
+      "path": "/home/operator/unity-controller-workspace",
+      "quota_anchor": "/home/operator",
+      "quota_pool": "personal", "eligible": false, "headroom_bytes": 0, "buffer_percent": 10
+    },
+    "pi": {
+      "path": "/work/group/operator/unity-controller-workspace",
+      "quota_anchor": "/work/group/operator",
+      "quota_pool": "pi", "eligible": false, "headroom_bytes": 150000000000
+    },
+    "assets": {},
+    "drive": {"folder_id": "REPLACE_WITH_DRIVE_FOLDER_ID", "direct": false, "retention_seconds": 604800}
+  },
+  "storage_index": {
+    "auto_reclaim": false,
+    "pools": {
+      "personal": {
+        "kind": "personal", "roots": ["/home/operator/unity-controller-workspace"],
+        "quota_path": "/home/operator", "headroom_bytes": 10000000000
+      },
+      "pi": {
+        "kind": "shared", "roots": ["/work/group/operator", "/work/group/owned-two", "/work/group/owned-three"],
+        "quota_path": "/work/group", "remote_root": "/work/group/operator/old-controller",
+        "headroom_bytes": 150000000000
+      },
+      "scratch": {
+        "kind": "personal", "roots": ["/scratch/operator/allocation/controller"],
+        "quota_path": "/scratch/operator/allocation", "remote_root": "/scratch/operator/allocation/controller",
+        "headroom_bytes": 100000000000
+      }
+    }
+  }
+}
+```
+
+The Storage index uses the pool's `quota_path` only for the quota reading. Its `roots` list is the scan allowlist. Keep all old owned roots in the shared pool until retirement. A pool's optional `remote_root` identifies its source cache. The first configured controller root holds the shared scan output. Use an owned, persistent directory for it. Keep `auto_reclaim` off.
+
+## Runner contract, schema 1
+
+This CPU declaration works with an existing, nonempty portable bundle at the specified path. The runner owns scientific commands, dependencies and output selection. It must use the controller for submission, staging and recovery. A controller outage stops those operations.
+
+```json
+{
+  "schema_version": 1, "campaign_id": "prepare-v1",
+  "bundle": {"path": "./example-source"},
+  "storage_bytes": 1000000000, "result_bytes": 10000000,
+  "tasks": [{
+    "task_id": "prepare",
+    "argv": ["python3", "prepare.py", "{output_dir}"],
+    "outputs": ["prepared/result.json"],
+    "checkpoints": ["restart.bin"],
+    "resources": {"gpu_count": 0, "walltime_seconds": 600}
+  }]
+}
+```
+
+* `storage_bytes` covers peak scratch writes across concurrent tasks and retries. Include temporary uploads, extraction, logs, caches, working outputs and one temporary copy of the largest checkpoint. The controller separately charges each new asset digest once per scratch root. If a credited cache file disappears, staging rechecks scratch capacity before restoring the pin. Changed files block staging.
+* `result_bytes` covers the sum of all retained attempt copies, including checkpoints, retries and allocation overhead. Each attempt archives declared outputs and existing selected checkpoints. If a retry exceeds the remaining estimate, it can reserve the measured difference after another locked capacity check. Use regular, single-link, relative file paths. Missing required outputs prevent successful completion. Checkpoints are optional and should be published by atomic rename. A periodic pass also keeps a verified local copy while a task runs. A file created and lost between polls cannot be recovered.
+* To use a pinned image, runtime, model or dataset, put an entry such as `"IMAGE":{"kind":"image","path":"/srv/inputs/cpu.sif","size_bytes":12345,"sha256":"<64 lowercase hex digits>"}` under the operator's `managed_storage.assets`. Each pin is a regular controller-host file. Use an archive for a directory and budget for extraction on scratch. Declare `"assets":["IMAGE"]` at campaign level and optionally `"container":"IMAGE"` on the task. The command reads `HPC_ASSET_IMAGE` and `HPC_OUTPUT_DIR` from its environment. Choose uppercase asset names. Do not put credentials in inputs or bindings.
+* The controller sets scratch HOME, temporary paths and cache variables for uv, Apptainer, vLLM, Triton, Hugging Face, Torch and XDG. It rejects overrides of controller-owned names. Managed Apptainer commands use a clean environment and explicit read-only source and asset mounts, plus writable output and per-attempt runtime mounts. Verify `--no-mount` support and site-specific binds before use. Launching arbitrary other containers inside a command is outside this guarantee.
+
+The Planner checks the declaration without probing or reserving Unity storage. Acceptance checks the quota under the campaign lock. The personal test is `100 * (used + unconsumed reservations + incoming) < (100 - buffer_percent) * limit`, plus any free-space floor. With 75 GB used and 5 GB outstanding on a 100 GB quota, 9 GB fits and 10 GB falls through to the PI pool. That pool has independent headroom. If neither fits, no campaign is accepted. The frozen choice and fallback reason are in `spec.backend.managed_storage`. An identical resend reuses them. A fresh campaign ID selects again.
+
+## Transfers and recovery
+
+Active jobs use `<scratch>/campaigns/<campaign>/` and share their task output path between retries. Home and PI use identical `<root>/results/<campaign>/<task>/a<attempt>/<relative file>` paths. The controller publishes one verified directory in the selected root. It keeps attempt-specific verified copies on the controller for both routes and supplies the artifact API from local results. Budget controller space for both copies, checkpoint recovery and temporary files. Diagnostics stay local. A retry waits for collection of the previous attempt. Drive uploads run independently, including after the campaign finishes.
+
+Read `result_archives` in campaign detail for status, routes and file counts. Request `GET /api/v1/campaigns/<id>?include_files=true` for the selected manifest, hashes, bytes and Drive IDs. A completed task alone does not establish Drive recovery.
+
+| State | Meaning and next action |
+| --- | --- |
+| `pending` | Preserve scratch. Check the error, available capacity and lease. |
+| `staged` | The result directory is verified. Local retrieval retries independently of compute. |
+| `protected` | Staging failed and a verified local recovery copy exists. Restore capacity and wait for retry. If staging cannot resume, review the copy and use the recovery command below. |
+| `empty` | No selected files were available. Check scheduler outcome and missing outputs. |
+| `local` | Local verification succeeded. Drive work is pending or retrying. |
+| `verified` | All selected Drive files verified. Retention and cleanup approval still apply. |
+| `reclaimed` | The operator reclaimed the exact retained files. Local copies and Drive remain. |
+
+With explicit approval to use the protected local copy, run `python3 -m controller.result_archive CAMPAIGN TASK ATTEMPT --use-recovery` on the controller. This queues route A and allows reconciliation to proceed. Cancellation also releases a protected attempt to route A. These exceptional copies always require manual cleanup review. Do not move an in-flight attempt. Monitor scratch expiry until all valuable data has a verified copy elsewhere.
+
+Route B uses Unity's credentials and uploads from the staged directory. Route A uses the verified controller copy and local credentials. A direct availability or authentication failure can fall back to A without copying a credential. A conflicting Drive object or failed digest check stops that transfer. Both routes journal [pre-generated Drive IDs](https://developers.google.com/workspace/drive/api/guides/create-file) before uploading binary files. Interrupted files may restart at byte zero under the same ID. Verification checks parent, identity, size and [SHA-256](https://developers.google.com/workspace/drive/api/reference/rest/v3/files), downloading to hash if necessary. The controller retries failures with increasing delays and retains data.
+
+### Credentials
+
+On each transfer host use only the account's private `~/.secrets/clouds/gdrive/`. Use mode 0700 on each directory from `.secrets` down and 0600 on each regular file. Use OAuth `client_secret.json` with `token.json`, or a suitable `service-account.json` alone. Symlinks, extra links, wrong owners and unsafe modes fail closed. No Unity Google credentials are needed for A. Use `google-api-python-client`, `google-auth`, `google-auth-httplib2` and `httplib2` in the transfer interpreter. The Unity helper runs isolated Python, so user site packages alone are insufficient. Token refresh stays in memory. Reauthorize privately if required.
+
+Never put keys or tokens in campaign JSON, project files, command arguments, logs, archives, backups or shared storage. Checks for known names cannot identify arbitrary secrets hidden in file contents. Restrict jobs to trusted code. Owner-only permissions do not isolate same-user processes. Inspect actual mounts and job access without reading credential contents. Unity snapshots can include credentials in home. The controller never manages those snapshots.
+
+### Reclamation and rollback
+
+Review a single terminal attempt with `python3 -m controller.result_archive CAMPAIGN TASK ATTEMPT`. Only after approval, add `--apply` to reverify Drive and local copies and remove matching selected files from its result directory and the final attempt's scratch output. Other scratch files, logs, shared assets, historical trees and unknown files stay in place. The separate `hpc-storage --pool NAME reclaim` operation covers only source snapshots. Neither operation authorizes historical cleanup.
+
+For rollback, pause admission, keep the journal and all roots, drain managed transfers and restore the previous settings for new work. Keep a compatible controller until every managed campaign and archive is resolved. Verify restore receipts, scientific evidence, model pins, dependencies and link reconstruction before presenting any historical path for removal.

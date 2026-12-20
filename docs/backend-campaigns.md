@@ -54,6 +54,8 @@ scripts/hpc-campaign probe
 
 ### Campaign storage placement
 
+For scratch execution, separate personal and shared result quotas, pinned inputs and verified Drive transfers, use [managed campaign storage](managed-campaign-storage.md). It requires both `storage_bytes` and `result_bytes`. The following ordered job locations apply when managed storage is disabled.
+
 Set `storage_locations` in the backend settings to enable quota-aware placement for new campaigns. List locations in preference order. Keep the quota anchors and campaign roots inside the operator's owned directories.
 
 ```json
@@ -154,7 +156,9 @@ Each scheduling pass reads the catalog at most once, at its first placement, and
 
 ## Storage index
 
-Set `storage_index` in the backend settings to measure the owned roots:
+For several quotas use [the pool settings](managed-campaign-storage.md#operator-settings) in `storage_index.pools`. Group every owned root under the same quota in one pool. Existing root lists and history belong to the `pi` pool. Each pool reports its own readings, growth and warnings. Personal pools show bytes outside the measured roots. Only shared pools estimate other users' bytes by subtraction. Use `GET /api/v1/storage?pool=NAME`, `unity_storage` with `pool`, or `scripts/hpc-storage --pool NAME status` to select one. The reclaim POST accepts an optional `pool` in the body. Leave `apply` false to review the plan.
+
+For a single shared quota set `storage_index` in the backend settings.
 
 ```json
 {
@@ -174,7 +178,7 @@ List only directories you own. The scan never reads other users' folders: their 
 Other keys: `growth_limit_bytes` (warn when owned roots grow more in one day, default 50 GiB), `scan_hours` (default 24), `depth` (index rows below each root, default 3), `threads` (default 16), `reclaim_grace_hours` (default 48), and `auto_reclaim` (default `false`).
 The controller's remote root is always class `controller`. An item that no class names is `unclaimed`.
 
-The controller reads the quota with one `df` every 30 minutes. When the last scan is `scan_hours` old, it writes the scanner to `<remote_root>/storage-index/`, starts it detached on the login node with `nice`, and pulls the compressed result when it ends.
+The controller reads each pool's quota with one `df` every 30 minutes. When the last scan is `scan_hours` old, it writes the scanner to `<remote_root>/storage-index/`, starts it detached on the login node with `nice`, and pulls the compressed result when it ends.
 A scan of 3.2 million directories took 13.5 minutes with 32 threads; serial `du` did not finish in 25 minutes.
 
 | Route | Answer |

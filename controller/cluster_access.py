@@ -25,15 +25,19 @@ SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAl
 _CONNECT_OPTIONS = SSH_OPTIONS[:4]
 #: How long the panel's SSH test may run.
 PROBE_WAIT_S = 15
-#: How long one rsync transfer may run.
+#: Base timeout for rsync. Known sizes get an additional second per MiB.
 TRANSFER_WAIT_S = 300
+
+
+def transfer_timeout(size_bytes):
+    return min(7 * 86400, TRANSFER_WAIT_S + (size_bytes + 1048575) // 1048576)
 
 
 class Transport(Protocol):
     """What the Slurm protocol and the Cluster session need from the cluster."""
     def run(self, command: str, *, timeout: float, input: str | BinaryIO | None = None) -> subprocess.CompletedProcess: ...
     def run_script(self, script: str, *, timeout: int) -> subprocess.CompletedProcess: ...
-    def transfer(self, local, remote: str, *, pull: bool = False, include: Sequence[str] = ()) -> subprocess.CompletedProcess: ...
+    def transfer(self, local, remote: str, *, pull: bool = False, include: Sequence[str] = (), timeout: int = TRANSFER_WAIT_S) -> subprocess.CompletedProcess: ...
 
 
 def _run_command(argv, *, input, timeout, env):
@@ -403,11 +407,11 @@ class Ssh:
         return subprocess.run(["timeout", "--foreground", str(int(timeout)), *_ssh_words(self.identity), self.host, "bash", "-s"],
                               input=script, capture_output=True, text=True)
 
-    def transfer(self, local, remote, *, pull=False, include=()):
+    def transfer(self, local, remote, *, pull=False, include=(), timeout=TRANSFER_WAIT_S):
         remote_spec = self.host + ":" + remote
         endpoints = [remote_spec, str(local)] if pull else [str(local), remote_spec]
         return subprocess.run([*_rsync_words(include), "-e", shlex.join(_ssh_words(self.identity, identity_first=False)), *endpoints],
-                              capture_output=True, text=True, timeout=TRANSFER_WAIT_S, env=self._agent())
+                              capture_output=True, text=True, timeout=timeout, env=self._agent())
 
 
 class LocalShell:
@@ -427,9 +431,9 @@ class LocalShell:
     def run_script(self, script, *, timeout):
         return subprocess.run(["timeout", "--foreground", str(int(timeout)), "bash", "-s"], input=script, capture_output=True, text=True, env=self._env())
 
-    def transfer(self, local, remote, *, pull=False, include=()):
+    def transfer(self, local, remote, *, pull=False, include=(), timeout=TRANSFER_WAIT_S):
         endpoints = [remote, str(local)] if pull else [str(local), remote]
-        return subprocess.run([*_rsync_words(include), *endpoints], capture_output=True, text=True, timeout=TRANSFER_WAIT_S, env=self._env())
+        return subprocess.run([*_rsync_words(include), *endpoints], capture_output=True, text=True, timeout=timeout, env=self._env())
 
 
 def check_access(host: str, identity: str = "") -> dict:

@@ -95,18 +95,30 @@ def handle(req: Request) -> Response:
 _RETIRED_PREFIXES = ("/api/v1/projects", "/api/v1/jobs/delete")
 
 
+def _campaign_reply(campaign, req):
+    if _q(req, "include_files") != "true":
+        for archive in campaign.get("result_archives", []):
+            manifest = archive.pop("manifest")
+            archive["file_count"] = len(manifest)
+            archive["routes"] = sorted({item["route"] for item in manifest if item.get("route")})
+            archive["direct_errors"] = sorted({item["direct_error"] for item in manifest if item.get("direct_error")})
+    return {"campaign": campaign}
+
+
 def _route(method: str, path: str, req: Request) -> Response:
     if path == "/mcp":
         return mcp_tools.handle(req)
     if path == "/api/v1/storage" and method == "GET":
-        return _json(200, storage_index.status(_q(req, "path")))
+        return _json(200, storage_index.status(_q(req, "path"), pool=_q(req, "pool")))
     if path == "/api/v1/storage/scan" and method == "POST":
         return _json(202, storage_index.start_scan("request"))
     if path == "/api/v1/storage/reclaim" and method == "POST":
         body = _read_json(req)
         if not isinstance(body.get("apply", False), bool):
             raise ValueError("apply must be boolean")
-        plan = storage_index.reclaim(apply=body.get("apply", False))
+        if "pool" in body and (not isinstance(body["pool"], str) or not body["pool"]):
+            raise ValueError("pool must be a nonempty name")
+        plan = storage_index.reclaim(apply=body.get("apply", False), pool=body.get("pool"))
         if _q(req, "summary") == "true":
             plan["kept_for_unfinished_campaigns_count"] = len(plan.pop("kept_for_unfinished_campaigns"))
         return _json(202 if body.get("apply") else 200, plan)
@@ -136,12 +148,12 @@ def _route(method: str, path: str, req: Request) -> Response:
         return _json(200, {"campaigns": rows[:limit], "next_cursor": rows[limit - 1]["id"] if len(rows) > limit else None})
     if path == "/api/v1/campaigns" and method == "POST":
         value = campaigns.create(_read_json(req))
-        return _json(200 if value["idempotent"] else 202, {"campaign": value})
+        return _json(200 if value["idempotent"] else 202, _campaign_reply(value, req))
     if path.startswith("/api/v1/campaigns/"):
         identity, _, rest = path.removeprefix("/api/v1/campaigns/").partition("/")
         if not rest and method == "GET":
             campaign = campaign_store.read(identity, include_files=_q(req, "include_files") == "true")
-            return _json(200, {"campaign": campaign})
+            return _json(200, _campaign_reply(campaign, req))
         if rest == "state" and method == "GET":
             return _json(200, {"campaign": campaign_store.campaign_state(identity)})
         if rest == "queue" and method == "GET":
@@ -151,7 +163,7 @@ def _route(method: str, path: str, req: Request) -> Response:
         if rest == "artifacts" and method == "GET":
             return Response(200, b"", "application/octet-stream", file_path=campaigns.artifact(identity, _q(req, "task_id"), _q(req, "path")))
         if rest == "cancel" and method == "POST":
-            return _json(202, {"campaign": campaigns.cancel(identity)})
+            return _json(202, _campaign_reply(campaigns.cancel(identity), req))
         return _error(404, "unknown campaign route")
     if path == "/api/v1/usage/projects" and method == "GET":
         return _json(200, usage.report(_q(req, "project_path"), int(_q(req, "days", "14")),
