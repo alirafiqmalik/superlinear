@@ -427,3 +427,27 @@ def test_active_expiry_warning_does_not_release(setup, monkeypatch):
     lease.maintain(working=True)
     assert warnings == ["scratch-expiry"]
     assert site.calls() == ["allocate"]
+
+
+def test_local_scratch_release_checks_controller_copy(setup):
+    site, raw = setup
+    _, work = stage_source(site, campaigns.create(dict(raw, result_storage="local")))
+    store.record_intent("first", "run", lifecycle.intent(1, "batch1"))
+    output = work / "outputs/run/out"
+    output.parent.mkdir(parents=True)
+    output.write_bytes(b"done")
+    record = store.request_archive("first", "run", 1)
+    record["manifest"] = [dict(path="out", sha256=hashlib.sha256(b"done").hexdigest(), size_bytes=4)]
+    store.update_archive(record, "local_verified")
+    store.record_transition("first", "run", "completed")
+    store.roll_up("first")
+    path = result_archive._local(record) / "out"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"late")
+    lease.maintain()
+    assert "local result failed verification" in lease.status()["reason"]
+    assert site.calls() == ["allocate"]
+    path.write_bytes(b"done")
+    lease.maintain()
+    assert site.calls() == ["allocate", "release"]
+    assert path.read_bytes() == b"done"

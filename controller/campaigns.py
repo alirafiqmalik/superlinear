@@ -41,8 +41,8 @@ def _scratch_defaults(value):
     if isinstance(value["storage_index"], dict):
         value["storage_index"] = {"reclaim_grace_hours": 0, **value["storage_index"]}
     managed = value["managed_storage"]
-    if isinstance(managed, dict) and isinstance(managed.get("drive"), dict):
-        value["managed_storage"] = {**managed, "drive": {"retention_seconds": 0, **managed["drive"]}}
+    if managed and isinstance(managed, dict) and isinstance(managed.get("drive", {}), dict):
+        value["managed_storage"] = {**managed, "drive": {"retention_seconds": 0, **managed.get("drive", {})}}
 
 
 def settings():
@@ -159,6 +159,7 @@ def plan(raw):
     planned = planner.plan(raw, backend)
     managed = managed_storage.parse(backend["managed_storage"])
     from controller import managed_assets
+    planned["result_storage"] = managed_storage.destination(managed, raw)
     if managed:
         specification = contract.validate(raw)
         _, _, assets = managed_storage.declaration(managed, specification, planned["bundle"]["size_bytes"])
@@ -213,6 +214,7 @@ def create(raw):
             managed = managed_storage.parse(backend.pop("managed_storage"))
             backend.pop("storage_index", None)  # operator storage accounting, not part of a campaign's frozen backend
             from controller import managed_assets
+            destination = managed_storage.destination(managed, specification)
             if not managed:
                 managed_assets.reject_unmanaged(specification)
             if not backend["account"]:
@@ -235,6 +237,7 @@ def create(raw):
                     store.active_assets(scratch["path"]), command,
                     walltime_seconds=max(task["resources"]["walltime_seconds"] for task in specification["tasks"]),
                 )
+                placement["result_storage"] = destination
                 backend.update(remote_root=scratch["path"], quota_anchor=scratch["quota_anchor"],
                                quota_pool=scratch["quota_pool"], managed_storage=placement, assets=assets)
             elif locations:
@@ -325,7 +328,24 @@ def _collect(campaign, task, adapter, successful, archive=None):
     if archive:
         expected = {item["path"]: item["sha256"] for item in archive["manifest"]}
         names = [name for name in names if name in expected]
-    artifacts, missing = _file_receipts(campaign, task, local, names)
+    policy = campaign["spec"]["backend"].get("managed_storage", {})
+    if archive and policy.get("result_storage") == "gdrive":
+        # Transfer workers may already have retired the verified local payload.
+        artifacts = []
+        missing = dict.fromkeys(names)
+        for item in archive["manifest"]:
+            name = item["path"]
+            if name in missing and item["size_bytes"]:
+                query = urlencode({"task_id": task["task_id"], "path": name, "attempt": task["attempt"]})
+                artifacts.append({"path": name, "size_bytes": item["size_bytes"], "sha256": item["sha256"],
+                                  "download_url": f"/api/v1/campaigns/{campaign['id']}/artifacts?{query}"})
+                del missing[name]
+        missing = list(missing)
+    else:
+        if archive and policy.get("result_storage") == "local":
+            from controller import result_archive
+            local = result_archive._local(archive)
+        artifacts, missing = _file_receipts(campaign, task, local, names)
     if archive:
         missing.extend(name for name in spec["outputs"] if name not in expected)
         if any(expected[item["path"]] != item["sha256"] for item in artifacts):
@@ -585,16 +605,9 @@ def cancel(identity, adapter=None):
     return store.read(identity)
 
 
-def artifact(identity, task_id, output):
-    contract.safe_id(task_id, "task_id")
-    output = contract.relative(output)
-    if output not in (store.downloadable(identity, task_id) or ()):
-        raise FileNotFoundError("artifact is not a declared output or retrieved controller diagnostic")
-    root = store.root(identity) / "results" / task_id
-    path = root / output
-    if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()) or not path.is_file():
-        raise FileNotFoundError("artifact has not been retrieved")
-    return path
+def artifact(identity, task_id, output, project=None, attempt=None, stream=False):
+    from controller import project_results
+    return project_results.artifact(identity, task_id, output, project, attempt, stream)
 
 
 class Worker:

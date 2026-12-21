@@ -12,6 +12,7 @@ This page is the contract between a project runner and the controller in [manage
 | `bundle.path` | Absolute path of an existing local directory on the controller host, at most 256 MiB after exclusions. Each file must be a regular file with one link. Symbolic links are rejected. Copy files into a bundle; never link them. |
 | `bundle.exclude` | Optional list of patterns. Credential names are always excluded. |
 | `storage_bytes` | Integer, at least the bundle size. Peak scratch writes for all concurrent tasks and retries: extraction, logs, caches, working outputs, one temporary copy of the largest checkpoint. It does not include assets (section 3.3). |
+| `result_storage` | Optional `auto` (default), `gdrive` or `local`. See [project result storage](managed-campaign-storage.md#project-result-storage). |
 | `result_bytes` | Integer, more than 0. The sum of all retained attempt copies (outputs and checkpoints). |
 | `assets` | Optional list of unique asset names, pattern `[A-Z][A-Z0-9_]{0,63}`. Each name must exist in the operator catalog. |
 | `asset_sha256` | Required when `assets` is not empty: a map `{"NAME": "<64 lowercase hex digits>"}` with exactly one key for each name in `assets`. |
@@ -173,7 +174,7 @@ After acceptance, Worker failures (staging, lease, placement, reconciliation) do
 | `spec.backend.assets[]` | The same records plus `path` and optional `cache_hit`. Contains an operator path. |
 | `tasks[].attempt`, `tasks[].state`, `tasks[].job_name` | Current attempt of each task. |
 | `attempts[]` | `task_id`, `attempt`, `job_name`, `job_id`, `state`, `created_at`, `receipt`, `observation`. One row for each submission. |
-| `tasks[].artifacts` | `files[]` and `controller_files[]`, each with `path`, `size_bytes`, `sha256`, `download_url`, `local_path`. Also `missing[]`, `complete`, `attempt`, `job_id`, `hardware`. |
+| `tasks[].artifacts` | `files[]` and `controller_files[]`, each with `path`, `size_bytes`, `sha256`, `download_url` and optional `local_path`. Also `missing[]`, `complete`, `attempt`, `job_id`, `hardware`. |
 | `result_archives[]` | `task_id`, `attempt`, `state`, `staged_bytes`, `error`, `file_count`, `routes`. With `?include_files=true`: the full `manifest` with hashes and Drive IDs. |
 
 The plan reply has the same path-free `assets[]`. So do the replies of submit (also an identical resend), detail, cancel and the MCP status tool.
@@ -190,9 +191,23 @@ Store only these fields, in local ledgers and in committed files:
 
 Do not store `spec.backend`, `local_path`, error texts or Drive IDs. They contain operator settings.
 
-### 8.3 How the project verifies receipts
+### 8.3 Read one result across runs
 
-1. Download each output with `GET /api/v1/campaigns/<id>/artifacts?task_id=<task>&path=<path>`. The route serves only declared outputs and retrieved diagnostics. The receipt's `download_url` is this route, relative to the controller origin. A client refuses a `download_url` that leaves the controller origin.
+Use `GET /api/v1/results?project_id=retrieval-study`, `scripts/hpc-campaign project-results retrieval-study` or `unity_project_results` to list managed attempts. Follow `next_cursor` with `after` until null. The default page contains up to 50 attempts and `limit` accepts 1–100. Restart from the first page to see changes to an earlier attempt.
+
+Each row in `results` includes `project_id`, `campaign_id`, `task_id`, `attempt`, `destination`, archive `state`, `recorded_at` (Unix seconds) and `files`. The journal records publication at that time. Listing makes no Drive calls and gives no guarantee of current availability. Pending attempts have no published files. Check for `local_verified` on local storage, `verified` on Drive or `reclaimed` on either. Task completion and publication can arrive in either order.
+
+For example, send the following request once for a default Drive run and again with a later local campaign ID. The same reader works after settings change. URL-encode each query value.
+
+```http
+GET /api/v1/campaigns/run-1/artifacts?project_id=retrieval-study&task_id=evaluate&attempt=1&path=metrics.json
+```
+
+The controller verifies the selected bytes before streaming them. A declared checkpoint can also be read by its relative path. No sibling payload is required. A missing result or different project returns 404. A verification conflict returns 409. Check archive status on 503 and retry delivery after an outage without resubmitting compute. A blocked publication needs operator attention.
+
+### 8.4 How the project verifies receipts
+
+1. Download each output with `GET /api/v1/campaigns/<id>/artifacts?task_id=<task>&path=<path>`. It also supports managed checkpoint reads and retrieved diagnostics. The receipt's `download_url` is this route, relative to the controller origin. A client refuses a `download_url` that leaves the controller origin.
 2. Compare the size and SHA-256 of the bytes with the receipt. A difference is a failed retrieval. Do not use the file.
 3. A task is complete only when `state` is `completed`, `artifacts.complete` is true and `missing` is empty.
 4. For a two-campaign pipeline, copy (never link) the verified outputs into the bundle of the next campaign and record their receipts as inputs.

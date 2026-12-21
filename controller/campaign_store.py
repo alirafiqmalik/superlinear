@@ -218,17 +218,42 @@ def usage_attempts(project_path, since, limit, offset):
             """, (project_path, since, limit, offset))]
 
 
+def result_source(identity, task_id, attempt):
+    """Read one task and the requested attempt from the same journal snapshot."""
+    safe_id(identity, "campaign_id")
+    with _read() as con:
+        campaign = con.execute("""
+            SELECT json_extract(spec,'$.project_id') AS project_id,
+                   json_extract(spec,'$.backend.managed_storage') AS policy
+              FROM campaigns WHERE id=?
+        """, (identity,)).fetchone()
+        if not campaign:
+            raise FileNotFoundError(f"unknown campaign: {identity}")
+        row = con.execute("SELECT spec,artifacts,attempt FROM tasks WHERE campaign_id=? AND task_id=?",
+                          (identity, task_id)).fetchone()
+        if not row:
+            return None, {}, None
+        task = _decode({"spec": row["spec"], "artifacts": row["artifacts"]})
+        task.update(project_id=campaign["project_id"], attempt=row["attempt"])
+        policy = json.loads(campaign["policy"] or "{}")
+        if attempt is not None:
+            job = con.execute("SELECT job_name FROM attempts WHERE campaign_id=? AND task_id=? AND attempt=?",
+                              (identity, task_id, attempt)).fetchone()
+            task["diagnostic_job"] = job[0] if job else None
+        record = None
+        if policy:
+            record = con.execute("""
+                SELECT * FROM result_archives WHERE campaign_id=? AND task_id=? AND attempt=?
+            """, (identity, task_id, attempt if attempt is not None else task["attempt"])).fetchone()
+        return task, policy, _archive(record) if record else None
+
+
 def downloadable(identity, task_id):
     """The paths a client may download from one task: its declared outputs and its
     retrieved controller diagnostics. None when the campaign has no such task."""
-    safe_id(identity, "campaign_id")
-    with _read() as con:
-        if con.execute("SELECT 1 FROM campaigns WHERE id=?", (identity,)).fetchone() is None:
-            raise FileNotFoundError(f"unknown campaign: {identity}")
-        row = con.execute("SELECT spec,artifacts FROM tasks WHERE campaign_id=? AND task_id=?", (identity, task_id)).fetchone()
-    if row is None:
+    task, _, _ = result_source(identity, task_id, None)
+    if not task:
         return None
-    task = _decode(row)
     return {*task["spec"]["outputs"], *(receipt["path"] for receipt in (task.get("artifacts") or {}).get("controller_files", []))}
 
 
@@ -725,3 +750,14 @@ def record_staged(identity, evidence):
 def record_task_error(identity, task_id, message):
     with _write() as con:
         con.execute("UPDATE tasks SET error=? WHERE campaign_id=? AND task_id=?", (message, identity, task_id))
+
+
+def project_archives(project_id, after, limit):
+    with _read() as con:
+        return [_archive(row) for row in con.execute("""
+            SELECT r.rowid AS cursor,r.*,
+                   json_extract(c.spec,'$.backend.managed_storage.result_storage') AS destination
+              FROM result_archives r JOIN campaigns c ON c.id=r.campaign_id
+             WHERE json_extract(c.spec,'$.project_id')=? AND r.rowid>?
+             ORDER BY r.rowid LIMIT ?
+        """, (project_id, after, limit))]

@@ -273,7 +273,7 @@ def test_runner_to_worker_to_verified_local_result(campaign, config, tmp_path, m
     config["assets"] = {"DATA": {"kind": "dataset", "path": str(data), "size_bytes": 6,
                                  "sha256": hashlib.sha256(data.read_bytes()).hexdigest()}}
     campaigns.configure({"managed_storage": config})
-    campaign.update(storage_bytes=100000, result_bytes=1024, assets=["DATA"],
+    campaign.update(result_storage="local", storage_bytes=100000, result_bytes=1024, assets=["DATA"],
                     asset_sha256={"DATA": config["assets"]["DATA"]["sha256"]})
     campaign["tasks"][0]["argv"] = ["python3", "prepare.py", "{output_dir}"]
     submissions = []
@@ -392,3 +392,38 @@ def test_squota_cannot_consume_ssh_upload(tmp_path):
     result = subprocess.run(["bash", "-ec", command + " >/dev/null; cat"], input=payload,
                             capture_output=True, check=True, timeout=10)
     assert result.stdout == payload
+
+
+@pytest.mark.parametrize("choice,expected", [(None, "gdrive"), ("auto", "gdrive"), ("local", "local"), ("gdrive", "gdrive")])
+def test_result_destination_is_planned_and_frozen(campaign, config, monkeypatch, choice, expected):
+    quotas = Quotas()
+    monkeypatch.setattr(campaigns, "SlurmAdapter", lambda settings: quotas)
+    campaign["project_id"] = "retrieval"
+    if choice:
+        campaign["result_storage"] = choice
+    assert campaigns.plan(campaign)["result_storage"] == expected
+    assert not quotas.calls
+    accepted = campaigns.create(campaign)
+    policy = accepted["spec"]["backend"]["managed_storage"]
+    assert policy["result_storage"] == expected
+    config.pop("drive")
+    campaigns.configure({"managed_storage": config})
+    assert campaigns.create(campaign)["spec"] == accepted["spec"]
+    with pytest.raises(CampaignError, match="Drive"):
+        campaigns.create({**campaign, "campaign_id": "second", "result_storage": "gdrive"})
+    second = {**campaign, "campaign_id": "second", "result_storage": "auto"}
+    assert campaigns.plan(second)["result_storage"] == "local"
+    assert campaigns.create(second)["spec"]["backend"]["managed_storage"]["result_storage"] == "local"
+
+
+@pytest.mark.parametrize("bad", ["remote", "", {}, None, True])
+def test_invalid_result_preference(campaign, bad):
+    with pytest.raises(CampaignError, match="result_storage"):
+        campaigns.plan({**campaign, "result_storage": bad})
+
+
+def test_misplaced_result_preference_never_falls_through_to_drive(campaign):
+    campaign["tasks"][0]["result_storage"] = "local"
+    for operation in (campaigns.plan, campaigns.create):
+        with pytest.raises(CampaignError, match="result_storage"):
+            operation(campaign)

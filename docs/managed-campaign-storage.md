@@ -1,12 +1,12 @@
 # Managed campaign storage
 
-Use this mode for campaigns that compute in an allocated scratch directory, keep selected results under an owned result root, and archive them to Google Drive. Leave `managed_storage` empty to keep the existing fixed-root or ordered job placement behavior. Changing settings never relocates an accepted attempt.
+Use this mode for campaigns that compute in an allocated scratch directory, stage selected results under an owned result root and publish them to controller storage or Google Drive. Leave `managed_storage` empty to keep the existing fixed-root or ordered job placement behavior. Changing settings never relocates an accepted attempt.
 
 ## Before enabling the policy
 
 1. Verify ownership, directory-specific quota readings, permitted result staging, compute-node mounts, effective container mounts and connectivity with the site. Mark a location eligible only after those checks. Keep scratch, personal and group quota pool names distinct and stable. Confirm that scratch reports the user quota across allocations. A mount-wide reading cannot establish it.
 2. Record the actual scratch allocation path and expiry, with enough margin for queue delays, retries and transfers. Renew the allocation through the site and update the expiry for the same path and pool. Manual operation is the default. Enable automatic allocation and idle release as described below. It rejects missing, unowned or expired scratch, or an unverified scratch quota. On numbered scratch mounts such as `/scratch4`, the filesystem may report more than 15,000,000,000,000 bytes. The controller then reads the current user's `squota` row for that mount, rounds usage up and limits down, and also checks physical free space. An unknown reading blocks admission.
-3. Set up the local Drive route first. Enable direct transfer only when the isolated Unity Python, credentials, network and destination have passed a synthetic test. Both routes need access to the same Drive folder and file IDs. Keep the controller journal, bundle objects, local results and their backups outside the cluster.
+3. For Drive publication, set up the local Drive route first. Enable direct transfer only when the isolated Unity Python, credentials, network and destination have passed a synthetic test. Both routes need access to the same Drive folder and file IDs. Keep the controller journal, bundle objects, local results and their backups outside the cluster.
 4. Pause new admissions for cutover. Resolve unfinished campaigns and outstanding transfers. Confirm every active runner submits both estimates. Preserve the previous settings and historical roots for rollback.
 
 [Unity storage guidance](https://docs.unity.rc.umass.edu/documentation/cluster_specs/storage/) describes rolling snapshots of home and work. Scratch has no such protection. Verify permission to stage retained results in home separately from compute I/O.
@@ -123,9 +123,21 @@ Set the top-level backend flag `automatic_scratch` to `true` with a managed poli
 * Automatic mode defaults to zero idle delay, zero source-cache grace and zero result retention unless values are explicitly configured. Release requires terminal attempts, verified or reclaimed results or an empty result record, and no active transfer, index scan or reclamation. Unknown files, mismatched outputs, missing receipts and recovery-only records hold the lease. Treat per-attempt runtime caches and the contents of verified source snapshots as disposable. Put valuable data in declared outputs and checkpoints.
 * The controller uses `ws_release` without the permanent deletion flag. It preserves retained results in home or PI, the local journal, recovery copies and Drive. After a confirmed release, explicit result reclamation still checks the frozen result root and verifies local and Drive evidence. It skips the retired scratch path. The next new submission obtains a fresh allocation.
 
+## Project result storage
+
+The runner sets `project_id` and optionally `result_storage` on each campaign. Use the same project ID across runs. The controller resolves the preference during planning and again under the acceptance lock. The accepted value lives in `spec.backend.managed_storage.result_storage`. Resending an identical request returns that original choice. Use a new campaign ID to change it.
+
+| Preference | Publication and reads |
+| --- | --- |
+| `auto` or omitted | Google Drive when the operator configured a Drive folder, otherwise controller-local. An outage leaves Drive work pending. |
+| `gdrive` | Requires a configured Drive folder. The reader verifies a single requested object against the frozen receipt. |
+| `local` | Keeps verified files on the controller host. No Drive credentials or connectivity needed. Use the runner to export files to a checkout. |
+
+Omit `managed_storage.drive` for a local-only installation. To set retention without enabling Drive, supply only `retention_seconds` there. Scratch, home-first placement and PI fallback apply to either destination. Unmanaged campaigns retain their local artifact workflow and reject explicit Drive. Existing managed campaigns without a frozen preference keep their original local copies and Drive delivery.
+
 ## Transfers and recovery
 
-Active jobs use `<scratch>/campaigns/<campaign>/` and share their task output path between retries. Home and PI use identical `<root>/results/<campaign>/<task>/a<attempt>/<relative file>` paths. The controller publishes one verified directory in the selected root. It keeps attempt-specific verified copies on the controller for both routes and supplies the artifact API from local results. Budget controller space for both copies, checkpoint recovery and temporary files. Diagnostics stay local. A retry waits for collection of the previous attempt. Drive uploads run independently, including after the campaign finishes.
+Active jobs use `<scratch>/campaigns/<campaign>/` and share their task output path between retries. Home and PI use identical `<root>/results/<campaign>/<task>/a<attempt>/<relative file>` paths. The controller publishes one verified directory in the selected root. Budget controller space for in-flight attempt copies, checkpoint recovery and temporary downloads. Local publication keeps the verified attempt directory. New Drive publications retire ordinary transfer files after committing verified Drive receipts. A crash can leave extra transfer files. Recovery copies require separate review. Diagnostics stay local. A retry waits for collection of the previous attempt. Drive uploads run independently, including after the campaign finishes.
 
 Read `result_archives` in campaign detail for status, routes and file counts. Request `GET /api/v1/campaigns/<id>?include_files=true` for the selected manifest, hashes, bytes and Drive IDs. A completed task alone does not establish Drive recovery.
 
@@ -135,12 +147,13 @@ Read `result_archives` in campaign detail for status, routes and file counts. Re
 | `staged` | The result directory is verified. Local retrieval retries independently of compute. |
 | `protected` | Staging failed and a verified local recovery copy exists. Restore capacity and wait for retry. If staging cannot resume, review the copy and use the recovery command below. |
 | `empty` | No selected files were available. Check scheduler outcome and missing outputs. |
+| `local_verified` | Controller-local publication verified. Include the attempt directory in controller backups. |
 | `local` | Local verification succeeded. Drive work is pending or retrying. |
 | `blocked` | Drive reported a conflict, invalid input or failed verification. Keep all copies. |
 | `verified` | All selected Drive files verified. Retention and cleanup approval still apply. |
-| `reclaimed` | The operator reclaimed the exact retained files. Local copies and Drive remain. |
+| `reclaimed` | The operator reclaimed the exact retained files. The published destination remains available. |
 
-With explicit approval to use the protected local copy, run `python3 -m controller.result_archive CAMPAIGN TASK ATTEMPT --use-recovery` on the controller. This queues route A and allows reconciliation to proceed. Cancellation also releases a protected attempt to route A. These exceptional copies always require manual cleanup review. Do not move an in-flight attempt. Monitor scratch expiry until all valuable data has a verified copy elsewhere.
+With explicit approval to use the protected local copy, run `python3 -m controller.result_archive CAMPAIGN TASK ATTEMPT --use-recovery` on the controller. This allows reconciliation and either publishes locally or queues route A for Drive. Cancellation uses the same destination. These exceptional copies always require manual cleanup review. Do not move an in-flight attempt. Monitor scratch expiry until all valuable data has a verified copy elsewhere.
 
 ### Private project archives
 
@@ -211,6 +224,6 @@ Never put keys or tokens in campaign JSON, project files, command arguments, log
 
 ### Reclamation and rollback
 
-Review a single terminal attempt with `python3 -m controller.result_archive CAMPAIGN TASK ATTEMPT`. Only after approval, add `--apply` to reverify Drive and local copies and remove matching selected files from its result directory and the final attempt's scratch output. Other scratch files, logs, shared assets, historical trees and unknown files stay in place. The separate `hpc-storage --pool NAME reclaim` operation covers only source snapshots. Neither operation authorizes historical cleanup.
+Review a single terminal attempt with `python3 -m controller.result_archive CAMPAIGN TASK ATTEMPT`. Only after approval, add `--apply` to reverify the chosen destination and remove matching selected files from its result directory and the final attempt's scratch output. For a new Drive attempt this restores the files into a private temporary directory for a fresh local check and rechecks Drive before removal. Budget space for the full attempt. For local publication the controller hashes its permanent copy. Other scratch files, logs, shared assets, historical trees and unknown files stay in place. The separate `hpc-storage --pool NAME reclaim` operation covers only source snapshots. Neither operation authorizes historical cleanup.
 
 For rollback, pause admission, keep the journal and all roots, drain managed transfers and restore the previous settings for new work. Keep a controller that understands the frozen archive layout until every managed campaign and archive is resolved. Verify restore receipts, scientific evidence, model pins, dependencies and link reconstruction before presenting any historical path for removal.

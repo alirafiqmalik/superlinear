@@ -31,6 +31,10 @@ def main(argv=None):
     listing.add_argument("--after")
     listing.add_argument("--state")
     listing.add_argument("--task-state")
+    results = sub.add_parser("project-results", help="list recorded managed attempts for one project")
+    results.add_argument("project_id")
+    results.add_argument("--limit", type=int, default=50)
+    results.add_argument("--after", type=int, default=0)
     usage = sub.add_parser("usage", help="report job usage for a recorded bundle path")
     usage.add_argument("project_path")
     usage.add_argument("--days", type=int, default=14)
@@ -57,6 +61,9 @@ def main(argv=None):
                     route += "?" + urllib.parse.urlencode(query)
             payload = json.loads(args.file.read_text()) if hasattr(args, "file") else None
             result = request(args.url, route, method, payload)
+        elif args.command == "project-results":
+            query = urllib.parse.urlencode({key: getattr(args, key) for key in ("project_id", "after", "limit")})
+            result = request(args.url, "/api/v1/results?" + query)
         elif args.command == "usage":
             query = urllib.parse.urlencode({key: getattr(args, key) for key in ("project_path", "days", "limit", "offset")})
             result = request(args.url, "/api/v1/usage/projects?" + query)

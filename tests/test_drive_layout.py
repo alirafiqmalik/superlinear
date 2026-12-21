@@ -74,11 +74,13 @@ class FakeDrive:
                 raise layout.DriveTransferError("transient", "lost reply", True)
         return b""
 
-    def sha256(self, drive, parent, name, size):
+    def sha256(self, drive, parent, name, size, output=None):
         item, = [item for item in self.children[parent] if item["Name"] == name]
         data = self.content[item["ID"]]
         assert len(data) == size
         self.downloads.append(name)
+        if output is not None:
+            output.write(data)
         return hashlib.sha256(data).hexdigest()
 
     def attempt(self):
@@ -296,9 +298,88 @@ def test_streaming_fallback_hashes_complete_bytes_and_bounds_size(tmp_path, monk
     drive = layout._Drive.__new__(layout._Drive)
     drive.remote = "fixture"
     assert drive.sha256(ROOT, "file", 2_000_000) == hashlib.sha256(b"a" * 2_000_000).hexdigest()
+    with (tmp_path / "output").open("wb") as output:
+        drive.sha256(ROOT, "file", 2_000_000, output)
+    assert (tmp_path / "output").read_bytes() == b"a" * 2_000_000
     for size in (1_999_999, 2_000_001):
         with pytest.raises(layout.DriveTransferError, match="size differs"):
             drive.sha256(ROOT, "file", size)
+
+
+@pytest.mark.parametrize("layout_mode", ["legacy", "moved", "current"])
+@pytest.mark.parametrize("hashes", [False, True])
+def test_restore_only_requested_result_from_drive(archive, layout_mode, hashes):
+    remote = archive.remote
+    if layout_mode == "current":
+        remote.migrate()
+    archive.deliver()
+    if layout_mode == "moved":
+        remote.migrate()
+    remote.no_hashes = not hashes
+    for item in archive.manifest:
+        (archive.local / item["path"]).unlink()
+    writes = list(remote.writes)
+    target = archive.local / "export"
+    layout.restore("fixture", ROOT, "model", "campaign", "task", 2, archive.manifest, "nested/table.txt", target)
+    assert target.read_bytes() == b"example data"
+    assert remote.downloads.count("table.txt") == 1 and "empty" not in remote.downloads
+    assert remote.writes == writes
+
+
+@pytest.mark.parametrize("change", ["project", "attempt", "path", "unverified", "wrong_id", "missing",
+                                    "duplicate", "manifest", "missing_receipt", "bytes", "occupied"])
+def test_selective_restore_fails_closed(archive, change):
+    remote = archive.remote
+    remote.migrate()
+    archive.deliver()
+    target = archive.local / "export"
+    receipt = archive.manifest[0]
+    if change == "unverified":
+        receipt["verified"] = False
+    elif change == "wrong_id":
+        receipt["drive_id"] = archive.manifest[1]["drive_id"]
+    elif change == "missing_receipt":
+        del receipt["drive_manifest_id"]
+    elif change == "missing":
+        for entries in remote.children.values():
+            entries[:] = [e for e in entries if e["ID"] != receipt["drive_id"]]
+    elif change == "duplicate":
+        parent = next(key for key, rows in remote.children.items() if any(e["ID"] == receipt["drive_id"] for e in rows))
+        remote.add(parent, "table.txt", b"example data")
+    elif change == "manifest":
+        remote.content[receipt["drive_manifest_id"]] = b"invalid"
+    elif change == "bytes":
+        remote.no_hashes = True
+        remote.content[receipt["drive_id"]] = b"changed data"
+    elif change == "occupied":
+        target.write_bytes(b"existing")
+    with pytest.raises(layout.DriveTransferError):
+        layout.restore("fixture", ROOT, "other" if change == "project" else "model", "campaign", "task",
+                       1 if change == "attempt" else 2, archive.manifest,
+                       "../nested/table.txt" if change == "path" else "nested/table.txt", target)
+    if change == "occupied":
+        assert target.read_bytes() == b"existing"
+    else:
+        assert not target.exists()
+
+
+def test_restore_rejects_same_content_replacement_during_download(archive, monkeypatch):
+    archive.deliver()
+    remote = archive.remote
+    read = remote.sha256
+
+    def replace(drive, parent, name, size, output):
+        digest = read(drive, parent, name, size, output)
+        item, = remote.children[parent]
+        remote.content["replacement-id"] = remote.content[item["ID"]]
+        item["ID"] = "replacement-id"
+        return digest
+
+    monkeypatch.setattr(remote, "sha256", replace)
+    target = archive.local / "export"
+    with pytest.raises(layout.DriveTransferError, match="journal receipt"):
+        layout.restore("fixture", ROOT, "model", "campaign", "task", 2, archive.manifest, "nested/table.txt", target)
+    assert not target.exists()
 
 
 @pytest.mark.parametrize("change", ["renamed", "moved", "shared", "multiple"])
@@ -315,3 +396,18 @@ def test_root_must_be_private_and_pinned(archive, change):
     with pytest.raises(layout.DriveTransferError):
         archive.deliver()
     assert archive.remote.writes == []
+
+
+def test_payload_changed_under_same_id_at_publication(archive, monkeypatch):
+    upload = layout._Drive.upload
+
+    def replace(drive, folder, name, source, size):
+        upload(drive, folder, name, source, size)
+        if name == "manifest.json":
+            identity = archive.manifest[0]["drive_id"]
+            archive.remote.content[identity] = b"changed data"
+
+    monkeypatch.setattr(layout._Drive, "upload", replace)
+    with pytest.raises(layout.DriveTransferError, match="SHA-256"):
+        archive.deliver()
+    assert not any("drive_manifest_id" in row for row in archive.manifest)

@@ -8,6 +8,7 @@ description: Plan or submit an experiment campaign through the headless Unity co
 Announce the use of unity-hpc:dispatch to submit through the controller.
 
 1. Use the project's runner to build campaign JSON from its experiment YAML.
+   Set a stable `project_id` and choose `result_storage` before planning. The default uses configured Drive. Use `local` for controller storage.
    With [managed storage](../../docs/managed-campaign-storage.md), declare peak scratch `storage_bytes`, retained `result_bytes` across attempts and any named assets with their `asset_sha256` pins. Keep credentials out of declarations and bundles.
    The [runner contract](../../docs/runner-contract.md) gives the rules for assets, bindings, errors and receipts.
    For a new adapter, read [the campaign contract](../../docs/backend-campaigns.md).
@@ -18,6 +19,7 @@ Announce the use of unity-hpc:dispatch to submit through the controller.
    Read `status` in an error reply. For 409, stop and do not retry. For 503, report the reason; the operator decides when to resend the same file.
 4. Read `mcp__unity-hpc__unity_campaign_status` with the accepted `campaign_id`. With no ID, the tool returns a page of summaries.
    Consume `mcp__unity-hpc__unity_campaign_results` pages, saving each `next_cursor` for the next read.
+   Use `mcp__unity-hpc__unity_project_results` to discover managed attempts by project. Verify selected downloads against their receipts.
 5. Use the project runner's collection command to retrieve and assemble declared results.
    Keep scheduler completion, artifact retrieval, and scientific evaluation outcomes separate.
    For managed campaigns report `result_archives` separately. Check scratch expiry and alert the operator if staging or verification is blocked. Never infer cleanup authority from a completed campaign.

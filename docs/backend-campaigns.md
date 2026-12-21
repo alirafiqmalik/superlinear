@@ -358,7 +358,7 @@ The project runner and controller must use the same exact memory policy.
 Directory names do not count as required files.
 The controller retrieves those files, controller metadata, and attempt logs.
 It does not retrieve unrelated task output trees.
-Each artifact receipt contains its digest, size, local path, and download URL.
+Each artifact receipt contains its digest, size and download URL. A local path is optional.
 
 The `files` list contains required experiment outputs.
 The separate `controller_files` list contains retrieved GPU samples, hardware attestations, and attempt logs.
@@ -433,7 +433,8 @@ Every error body has `ok: false`, the `error` text and the HTTP `status`, so MCP
 | `GET /api/v1/campaigns/{id}/queue` | Read cached job observations and task counts |
 | `GET /api/v1/jobs` | Read one page of recorded Slurm job and task identities |
 | `GET /api/v1/campaigns/{id}/results?after=0` | Read incremental events and result receipts |
-| `GET /api/v1/campaigns/{id}/artifacts?task_id=...&path=...` | Download a declared output or retrieved controller diagnostic |
+| `GET /api/v1/results?project_id=...&after=0&limit=50` | List [recorded managed attempts](runner-contract.md#83-read-one-result-across-runs) for one project |
+| `GET /api/v1/campaigns/{id}/artifacts?task_id=...&path=...` | Download a declared output, managed checkpoint or retrieved diagnostic. Add `project_id` and `attempt` to select a specific result. |
 | `POST /api/v1/campaigns/{id}/cancel` | Cancel known jobs and fence waiting tasks |
 | `GET /api/v1/telemetry/accounting` | Query local historical accounting |
 | `GET /api/v1/usage/projects?project_path=...` | Read job usage for a recorded project bundle path. Optional filters are `days`, `limit`, and `offset`. |
@@ -546,6 +547,7 @@ backend-catalog.json
 campaigns.db
 bundle-objects/<prefix>/<file-sha256>
 campaigns/<campaign>/results/<task>/
+campaigns/<campaign>/archives/<task>/a<attempt>/
 ```
 
 The SQLite database, bundle objects, and result files form one backup unit. Keep legacy archives for campaigns pending import or retirement.
@@ -558,7 +560,7 @@ Accepting a new campaign and cancelling one wait for the current Worker pass to 
 A pass usually takes seconds; a cold source upload or a large retrieval can hold it for many minutes, because each SSH operation can run to its own timeout.
 If a client gives up first, the controller still completes the request; resend the same declaration to read the accepted campaign.
 Restart the controller after you restore `campaigns.db` from a backup.
-No automatic deletion applies to campaign results.
+Published results persist. New Drive campaigns discard temporary transfer files after verified publication.
 Remote source snapshots and checkpoint directories also remain available.
 The worker runs only while the controller process runs.
 

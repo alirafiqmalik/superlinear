@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable
 
 from controller import campaign_contract as contract, result_snapshot, storage_scan
+from controller.drive_transfer import restore_target
 from controller.drive_transfer_remote import DRIVE_ID, SHA256, DriveTransferError, check_name
 
 
@@ -112,7 +113,7 @@ class _Drive:
               "--immutable", "--ignore-existing", "--no-check-dest=false", "--no-update-modtime"],
              timeout=_timeout(size), pass_fds=(fd,))
 
-    def sha256(self, folder, name, size):
+    def sha256(self, folder, name, size, output=None):
         deadline = time.monotonic() + _timeout(size)
         digest = hashlib.sha256()
         seen = 0
@@ -134,6 +135,8 @@ class _Drive:
                             if seen > size:
                                 _fail("verification", "Drive file size differs from receipt")
                             digest.update(data)
+                            if output is not None:
+                                output.write(data)
                     if process.wait(timeout=max(0, deadline - time.monotonic())):
                         _fail("transient", "the rclone read failed")
                 finally:
@@ -193,23 +196,24 @@ def _folder(drive, parent, name, create):
     return item["ID"]
 
 
-def _check_file(drive, folder, item, digest, size):
+def _check_file(drive, folder, item, digest, size, *, metadata_only=False):
     if type(item.get("Size")) is not int or item["Size"] != size:
         _fail("verification", "Drive file size differs from receipt")
     hashes = item.get("Hashes", {})
     if not isinstance(hashes, dict):
         _fail("verification", "rclone returned an invalid hash")
     values = [value for key, value in hashes.items() if key.lower().replace("-", "") == "sha256" and value != ""]
+    if not values and metadata_only:
+        return
     actual = values[0] if values else drive.sha256(folder, item["Name"], size)
     if any(value != actual for value in values) or actual != digest:
         _fail("verification", "Drive file SHA-256 differs from receipt")
 
 
-def _inputs(remote, root_id, project_id, campaign_id, task_id, attempt, local, manifest):
+def _inputs(remote, root_id, project_id, campaign_id, task_id, attempt, manifest):
     if (any(not isinstance(value, str) or not contract.ID.fullmatch(value)
             for value in (remote, project_id, campaign_id, task_id))
             or not _identifier(root_id) or type(attempt) is not int or not 1 <= attempt <= 2**31 - 1
-            or not isinstance(local, Path) or not local.is_absolute()
             or not isinstance(manifest, list) or not manifest):
         _fail("input", "invalid Drive archive identity or receipt list")
     paths = {}
@@ -240,7 +244,7 @@ def _inputs(remote, root_id, project_id, campaign_id, task_id, attempt, local, m
 def _local_receipts(local, manifest):
     receipts = {}
     try:
-        if storage_scan.denied_path(str(local)):
+        if not isinstance(local, Path) or not local.is_absolute() or storage_scan.denied_path(str(local)):
             _fail("input", "invalid local archive path")
         with result_snapshot.directory(str(local)) as root:
             for item in manifest:
@@ -308,9 +312,12 @@ def _record(item, expected, save):
         save()
 
 
-def _archive(remote, root_id, project_id, campaign_id, task_id, attempt, local, manifest, save):
-    paths, directories = _inputs(remote, root_id, project_id, campaign_id, task_id, attempt, local, manifest)
-    signatures = _local_receipts(local, manifest)
+def _archive(remote, root_id, project_id, campaign_id, task_id, attempt, local, manifest, save, *, selected=None):
+    paths, directories = _inputs(remote, root_id, project_id, campaign_id, task_id, attempt, manifest)
+    if selected is None:
+        signatures = _local_receipts(local, manifest)
+    elif selected not in paths or any(item.get("verified") is not True for item in manifest):
+        _fail("input", "a verified receipt for the requested file is required")
     drive = _Drive(remote)
     drive.check_root(root_id)
     attempt_path = (campaign_id, task_id, f"a{attempt}")
@@ -341,7 +348,10 @@ def _archive(remote, root_id, project_id, campaign_id, task_id, attempt, local, 
         if path in files:
             entry = files[path]
             _receipt(item, {"drive_id": entry["ID"], "verified": True}, required=not writable)
-            _check_file(drive, folders[path[:-1]], entry, item["sha256"], item["size_bytes"])
+            # Selective reads verify the exact manifest and inventory. A missing hash on a
+            # sibling must never trigger a second payload download.
+            _check_file(drive, folders[path[:-1]], entry, item["sha256"], item["size_bytes"],
+                        metadata_only=selected is not None)
         elif archive is not None or "drive_id" in item or item.get("verified"):
             _fail("verification", "a required Drive file is missing")
     for path in sorted(directories - folders.keys(), key=lambda part: (len(part), part)):
@@ -374,6 +384,9 @@ def _archive(remote, root_id, project_id, campaign_id, task_id, attempt, local, 
                 or any(path not in final_files or final_files[path]["ID"] != receipt["drive_id"]
                        for path, receipt in receipts.items())):
             _fail("verification", "the Drive archive changed during delivery")
+        for path, receipt in receipts.items():
+            _check_file(drive, final_folders[path[:-1]], final_files[path],
+                        receipt["sha256"], receipt["size_bytes"])
     manifest_sha256 = hashlib.sha256(data).hexdigest()
     _check_file(drive, attempt_id, archive, manifest_sha256, len(data))
     for path, item in paths.items():
@@ -384,6 +397,8 @@ def _archive(remote, root_id, project_id, campaign_id, task_id, attempt, local, 
         _receipt(item, proof, required=not writable)
         if writable:
             _record(item, proof, save)
+    if selected is not None:
+        return drive, folders[selected[:-1]], paths[selected]
 
 
 def deliver(remote: str, root_id: str, project_id: str, campaign_id: str, task_id: str, attempt: int,
@@ -396,3 +411,21 @@ def verify(remote: str, root_id: str, project_id: str, campaign_id: str, task_id
            local: Path, manifest: list[dict]) -> None:
     """Recheck local files, the exact Drive inventory, and the published manifest without writing."""
     _archive(remote, root_id, project_id, campaign_id, task_id, attempt, local, manifest, None)
+
+
+def restore(remote: str, root_id: str, project_id: str, campaign_id: str, task_id: str, attempt: int,
+            manifest: list[dict], path: str, target: Path) -> None:
+    """Verify the published attempt and stream just the requested file to a fresh path."""
+    if not isinstance(path, str):
+        _fail("input", "a relative file path is required")
+    selected = ("files", *path.split("/"))
+    drive, folder, item = _archive(remote, root_id, project_id, campaign_id, task_id, attempt,
+                                   None, manifest, None, selected=selected)
+    with restore_target(target) as output:
+        digest = drive.sha256(folder, selected[-1], item["size_bytes"], output)
+        if digest != item["sha256"]:
+            _fail("verification", "restored file SHA-256 differs from receipt")
+        # rclone cat resolves the name within the pinned parent. Reject replacement in flight.
+        entry = _child(drive, folder, selected[-1], False, required=True)
+        _receipt(item, {"drive_id": entry["ID"]}, required=True)
+        _check_file(drive, folder, entry, digest, item["size_bytes"], metadata_only=True)
