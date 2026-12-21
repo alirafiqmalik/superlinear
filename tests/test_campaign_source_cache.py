@@ -164,3 +164,33 @@ def test_concurrent_cold_stagers_publish_one_verified_cache(bundles):
     assert not list(remote.rglob("bundle.tar.gz"))
     for access, campaign in zip(adapters, campaigns):
         assert (Path(remote_root(access.settings, campaign)) / "source/run.py").is_file()
+
+
+@pytest.mark.parametrize("delayed", [True, False])
+def test_nfs_unlink_must_finish_before_snapshot_publication(bundles, tmp_path, delayed):
+    campaigns, remote = bundles
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    # An NFS server may rename an open, unlinked archive until its last handle closes.
+    remove = tools / "rm"
+    remove.write_text("""#!/bin/sh
+if [ "$1" = -- ] && [ "${2##*/}" = bundle.tar.gz ]; then
+    stale="$(dirname "$2")/.nfs0001"
+    mv -- "$2" "$stale" || exit 1
+    """ + ("(sleep 0.25; /bin/rm -f -- \"$stale\") &" if delayed else ":") + """
+    exit 0
+fi
+exec /bin/rm "$@"
+""")
+    remove.chmod(0o755)
+    access = SlurmAdapter({"remote_root": str(remote)}, transport=LocalShell(path=[tools]))
+    if delayed:
+        result = access.stage(campaigns[0])
+        assert not result["cache_hit"]
+        assert (Path(result["source_path"]) / "run.py").is_file()
+    else:
+        with pytest.raises(RuntimeError, match="upload still open"):
+            access.stage(campaigns[0])
+        assert not (Path(remote_root(access.settings, campaigns[0])) / "source").is_symlink()
+    assert not list(remote.rglob(".nfs*"))
+    assert not list(remote.rglob(".stage-*"))
