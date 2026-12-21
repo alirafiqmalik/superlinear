@@ -100,6 +100,7 @@ class Catalog:
         self.drive = layout._Drive(remote)
         self.drive.check_root(root)
         self.root = root
+        self.project_root = "projects" if self.drive.controller_layout else ""
         self._folders = {(): root}
 
     def folder(self, path, *, create=False):
@@ -139,7 +140,7 @@ class Catalog:
     def initialize(self, project):
         """Declare the available roles. Publishing the first file creates its folder."""
         project_name(project)
-        key = project + "/project.json"
+        key = str(PurePosixPath(self.project_root, project, "project.json"))
         payload = encoded({"schema_version": 1, "project_id": project, "folders": list(ROLES)})
         return self.write(key, payload)
 
@@ -153,7 +154,7 @@ class Catalog:
 
     def projects(self):
         seen = set()
-        for item in self.drive.listing(self.root):
+        for item in self.drive.listing(self.folder(self.project_root)):
             if item["Name"].startswith("_"):
                 continue
             if item["Name"] in seen:
@@ -161,19 +162,29 @@ class Catalog:
             seen.add(item["Name"])
             yield project_name(item["Name"]), layout._entry(item, True)
 
+    def _inventory_path(self, row):
+        """Resolve a historical object by its physical owner, even for cross-project aliases."""
+        path = relative(row["drive_path"])
+        if not self.drive.controller_layout or path.parts[0] == "_unmapped":
+            return str(path)
+        if path.parts[1] == "campaigns":
+            return str(PurePosixPath("results", *path.parts[2:]))
+        return str(PurePosixPath(self.project_root, path))
+
     def check(self, row):
-        folder, item = self.locate(row["drive_path"])
+        path = self._inventory_path(row)
+        folder, item = self.locate(path)
         if item is None or item["ID"] != row["drive_id"]:
             raise ValueError("missing or replaced archive object")
         layout._check_file(self.drive, folder, item, row["object_sha256"], row["object_bytes"])
-        return self.drive.target(folder, relative(row["drive_path"]).name)
+        return self.drive.target(folder, relative(path).name)
 
     def verify(self, rows):
         checked = {}
         folders = {}
         for row in rows:
             proof = tuple(row[k] for k in ("drive_id", "object_sha256", "object_bytes"))
-            path = row["drive_path"]
+            path = self._inventory_path(row)
             if path not in checked:
                 key = relative(path)
                 parent = self.folder(str(key.parent))
@@ -257,6 +268,8 @@ def main():
                     if args.project != "_unmapped":
                         project_name(args.project)
                     result = [row for row in rows.values() if row["project_id"] == args.project]
+                    if catalog.drive.controller_layout:
+                        result = [dict(row, current_drive_path=catalog._inventory_path(row)) for row in result]
                 elif args.action == "duplicates":
                     groups = {}
                     for file_id, row in rows.items():

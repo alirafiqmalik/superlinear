@@ -136,12 +136,17 @@ def test_ambiguous_or_unexpected_object(archive, change):
         drive.verify([row])
 
 
-def test_restore_uses_verified_range_and_never_overwrites(archive, tmp_path, monkeypatch):
+@pytest.mark.parametrize("moved", [False, True])
+def test_restore_uses_verified_range_and_never_overwrites(archive, tmp_path, monkeypatch, moved):
     drive, remote = archive
     row = receipt(drive)
+    if moved:
+        remote.migrate()
+        drive = catalog.Catalog("fixture", ROOT)
+    parent = drive.folder("projects/example/legacy" if moved else "example/legacy")
     def cat(command, *, stdout, **kwargs):
         assert command[:2] == ["rclone", "cat"]
-        assert remote.target(command[2]) == (drive.folder("example/legacy"), "pack.tar")
+        assert remote.target(command[2]) == (parent, "pack.tar")
         assert command[3:7] == ["--offset", "7", "--count", "4"]
         stdout.write(remote.content[row["drive_id"]][7:11])
 
@@ -161,6 +166,32 @@ def test_restore_uses_verified_range_and_never_overwrites(archive, tmp_path, mon
         drive.restore(row, link / "output2")
     drive.restore(dict(row, size_bytes=0, sha256=digest(b"")), tmp_path / "empty")
     assert not (tmp_path / "empty").read_bytes()
+
+
+def test_moved_projects_initialization_and_historical_aliases(archive):
+    drive, remote = archive
+    previous = drive.initialize("example")
+    pack = receipt(drive)
+    alias = dict(pack, project_id="other", source_id="other-source")
+    def extra(path, name, project, role):
+        blob = remote.content[pack["drive_id"]]
+        return dict(pack, drive_id=drive.write(path, blob), drive_path=path, source_id=name,
+                    project_id=project, role=role)
+    campaign = extra("example/campaigns/test/task/a1/files/result", "campaign-file", "example", "campaigns")
+    unmapped = extra("_unmapped/legacy/pack.tar", "unknown-file", "_unmapped", "legacy")
+    snapshot = catalog.inventory([pack, alias, campaign, unmapped])
+    drive.write("_catalog/inventory.csv", snapshot)
+    remote.migrate()
+    current = catalog.Catalog("fixture", ROOT)
+    writes = remote.writes.copy()
+    assert current.initialize("example") == previous
+    assert current.read("_catalog/inventory.csv") == snapshot
+    assert current.verify(catalog.parse_inventory(snapshot).values()) == 3
+    assert current.check(pack) == current.check(alias)
+    assert remote.writes == writes
+    current.initialize("new-project")
+    assert dict(current.projects()) == {k: current.folder(f"projects/{k}") for k in ("example", "new-project")}
+    assert not any(item["Name"] == "new-project" for item in remote.children[ROOT])
 
 
 def test_cli_verifies_inventory_and_lists_references(archive, tmp_data_dir, monkeypatch, capsys):
@@ -188,4 +219,7 @@ def test_cli_verifies_inventory_and_lists_references(archive, tmp_data_dir, monk
     with pytest.raises(SystemExit) as failure:
         run("--inventory-sha256", digest(b"other"), "verify")
     assert failure.value.code == 1
+    remote.migrate()
+    assert run("files", "other") == [dict(alias, current_drive_path="projects/example/legacy/pack.tar")]
+    assert run("verify") == {"records": 2, "verified_objects": 1, "inventory_sha256": digest(inventory)}
     assert remote.writes == writes

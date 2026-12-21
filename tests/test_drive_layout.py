@@ -88,6 +88,26 @@ class FakeDrive:
             parent = (item or self.add(parent, name))["ID"]
         return parent
 
+    def migrate(self):
+        """Move existing folders by ID without changing the archived bytes."""
+        original = self.children[ROOT]
+        self.children[ROOT] = []
+        projects = self.add(ROOT, "projects")["ID"]
+        results = self.add(ROOT, "results")["ID"]
+        self.add(ROOT, "campaigns")
+        for item in original:
+            if item["Name"].startswith("_"):
+                self.children[ROOT].append(item)
+                continue
+            self.children[projects].append(item)
+            for role in self.children[item["ID"]]:
+                if role["Name"] == "campaigns":
+                    self.children[results].extend(self.children[role["ID"]])
+                    self.children[role["ID"]] = []
+        catalog = next((i for i in self.children[ROOT] if i["Name"] == "_catalog"), None)
+        return self.add((catalog or self.add(ROOT, "_catalog"))["ID"], "controller-layout-v1.json",
+                        b'{"version":1}\n')
+
 
 @pytest.fixture
 def archive(tmp_path, monkeypatch):
@@ -132,6 +152,59 @@ def test_deliver_ordered_manifest_and_read_only_verification(archive):
     archive.deliver()
     archive.verify()
     assert remote.writes == writes and len(archive.saved) == saves
+
+
+def test_controller_results_archive_uses_campaign_path_and_records_project(archive):
+    remote = archive.remote
+    remote.migrate()
+    archive.deliver()
+    prefix = "unity_experiments/results/campaign/task/a2"
+    item = archive.manifest[0]
+    assert item["drive_path"] == prefix + "/files/nested/table.txt"
+    manifest = json.loads(remote.content[item["drive_manifest_id"]])
+    assert manifest["project_id"] == "model" and manifest["drive_path"] == prefix
+    assert not any(parent == ROOT for _, parent, _ in remote.writes)
+    writes = remote.writes.copy()
+    archive.verify()
+    archive.deliver()
+    assert remote.writes == writes
+
+
+def test_moved_attempt_reuses_exact_receipts_and_rejects_replacements(archive):
+    archive.deliver()
+    remote = archive.remote
+    remote.migrate()
+    writes = remote.writes.copy()
+    receipts = [dict(item) for item in archive.manifest]
+    archive.verify()
+    archive.deliver()
+    assert archive.manifest == receipts and remote.writes == writes
+    item = receipts[0]
+    for siblings in remote.children.values():
+        for entry in siblings:
+            if entry["ID"] == item["drive_id"]:
+                entry["ID"] = "fixture-replaced"
+                remote.content[entry["ID"]] = remote.content[item["drive_id"]]
+    with pytest.raises(layout.DriveTransferError):
+        archive.verify()
+    assert remote.writes == writes
+
+
+@pytest.mark.parametrize("change", ["invalid", "duplicate", "shortcut", "incomplete"])
+def test_controller_layout_conflict_stops_before_publishing(archive, change):
+    remote = archive.remote
+    marker = remote.migrate()
+    if change == "invalid":
+        remote.content[marker["ID"]] = b'{"version":2}\n'
+    elif change == "duplicate":
+        remote.add(ROOT, "projects")
+    elif change == "shortcut":
+        marker["OrigID"] = "other-id"
+    else:
+        remote.children[ROOT].pop(1)
+    with pytest.raises(layout.DriveTransferError):
+        archive.deliver()
+    assert not remote.writes
 
 
 @pytest.mark.parametrize("lost_reply", ["table.txt", "manifest.json"])

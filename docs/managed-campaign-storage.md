@@ -150,13 +150,21 @@ For a private My Drive archive, create one top-level `unity_experiments` folder.
 {"folder_id":"REPLACE_WITH_DRIVE_FOLDER_ID","rclone_remote":"research","direct":false,"retention_seconds":604800}
 ```
 
-Add a stable `project_id` such as `retrieval-study` to each new campaign. This is part of the declaration. Reuse the same identifier across campaigns in the same project. The controller writes each archive under
+Add a stable `project_id` such as `retrieval-study` to each new campaign. Reuse that identifier across campaigns in the same project. The controller layout separates project inputs from results and records the project in each attempt manifest.
 
 ```text
-My Drive/unity_experiments/<project_id>/campaigns/<campaign_id>/<task_id>/a<attempt>/
-  files/<original relative output or checkpoint path>
-  manifest.json
+My Drive/unity_experiments/
+  _catalog/controller-layout-v1.json
+  projects/<project_id>/project.json
+  campaigns/
+  results/<campaign_id>/<task_id>/a<attempt>/
+    files/<original relative output or checkpoint path>
+    manifest.json
 ```
+
+To select this layout, provision private `projects/`, `campaigns/` and `results/` folders under the pinned root. Publish `_catalog/controller-layout-v1.json` last, containing exactly `{"version":1}` followed by one LF byte. Keep the marker in place. A conflicting marker or missing required folder blocks publication. Roots without a marker continue using `<project_id>/campaigns/<campaign_id>/<task_id>/a<attempt>/`.
+
+For a migration, stop archive writers and upgrade all clients first. Check campaign IDs for collisions across projects. Move each campaign folder by ID from `<project_id>/campaigns/` into `results/` and each project folder into `projects/`. Keep `_catalog/` and `_unmapped/` at the root. Preserve all object IDs, historical manifests, project metadata and import receipts. Publish the marker and verify the relocated archives and catalogue before resuming transfers. Verification uses the current folder hierarchy and compares the exact original manifest bytes, including their original path strings.
 
 The manifest records the project, campaign, task, attempt, file IDs, sizes, SHA-256 hashes and relative paths. It is published last. The controller journal retains its ID and SHA-256. Inspect the campaign with `include_files=true` for receipts. To restore, download the manifest by its recorded ID, check the pinned folder and attempt, then restore each file by ID into a fresh directory, verifying its size and SHA-256. Preserve the journal independently.
 
@@ -177,9 +185,9 @@ python3 -m controller.drive_catalog --inventory-sha256 "$INVENTORY_DIGEST" resto
 
 Of these commands, only `init` writes to Drive. It creates the project folder and a stable `project.json` for the chosen ID. The `folders` field lists supported roles. The controller creates each role folder when it first publishes data there. Repeating `init` verifies existing metadata and leaves unused folders absent. The live `projects` command lists project IDs and Drive folder IDs. Initializing a folder does not submit a campaign or modify campaign settings.
 
-| Location under each project | Contents |
+| Project role | Contents |
 | --- | --- |
-| `campaigns/` | Attempts with verified campaign, task and attempt identities |
+| `campaigns` | Verified attempts live under the root `results/` in the controller layout. The project role in existing metadata stays unchanged. |
 | `datasets/` | Research inputs |
 | `assets/` | Models, runtimes and reusable dependencies |
 | `studies/` | Experiment material spanning runs |
@@ -187,7 +195,7 @@ Of these commands, only `init` writes to Drive. It creates the project folder an
 
 The private `_catalog/` directory holds the import snapshot. Keep `projects.json`, `inventory.csv` and the dated records in `migration-history/` together. Use `files _unmapped` for imports without an established project. The snapshot covers historical imports. Later campaign attempts have their own manifests and controller receipts. Preserve a copy of the inventory digest and migration record outside Drive.
 
-Each inventory row records the original Drive ID and path, project, role, file size and SHA-256. It also gives the destination ID, path, object size, object SHA-256 and byte offset. Identical files can refer to a single verified object, even across projects. Some objects are uncompressed tar files with members named by SHA-256. Use the original file ID to select the correct range even when paths repeat. Restoring a historical compressed backup recovers the backup file itself.
+Each inventory row records the original Drive ID and path, project, role, file size and SHA-256. It also gives the destination ID, path, object size, object SHA-256 and byte offset. In the controller layout, `files` reports the relocated `current_drive_path` alongside the original `drive_path`. Identical files can refer to a single verified object, even across projects. Some objects are uncompressed tar files with members named by SHA-256. Use the original file ID to select the correct range even when paths repeat. Restoring a historical compressed backup recovers the backup file itself.
 
 `verify` checks the pinned root, permissions, file identities, object sizes and hashes. Compare its inventory digest with the independent receipt. Supply `--inventory-sha256` before an inventory command to require an exact match. `restore` checks the containing object, reads the selected byte range, verifies the individual digest and publishes to a new local path. It never extracts member paths. `duplicates` groups nonempty source files by digest. Keep every original until a separate, owner-specific review authorizes cleanup. No catalogue command removes a file or changes sharing.
 

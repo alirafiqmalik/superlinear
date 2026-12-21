@@ -18,6 +18,8 @@ from controller.drive_transfer_remote import DRIVE_ID, SHA256, DriveTransferErro
 
 FOLDER = "application/vnd.google-apps.folder"
 MANIFEST = ("manifest.json",)
+LAYOUT_MARKER = "controller-layout-v1.json"
+LAYOUT_BODY = b'{"version":1}\n'
 CONTROL = ("--ask-password=false", "--log-file=", "--dump=", "--retries=1", "--low-level-retries=1")
 
 
@@ -70,6 +72,7 @@ class _Drive:
         matches = self.listing("root")
         if len(matches) != 1 or matches[0]["Name"] != "unity_experiments" or _entry(matches[0], True) != identity:
             _fail("conflict", "expected the pinned unity_experiments folder in My Drive")
+        self.controller_layout = _controller_layout(self, identity)
 
     def target(self, folder, name=""):
         # Connection-string options take precedence over the named remote's own options.
@@ -155,7 +158,11 @@ def _entry(item, directory):
 
 
 def _child(drive, folder, name, directory, *, required=False):
-    matches = [item for item in drive.listing(folder) if item["Name"] == name]
+    return _named(drive.listing(folder), name, directory, required=required)
+
+
+def _named(entries, name, directory, *, required=False):
+    matches = [item for item in entries if item["Name"] == name]
     if len(matches) > 1:
         _fail("conflict", "duplicate Drive objects in the archive path")
     if matches:
@@ -164,6 +171,18 @@ def _child(drive, folder, name, directory, *, required=False):
     if required:
         _fail("verification", "a required Drive object is missing")
     return None
+
+
+def _controller_layout(drive, root_id):
+    entries = drive.listing(root_id)
+    catalog = _named(entries, "_catalog", True)
+    marker = catalog and _child(drive, catalog["ID"], LAYOUT_MARKER, False)
+    if marker is None:
+        return False
+    _check_file(drive, catalog["ID"], marker, hashlib.sha256(LAYOUT_BODY).hexdigest(), len(LAYOUT_BODY))
+    for name in ("projects", "campaigns", "results"):
+        _named(entries, name, True, required=True)
+    return True
 
 
 def _folder(drive, parent, name, create):
@@ -294,9 +313,15 @@ def _archive(remote, root_id, project_id, campaign_id, task_id, attempt, local, 
     signatures = _local_receipts(local, manifest)
     drive = _Drive(remote)
     drive.check_root(root_id)
-    layout = (project_id, "campaigns", campaign_id, task_id, f"a{attempt}")
-    prefix = "/".join(("unity_experiments", *layout))
+    attempt_path = (campaign_id, task_id, f"a{attempt}")
+    original = (project_id, "campaigns", *attempt_path)
+    layout = ("results", *attempt_path) if drive.controller_layout else original
     pinned = any("drive_id" in item or "drive_manifest_id" in item for item in manifest)
+    # Relocating an attempt preserves its immutable manifest and journal path strings.
+    old_prefix = "/".join(("unity_experiments", *original))
+    relocated = pinned and any(item.get("drive_path") == "/".join((old_prefix, *path))
+                               for path, item in paths.items())
+    prefix = old_prefix if relocated else "/".join(("unity_experiments", *layout))
     writable = save is not None
     attempt_id = root_id
     ancestors = {root_id}
