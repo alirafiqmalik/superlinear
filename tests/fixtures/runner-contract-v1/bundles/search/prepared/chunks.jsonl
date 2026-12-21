@@ -1,0 +1,11 @@
+{"document": "doc-1", "id": "doc-1:000", "release": 1, "text": "The sender retries the"}
+{"document": "doc-1", "id": "doc-1:001", "release": 1, "text": "request after the timer"}
+{"document": "doc-1", "id": "doc-1:002", "release": 1, "text": "expires and records each"}
+{"document": "doc-1", "id": "doc-1:003", "release": 1, "text": "retry."}
+{"document": "doc-2", "id": "doc-2:000", "release": 1, "text": "A receiver accepts a"}
+{"document": "doc-2", "id": "doc-2:001", "release": 1, "text": "message only when the"}
+{"document": "doc-2", "id": "doc-2:002", "release": 1, "text": "checksum matches the stored"}
+{"document": "doc-2", "id": "doc-2:003", "release": 1, "text": "value."}
+{"document": "doc-3", "id": "doc-3:000", "release": 2, "text": "Release two adds a"}
+{"document": "doc-3", "id": "doc-3:001", "release": 2, "text": "limit: the sender stops"}
+{"document": "doc-3", "id": "doc-3:002", "release": 2, "text": "retrying after three failures."}

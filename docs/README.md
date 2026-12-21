@@ -10,6 +10,7 @@ Start with the [project README](../README.md), then follow the guide for your ro
 | Follow the execution flow and durable stores | [Architecture](../ARCHITECTURE.md) |
 | Find the module that implements a behavior | [Controller source map](../controller/README.md) |
 | Try a small portable task | [CPU result example](../examples/cpu-result/README.md) |
+| Write a runner for managed storage: assets, bindings, errors, receipts | [Runner contract](runner-contract.md) |
 | Check what cluster measurements actually establish | [Capability assessment](research/unity-backend-capabilities.md) |
 | Use the project's domain language | [Glossary](../CONTEXT.md) |
 | Contribute and verify a change | [Contributing](../CONTRIBUTING.md) |
@@ -26,7 +27,7 @@ Start with the [project README](../README.md), then follow the guide for your ro
 [ADR 0009](adr/0009-headless-campaign-controller.md) defines the current campaign
 contract. [ADR 0011](adr/0011-controller-module-ownership.md) records which module
 owns each concept inside the controller. [ADR 0012](adr/0012-retire-the-cluster-dashboard-routes.md)
-retires the cluster dashboard routes. ADRs 0001, 0002, 0006, and 0008 are historical. Older research may
+retires the cluster dashboard routes. [ADR 0016](adr/0016-pinned-assets-and-retryable-refusals.md) pins managed assets in the declaration. ADRs 0001, 0002, 0006, and 0008 are historical. Older research may
 mention removed interfaces; use the current guides for operating instructions.
 
 The runtime directories and command paths remain stable because installed

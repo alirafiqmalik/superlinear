@@ -116,6 +116,11 @@ The controller's history of the owned roots on the cluster: scans, item sizes, g
 Questions about space are answered from it, not from a live walk.
 _Avoid_: disk report, du output
 
+**Managed asset**:
+A named, pinned regular file on the controller host (an image, runtime, model, or dataset) that a managed campaign declares by name and SHA-256.
+The controller stages one verified, read-only copy for each digest on scratch. A pin that differs from the catalog stops acceptance.
+_Avoid_: dependency, mount, input folder
+
 **Storage class**:
 What an owned item is for: `controller`, `runtime`, `model-cache`, `dataset`, or `scratch`. An item with no class is **unclaimed**.
 The class decides the item's lifetime and who may remove it.

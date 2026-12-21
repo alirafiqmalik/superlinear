@@ -1,0 +1,16 @@
+{
+  "inputs": {
+    "prepared/chunks.jsonl": "e1ea3ec8c324653a743f362c78dcf65c79f2b008a6fbdb34b3d3b603355b227c",
+    "prepared/receipt.json": "7bd2b6dc56b1418fbc2cebeb6ac89c6a87ddb3beff3bca56f8cdc749afdd0823",
+    "queries.jsonl": "e38c58c8616c6f8a2008ef1af244c8969f265d305da56e81b0ff2cebe551db2f",
+    "task.py": "0ffbee2e32a13fe1b98e4badb029a627119df9d953b2b9cd50ddbad1c94e8a2c"
+  },
+  "mode": "search",
+  "outputs": {
+    "search/rankings.jsonl": {
+      "sha256": "1e44810d60714e3923c5a31dc2e2d47242a3a8cdb65f546baf52bc47da38d8d9",
+      "size_bytes": 110
+    }
+  },
+  "schema_version": 1
+}

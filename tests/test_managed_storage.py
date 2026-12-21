@@ -105,12 +105,14 @@ def test_verified_cache_uses_pinned_read_only_regular_file(tmp_path):
     assert managed_assets.verified_cache(command, str(workspace), [asset]) == set()
 
 
-def test_verified_cache_fits_without_upload_reservation(campaign, config, monkeypatch):
+def test_verified_cache_fits_without_upload_reservation(campaign, config, monkeypatch, tmp_path):
     digest = "a" * 64
-    config["assets"] = {"PIN": {"kind": "model", "path": "/path/to/asset",
+    source = tmp_path / "asset"
+    source.write_bytes(b"m" * 200)  # acceptance checks the source size; staging hashes it
+    config["assets"] = {"PIN": {"kind": "model", "path": str(source),
                                "sha256": digest, "size_bytes": 200}}
     campaigns.configure({"managed_storage": config})
-    request = {**campaign, "assets": ["PIN"]}
+    request = {**campaign, "assets": ["PIN"], "asset_sha256": {"PIN": digest}}
     quotas = Quotas(scratch="100 70 30")
     monkeypatch.setattr(campaigns, "SlurmAdapter", lambda settings: quotas)
     monkeypatch.setattr(managed_assets, "verified_cache", lambda *args, **kwargs: set())
@@ -271,7 +273,8 @@ def test_runner_to_worker_to_verified_local_result(campaign, config, tmp_path, m
     config["assets"] = {"DATA": {"kind": "dataset", "path": str(data), "size_bytes": 6,
                                  "sha256": hashlib.sha256(data.read_bytes()).hexdigest()}}
     campaigns.configure({"managed_storage": config})
-    campaign.update(storage_bytes=100000, result_bytes=1024, assets=["DATA"])
+    campaign.update(storage_bytes=100000, result_bytes=1024, assets=["DATA"],
+                    asset_sha256={"DATA": config["assets"]["DATA"]["sha256"]})
     campaign["tasks"][0]["argv"] = ["python3", "prepare.py", "{output_dir}"]
     submissions = []
 

@@ -1,0 +1,3 @@
+{"id": "doc-1", "release": 1, "text": "The sender retries the request after the timer expires and records each retry."}
+{"id": "doc-2", "release": 1, "text": "A receiver accepts a message only when the checksum matches the stored value."}
+{"id": "doc-3", "release": 2, "text": "Release two adds a limit: the sender stops retrying after three failures."}

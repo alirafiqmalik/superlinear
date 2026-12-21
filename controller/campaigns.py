@@ -121,9 +121,13 @@ def plan(raw):
     backend = settings()
     planned = planner.plan(raw, backend)
     managed = managed_storage.parse(backend["managed_storage"])
+    from controller import managed_assets
     if managed:
         specification = contract.validate(raw)
-        managed_storage.declaration(managed, specification, planned["bundle"]["size_bytes"])
+        _, _, assets = managed_storage.declaration(managed, specification, planned["bundle"]["size_bytes"])
+        planned["assets"] = managed_assets.public(assets)
+    else:
+        managed_assets.reject_unmanaged(raw)
     return planned
 
 
@@ -168,11 +172,13 @@ def create(raw):
             locations = storage_placement.parse_locations(backend.pop("storage_locations"))
             managed = managed_storage.parse(backend.pop("managed_storage"))
             backend.pop("storage_index", None)  # operator storage accounting, not part of a campaign's frozen backend
+            from controller import managed_assets
+            if not managed:
+                managed_assets.reject_unmanaged(specification)
             if not backend["account"]:
                 raise contract.CampaignError("configure controller backend account before accepting campaigns")
             budget = contract.validate_storage_bytes(specification)
             if managed:
-                from controller import managed_assets
                 if locations:
                     raise contract.CampaignError("managed_storage requires empty storage_locations")
                 scratch_bytes, result_bytes, assets = managed_storage.declaration(managed, specification, bundle["size_bytes"])

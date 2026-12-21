@@ -8,11 +8,13 @@ import subprocess
 from pathlib import Path
 from stat import S_ISREG
 
-from controller.campaign_contract import CampaignError
+from controller.campaign_contract import CampaignError, Conflict, Unavailable
 from controller import storage_scan
 
 
 _NAME = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
+_DIGEST = re.compile(r"[a-f0-9]{64}")
+_PUBLIC = ("name", "kind", "size_bytes", "sha256")
 _CACHES = {
     "XDG_CACHE_HOME": "xdg",
     "UV_CACHE_DIR": "uv",
@@ -89,6 +91,43 @@ def resolve(catalog, specification):
     if any("container" in task and task["container"] not in images for task in specification.get("tasks", [])):
         raise CampaignError("task.container must name an image asset")
     return resolved
+
+
+def require_pins(specification, assets):
+    """A declaration pins the digest of every asset it names; a replaced catalog entry cannot change its inputs."""
+    pins = specification.get("asset_sha256", {})
+    if (not isinstance(pins, dict) or set(pins) != {asset["name"] for asset in assets}
+            or any(not isinstance(digest, str) or not _DIGEST.fullmatch(digest) for digest in pins.values())):
+        raise CampaignError("asset_sha256 must give one 64-digit lowercase hex digest for each name in assets")
+    for asset in assets:
+        if pins[asset["name"]] != asset["sha256"]:
+            raise Conflict(f"managed asset {asset['name']} catalog digest differs from asset_sha256")
+
+
+def require_sources(assets):
+    """Each pinned source exists as one regular, single-link file of the pinned size. Staging still hashes it."""
+    for asset in assets:
+        local = _local_path(asset["path"])
+        try:
+            info = local.lstat()
+            present = (local.resolve(strict=True) == local and S_ISREG(info.st_mode)
+                       and info.st_nlink == 1 and info.st_size == asset["size_bytes"])
+        except OSError:
+            present = False
+        if not present:
+            raise Unavailable(f"managed asset {asset['name']} source is missing or differs from its pinned size")
+
+
+def reject_unmanaged(specification):
+    """Without managed storage nothing would bind an asset or start a container, so the job would run without them."""
+    if ("assets" in specification or "asset_sha256" in specification
+            or any(isinstance(task, dict) and "container" in task for task in specification.get("tasks", []))):
+        raise CampaignError("assets, asset_sha256 and task.container require managed storage")
+
+
+def public(assets):
+    """The resolved assets without controller-host paths, for project evidence."""
+    return [{key: asset[key] for key in _PUBLIC} for asset in assets]
 
 
 def path(root, asset):

@@ -90,6 +90,8 @@ def declaration(config, spec, bundle_size):
         _layout_project(spec)
     managed_assets.validate(spec)
     assets = managed_assets.resolve(config.get("assets", {}), spec)
+    managed_assets.require_pins(spec, assets)
+    managed_assets.require_sources(assets)
     return scratch_bytes, result_bytes, assets
 
 
@@ -130,14 +132,14 @@ def select(config, scratch_bytes, result_bytes, assets, reserved, active_assets,
                    if not asset.get("cache_hit") and asset["sha256"] not in active_assets}
     failure = _fit("scratch", scratch, scratch_bytes + sum(incremental.values()), reserved, command)
     if failure:
-        raise contract.CampaignError(failure)
+        raise contract.Unavailable(failure)
     reason = _fit("home", config["home"], result_bytes, reserved, command)
     selected = "home"
     if reason:
         selected = "pi"
         failure = _fit("pi", config["pi"], result_bytes, reserved, command)
         if failure:
-            raise contract.CampaignError(f"no result staging pool fits ({reason}, {failure})")
+            raise contract.Unavailable(f"no result staging pool fits ({reason}, {failure})")
     _require_lease(scratch, time.time(), walltime_seconds)
     return {"scratch": scratch, "results": config[selected], "drive": config["drive"], "reason": reason}
 
@@ -161,7 +163,7 @@ def verify_asset_replacement(scratch, asset, command):
 def _require_lease(scratch, now, walltime_seconds):
     duration = ((walltime_seconds + 59) // 60) * 60
     if not scratch["eligible"] or now + duration + scratch["margin_seconds"] >= scratch["expires_at"]:
-        raise contract.CampaignError("scratch lease does not cover the attempt and expiry margin")
+        raise contract.Unavailable("scratch lease does not cover the attempt and expiry margin")
 
 
 def refresh_lease(backend, live, now, walltime_seconds):

@@ -76,7 +76,7 @@ Use one stable `quota_pool` and one `headroom_bytes` value for locations that sh
 
 Set `storage_bytes` on each new declaration that uses placement. Include the peak temporary upload, extracted bundle, task results, checkpoints, and logs. Acceptance checks available quota, headroom, and active reservations before recording the campaign. Read `spec.backend.remote_root` in the response to see the selected location. The selected root stays part of the accepted campaign across retries and configuration changes.
 
-When no location fits, acceptance reports the capacity problem. Submit the same declaration when space becomes available. A plan checks the declaration and hardware without reserving space or contacting Unity. To use a single fixed location, set `remote_root` and omit `storage_locations`. [Storage placement design](campaign-storage-placement.md)
+When no location fits, acceptance reports the capacity problem with HTTP 503. Submit the same declaration when space becomes available. A plan checks the declaration and hardware without reserving space or contacting Unity. To use a single fixed location, set `remote_root` and omit `storage_locations`. [Storage placement design](campaign-storage-placement.md)
 
 ### Job email notifications
 
@@ -418,6 +418,8 @@ The controller sends eligible work to Slurm immediately within its concurrency l
 A repeated identical request returns the existing campaign.
 A changed declaration or source under the same identity returns HTTP 409.
 Campaign acceptance returns HTTP 202 before remote execution starts.
+An invalid declaration returns HTTP 400. Storage that is not available now (quota, lease, placement, a managed asset source) returns HTTP 503 and reserves nothing.
+Every error body has `ok: false`, the `error` text and the HTTP `status`, so MCP clients can branch on it.
 
 | HTTP route | Operation |
 |---|---|
@@ -443,6 +445,7 @@ By default the plan's `bundle` and the accepted campaign's `spec.bundle_manifest
 This applies to HTTP, CLI, and MCP replies for plan, submit (including an identical resend), detail, and cancel.
 The controller keeps the ordered source inventory. To inspect its `files` array, use `POST /api/v1/campaigns/plan?include_files=true` before submission or `GET /api/v1/campaigns/{id}?include_files=true` for the frozen copy.
 These requests can return large responses. Task declarations, attempt records, result cursors, and artifact receipts are unchanged.
+In managed mode the plan and campaign replies also contain `assets[]`: the name, kind, size and SHA-256 of each pinned asset, with no path. See the [runner contract](runner-contract.md).
 
 The MCP tools request `?summary=true` on four HTTP routes.
 For `GET /api/v1/backend` and `POST /api/v1/backend/probe`, `unity_backend` reports `catalog.observed_at`, `node_count`, and `partition_count` when a catalog exists.

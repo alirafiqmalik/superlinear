@@ -119,7 +119,7 @@ def _campaign_file(value: Any, path: str, query: dict | None = None) -> tuple[in
         if not isinstance(specification, dict):
             raise ValueError("campaign JSON must be an object")
     except (OSError, ValueError, TypeError) as exc:
-        return 400, json.dumps({"ok": False, "error": f"cannot read campaign JSON: {exc}"})
+        return 400, json.dumps({"ok": False, "error": f"cannot read campaign JSON: {exc}", "status": 400})
     return _route("POST", path, query, payload=specification)
 
 
@@ -156,7 +156,7 @@ def call(name: str, args: dict) -> tuple[int, str]:
     if name == "unity_campaign_results":
         after, limit = int(args.get("after", 0)), int(args.get("limit", 100))
         if after < 0 or not 1 <= limit <= 1000:
-            return 400, json.dumps({"ok": False, "error": "after must be nonnegative; limit must be 1 to 1000"})
+            return 400, json.dumps({"ok": False, "error": "after must be nonnegative; limit must be 1 to 1000", "status": 400})
         return _route("GET", f"/api/v1/campaigns/{quote(str(args['campaign_id']), safe='')}/results", {"after": after, "limit": limit})
     if name == "unity_campaign_cancel":
         return _route("POST", f"/api/v1/campaigns/{quote(str(args['campaign_id']), safe='')}/cancel", payload={})
@@ -166,7 +166,7 @@ def call(name: str, args: dict) -> tuple[int, str]:
             return _route("POST", "/api/v1/backend/probe", {"summary": "true"}, payload={})
         if action == "status":
             return _route("GET", "/api/v1/backend", {"summary": "true"})
-        return 400, json.dumps({"ok": False, "error": "action must be status or probe"})
+        return 400, json.dumps({"ok": False, "error": "action must be status or probe", "status": 400})
     if name == "unity_accounting":
         keys = ("user", "account", "partition", "gpu_type", "since", "until", "limit", "offset")
         return _route("GET", "/api/v1/telemetry/accounting", {k: args[k] for k in keys if args.get(k) not in (None, "")})
@@ -184,7 +184,7 @@ def call(name: str, args: dict) -> tuple[int, str]:
         if action == "reclaim":
             payload = {k: args[k] for k in ("pool", "apply") if k in args}
             return _route("POST", "/api/v1/storage/reclaim", {"summary": "true"}, payload=payload)
-        return 400, json.dumps({"ok": False, "error": "action must be status, scan, or reclaim"})
+        return 400, json.dumps({"ok": False, "error": "action must be status, scan, or reclaim", "status": 400})
     if name == "unity_doctor":
         return _doctor()
     raise KeyError(name)
@@ -229,7 +229,7 @@ def _one(message: Any) -> dict | None:
             except KeyError:
                 return None if notification else _error(ident, -32602, f"unknown tool: {name}")
             except (TypeError, ValueError) as exc:
-                status, text = 400, json.dumps({"ok": False, "error": str(exc)})
+                status, text = 400, json.dumps({"ok": False, "error": str(exc), "status": 400})
             result = {"content": [{"type": "text", "text": text}], "isError": status >= 400}
         elif notification:
             return None  # notifications/initialized, notifications/cancelled, and others need no reply

@@ -35,6 +35,11 @@ class Conflict(CampaignError):
     status = 409
 
 
+class Unavailable(CampaignError):
+    """Storage, a lease, or a pinned asset source is not available now; the same request can succeed later."""
+    status = 503
+
+
 def reject_credentials(value):
     """Reject credential locations and known credential fields before journaling a declaration."""
     if isinstance(value, dict):

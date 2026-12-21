@@ -12,7 +12,7 @@ Announce the use of unity-hpc:connect to prepare the experiment runner.
 2. Read the project's experiment command and runner documentation.
    Keep cluster configuration inside the existing runner directory.
 3. Build the project's immutable source bundle and campaign JSON with its runner command.
-   For a new adapter, read [the campaign contract](../../docs/backend-campaigns.md).
+   For a new adapter, read [the campaign contract](../../docs/backend-campaigns.md). For managed storage, also read [the runner contract](../../docs/runner-contract.md).
 4. Call `mcp__unity-hpc__unity_campaign_plan` with the absolute `specification_path`.
    Resolve reported source, resource, access, or hardware errors.
 

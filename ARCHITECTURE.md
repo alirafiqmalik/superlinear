@@ -142,7 +142,7 @@ Reclamation removes only source snapshots that no unfinished campaign names and 
 
 ## Managed storage
 
-[Managed campaign storage](docs/managed-campaign-storage.md) is opt-in. `managed_storage.py` selects scratch and a result pool while acceptance holds the campaign lock. The frozen backend, unconsumed reservations and pinned asset references survive restart. `managed_assets.py` verifies shared files under a per-digest lock and binds them to managed tasks. Scratch lease checks fence new attempts. Running jobs retain their original paths.
+[Managed campaign storage](docs/managed-campaign-storage.md) is opt-in. `managed_storage.py` selects scratch and a result pool while acceptance holds the campaign lock. The frozen backend, unconsumed reservations and pinned asset references survive restart. `managed_assets.py` checks each declared pin and source before acceptance, verifies shared files under a per-digest lock and binds them to managed tasks. Scratch lease checks fence new attempts. Running jobs retain their original paths.
 
 The Worker records a terminal observation as `fetching` and requests a per-attempt archive in the campaign journal. `result_archive.py` performs staging, checkpoint recovery and Drive delivery on separate threads outside the campaign lock. `result_snapshot.py` publishes exact files beneath the selected root. `checkpoint_recovery.py` preserves live checkpoints on the controller. The next Worker pass uses the terminal observation and local receipts. An infrastructure retry waits for collection. Scientific completion and Drive verification have separate evidence.
 

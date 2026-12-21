@@ -1,0 +1,11 @@
+{
+  "assets": {
+    "SYNTHETIC_IMAGE": {
+      "kind": "image",
+      "path": "assets/synthetic-image.img",
+      "sha256": "7449b2785767bc99624ecc1a20b624aa02cd2bf2e19db20c0bf0099bcb78ea5b",
+      "size_bytes": 4096
+    }
+  },
+  "schema_version": 1
+}

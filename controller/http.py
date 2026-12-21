@@ -41,7 +41,8 @@ def _json(status: int, payload: Any) -> Response:
 
 
 def _error(status: int, message: str) -> Response:
-    return _json(status, {"ok": False, "error": message})
+    # MCP clients see only the body text, so the body repeats the status they branch on.
+    return _json(status, {"ok": False, "error": message, "status": status})
 
 
 def _read_json(req: Request) -> dict:
@@ -85,7 +86,7 @@ def handle(req: Request) -> Response:
     except CampaignError as exc:
         return _error(exc.status, str(exc))
     except ValueError as exc:
-        return _json(400, {"ok": False, "error": str(exc), "errors": getattr(exc, "errors", [])})
+        return _json(400, {"ok": False, "error": str(exc), "errors": getattr(exc, "errors", []), "status": 400})
     except FileNotFoundError as exc:
         return _error(404, str(exc))
     except Exception as exc:  # never crash the server on one bad request
@@ -102,6 +103,8 @@ def _campaign_reply(campaign, req):
             archive["file_count"] = len(manifest)
             archive["routes"] = sorted({item["route"] for item in manifest if item.get("route")})
             archive["direct_errors"] = sorted({item["direct_error"] for item in manifest if item.get("direct_error")})
+    from controller import managed_assets
+    campaign["assets"] = managed_assets.public(campaign.get("spec", {}).get("backend", {}).get("assets", []))
     return {"campaign": campaign}
 
 

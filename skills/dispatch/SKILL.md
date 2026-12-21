@@ -8,12 +8,14 @@ description: Plan or submit an experiment campaign through the headless Unity co
 Announce the use of unity-hpc:dispatch to submit through the controller.
 
 1. Use the project's runner to build campaign JSON from its experiment YAML.
-   With [managed storage](../../docs/managed-campaign-storage.md), declare peak scratch `storage_bytes`, retained `result_bytes` across attempts and any named assets. Keep credentials out of declarations and bundles.
+   With [managed storage](../../docs/managed-campaign-storage.md), declare peak scratch `storage_bytes`, retained `result_bytes` across attempts and any named assets with their `asset_sha256` pins. Keep credentials out of declarations and bundles.
+   The [runner contract](../../docs/runner-contract.md) gives the rules for assets, bindings, errors and receipts.
    For a new adapter, read [the campaign contract](../../docs/backend-campaigns.md).
 2. Call `mcp__unity-hpc__unity_campaign_plan` with the absolute `specification_path`.
-   Resolve errors before submission. A plan never submits jobs.
+   Resolve errors before submission. A plan never submits jobs. In managed mode, check that each `assets[]` digest in the plan equals its pin.
 3. If the user authorized the experiment, call `mcp__unity-hpc__unity_campaign_submit` with that same file.
    Preserve its `campaign_id`. Resending the same declaration is idempotent.
+   Read `status` in an error reply. For 409, stop and do not retry. For 503, report the reason; the operator decides when to resend the same file.
 4. Read `mcp__unity-hpc__unity_campaign_status` with the accepted `campaign_id`. With no ID, the tool returns a page of summaries.
    Consume `mcp__unity-hpc__unity_campaign_results` pages, saving each `next_cursor` for the next read.
 5. Use the project runner's collection command to retrieve and assemble declared results.

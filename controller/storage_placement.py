@@ -6,7 +6,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-from controller.campaign_contract import CampaignError, safe_id
+from controller.campaign_contract import CampaignError, Unavailable, safe_id
 
 
 @dataclass(frozen=True)
@@ -173,5 +173,5 @@ def select(locations, budget, reserved, command):
             return location
         reasons.append(f"{location.path}: {available} bytes available after headroom and reservations")
     detail = "; ".join(reasons) or "no location has job_io enabled"
-    raise CampaignError(f"no storage location can accept storage_bytes={budget}: {detail}. "
-                        "Check the configured paths and quota, free space, or wait for active campaigns to finish.")
+    raise Unavailable(f"no storage location can accept storage_bytes={budget}: {detail}. "
+                      "Check the configured paths and quota, free space, or wait for active campaigns to finish.")
