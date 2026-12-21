@@ -328,7 +328,23 @@ def _collect(campaign, task, adapter, successful, archive=None):
     if archive:
         expected = {item["path"]: item["sha256"] for item in archive["manifest"]}
         names = [name for name in names if name in expected]
-    artifacts, missing = _file_receipts(campaign, task, local, names)
+    policy = campaign["spec"]["backend"].get("managed_storage", {})
+    if archive and policy.get("result_storage") == "gdrive":
+        # Transfer workers may already have retired the verified local payload.
+        artifacts = []
+        missing = list(names)
+        for item in archive["manifest"]:
+            name = item["path"]
+            if name in missing and item["size_bytes"]:
+                query = urlencode({"task_id": task["task_id"], "path": name, "attempt": task["attempt"]})
+                artifacts.append({"path": name, "size_bytes": item["size_bytes"], "sha256": item["sha256"],
+                                  "download_url": f"/api/v1/campaigns/{campaign['id']}/artifacts?{query}"})
+                missing.remove(name)
+    else:
+        if archive and policy.get("result_storage") == "local":
+            from controller import result_archive
+            local = result_archive._local(archive)
+        artifacts, missing = _file_receipts(campaign, task, local, names)
     if archive:
         missing.extend(name for name in spec["outputs"] if name not in expected)
         if any(expected[item["path"]] != item["sha256"] for item in artifacts):
@@ -588,16 +604,9 @@ def cancel(identity, adapter=None):
     return store.read(identity)
 
 
-def artifact(identity, task_id, output):
-    contract.safe_id(task_id, "task_id")
-    output = contract.relative(output)
-    if output not in (store.downloadable(identity, task_id) or ()):
-        raise FileNotFoundError("artifact is not a declared output or retrieved controller diagnostic")
-    root = store.root(identity) / "results" / task_id
-    path = root / output
-    if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()) or not path.is_file():
-        raise FileNotFoundError("artifact has not been retrieved")
-    return path
+def artifact(identity, task_id, output, project=None, attempt=None, stream=False):
+    from controller import project_results
+    return project_results.artifact(identity, task_id, output, project, attempt, stream)
 
 
 class Worker:

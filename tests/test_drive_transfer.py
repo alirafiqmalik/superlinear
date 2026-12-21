@@ -601,6 +601,37 @@ def test_missing_drive_checksum_falls_back_to_a_streamed_download(home, state, s
     assert caught.value.code == "conflict"
 
 
+@pytest.mark.parametrize("hashes", [True, False])
+def test_restore_streams_once_and_checks_bytes_even_with_checksum(home, state, source, monkeypatch, hashes):
+    path, sha, size = make_file(source, b"result")
+    drive.upload(None, FOLDER, "file-BBBBBBBBBB", str(path), "r.bin", sha, size)
+    path.unlink()
+    state.provide_sha = hashes
+    monkeypatch.setattr(core, "CHUNK", 2)
+    drive.restore(FOLDER, "file-BBBBBBBBBB", sha, size, path)
+    assert path.read_bytes() == b"result"
+    assert state.calls.count("download-chunk") == 3
+    with pytest.raises(drive.DriveTransferError):
+        drive.restore(FOLDER, "file-BBBBBBBBBB", sha, size, path)
+    assert path.read_bytes() == b"result"
+    path.unlink()
+    monkeypatch.setattr(core.Drive, "download", lambda self, file_id, sink: sink.write(b"broken"))
+    with pytest.raises(drive.DriveTransferError):
+        drive.restore(FOLDER, "file-BBBBBBBBBB", sha, size, path)
+    assert not path.exists()
+
+
+def test_restore_rejects_wrong_parent_and_missing_object(home, state, source):
+    path, sha, size = make_file(source, b"result")
+    drive.upload(None, FOLDER, "file-BBBBBBBBBB", str(path), "r.bin", sha, size)
+    path.unlink()
+    for folder, file_id in (("other-parent-0", "file-BBBBBBBBBB"), (FOLDER, "file-MISSINGAAA")):
+        with pytest.raises(drive.DriveTransferError):
+            drive.restore(folder, file_id, sha, size, path)
+        assert not path.exists()
+    assert "download-chunk" not in state.calls
+
+
 def test_source_changed_during_upload_fails_closed(home, state, source):
     path, sha, size = make_file(source, b"payload")
     state.on_create = lambda: path.write_bytes(b"payload plus more")

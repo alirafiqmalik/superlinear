@@ -169,7 +169,7 @@ class Cluster:
                     "headroom_bytes": 0, "eligible": True}
         return {"scratch": {**location("/scratch/workspace", "scratch"), "expires_at": self.lease, "margin_seconds": 60},
                 "home": location("/home/operator", "home"), "pi": location("/work/allocation/operator", "pi"),
-                "drive": {"folder_id": "fixture_folder"}, "assets": self.catalog}
+                "assets": self.catalog}
 
     def configure(self, **changes):
         campaigns.configure({"account": "pi_test", "retry_backoff_seconds": 1, "managed_storage": self.policy(),
@@ -222,6 +222,9 @@ def cluster(tmp_data_dir, tmp_path, monkeypatch):
 def call(method, path, payload=None, query=None):
     response = http.handle(http.Request(method=method, path=path, query={k: [v] for k, v in (query or {}).items()},
                                         body=json.dumps(payload).encode() if payload is not None else b""))
+    if response.file_stream is not None:
+        with response.file_stream as source:
+            return response.status, source.read()
     if response.file_path is not None:
         return response.status, Path(response.file_path).read_bytes()
     return response.status, json.loads(response.body or b"{}")
@@ -558,7 +561,7 @@ def test_changed_local_result_is_a_conflict(cluster):
     campaigns.tick("synthetic-prepare-v1")
     campaigns.tick("synthetic-prepare-v1")
     result_archive.process(campaigns.slurm_adapter)
-    local = store.root("synthetic-prepare-v1") / "results" / "prepare" / "receipt.json"
+    local = store.root("synthetic-prepare-v1") / "archives" / "prepare" / "a1" / "receipt.json"
     local.chmod(0o600)
     local.write_text("{}\n")
     final = run("synthetic-prepare-v1")
@@ -641,3 +644,48 @@ def test_client_reports_an_unreachable_controller_and_reaches_an_explicit_loopba
         server.server_close()
     assert code == 0, err
     assert json.loads(out)["assets"][0]["sha256"] == pin(cluster)
+
+
+def test_one_project_reads_drive_and_local_metrics_after_defaults_change(cluster, monkeypatch):
+    from test_drive_layout import FakeDrive, ROOT
+
+    remote = FakeDrive()
+    remote.migrate()
+    monkeypatch.setattr(drive_layout, "_run", remote.run)
+    monkeypatch.setattr(drive_layout._Drive, "sha256", lambda drive, *args: remote.sha256(drive, *args))
+    monkeypatch.setattr(drive_layout, "deliver", lambda *args: drive_layout._archive(*args))
+    drive = dict(folder_id=ROOT, rclone_remote="fixture", direct=False, retention_seconds=0)
+    cluster.configure(managed_storage={**cluster.policy(), "drive": drive})
+    project = "llm-retrival-rag"
+    bundle = cluster.root / "experiment"
+    bundle.mkdir()
+    (bundle / "run.py").write_text(
+        "import pathlib, sys\nout = pathlib.Path(sys.argv[1])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "(out / 'metrics.json').write_text(sys.argv[2])\n"
+        "(out / 'checkpoint').write_bytes(b'weights')\n")
+    for identity, options in (("first", {}), ("second", {"result_storage": "local"})):
+        request = cluster.declaration("prepare", campaign_id=identity, project_id=project,
+                                      bundle={"path": str(bundle)}, **options)
+        task = request["tasks"][0]
+        del task["container"]
+        task.update(argv=["python3", "run.py", "{output_dir}", json.dumps(identity)],
+                    outputs=["metrics.json"], checkpoints=["checkpoint"])
+        assert submit(request)[0] == 202
+        assert run(identity)["state"] == "completed"
+        result_archive.process(campaigns.slurm_adapter, upload=True)
+    cluster.configure()
+    query = {"project_id": project}
+    status, page = call("GET", "/api/v1/results", query={**query, "limit": "1"})
+    assert status == 200
+    first, = page["results"]
+    second, = call("GET", "/api/v1/results", query={**query, "after": str(page["next_cursor"])})[1]["results"]
+    assert [first["destination"], second["destination"]] == ["gdrive", "local"]
+    assert call("GET", "/api/v1/results", query={"project_id": "other"})[1]["results"] == []
+    remote.downloads.clear()
+    for row in (first, second):
+        assert {f["path"] for f in row["files"]} == {"metrics.json", "checkpoint"}, row
+        status, data = call("GET", f"/api/v1/campaigns/{row['campaign_id']}/artifacts",
+                            query={**query, "task_id": "prepare", "attempt": "1", "path": "metrics.json"})
+        assert status == 200 and json.loads(data) == row["campaign_id"], data
+    assert remote.downloads == ["metrics.json"]

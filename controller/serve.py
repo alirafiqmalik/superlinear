@@ -56,6 +56,8 @@ class Handler(BaseHTTPRequestHandler):
         resp = handle(req)
         with contextlib.ExitStack() as stack:
             source = stack.enter_context(resp.file_path.open("rb")) if resp.file_path else None
+            if resp.file_stream is not None:
+                source = stack.enter_context(resp.file_stream)
             size = os.fstat(source.fileno()).st_size if source else len(resp.body)
             self.send_response(resp.status)
             self.send_header("Content-Type", resp.content_type)

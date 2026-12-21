@@ -165,14 +165,22 @@ def _inventory(settings, now, *, manual=False):
             if not record or (attempt["state"] not in lifecycle.TERMINAL and not retry_ended):
                 return None, f"{identity} unresolved attempt or missing receipt"
         for item in records.values():
-            if item["state"] not in ("verified", "reclaimed", "empty"):
+            local = policy.get("result_storage") == "local"
+            published = "local_verified" if local else "verified"
+            if item["state"] not in (published, "reclaimed", "empty"):
                 return None, f"{identity} archive {item['state']}"
             if any(f.get("recovery") for f in item["manifest"]):
                 return None, f"{identity} recovery copy needs review"
-            if item["state"] == "verified":
+            if item["state"] == published:
                 if manual or now < item["updated"] + policy["drive"]["retention_seconds"]:
                     return None, f"{identity} result retention"
                 for entry in item["manifest"]:
+                    if local:
+                        from controller import result_archive
+                        try:
+                            result_archive._verify(result_archive._local(item) / entry["path"], entry)
+                        except (ValueError, OSError):
+                            return None, f"{identity} local result failed verification"
                     files[item["task_id"]][entry["path"]] = entry["sha256"]
         digest = campaign["spec"]["bundle_manifest"]["sha256"]
         inventory["campaigns"][identity] = digest

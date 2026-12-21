@@ -54,7 +54,7 @@ def test_tools_list_is_the_registered_set():
     _, reply = rpc("tools/list")
     names = {tool["name"] for tool in reply["result"]["tools"]}
     assert names == {"unity_campaign_plan", "unity_campaign_submit", "unity_campaign_status", "unity_campaign_results",
-                     "unity_campaign_cancel", "unity_backend", "unity_accounting", "unity_project_usage",
+                     "unity_project_results", "unity_campaign_cancel", "unity_backend", "unity_accounting", "unity_project_usage",
                      "unity_gpu_usage_report", "unity_storage", "unity_doctor"}
     for tool in reply["result"]["tools"]:
         assert tool["inputSchema"]["type"] == "object" and tool["description"]

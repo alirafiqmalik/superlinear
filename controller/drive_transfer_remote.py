@@ -248,14 +248,17 @@ def _hash_stream(stream, limit):
 
 
 class _HashSink:
-    def __init__(self, limit):
+    def __init__(self, limit, output=None):
         self.digest, self.total, self.limit = hashlib.sha256(), 0, limit
+        self.output = output
 
     def write(self, block):
         self.total += len(block)
         if self.total > self.limit:
             _fail("verification", "the Drive file is larger than declared")
         self.digest.update(block)
+        if self.output is not None:
+            self.output.write(block)
         return len(block)
 
 
@@ -386,7 +389,7 @@ def _folder_ready(drive, folder_id):
         _fail("denied", "the credentials cannot add files to the Drive folder")
 
 
-def _check_remote(drive, meta, folder_id, file_id, sha256, size, name=None):
+def _check_remote(drive, meta, folder_id, file_id, sha256, size, name=None, output=None):
     if meta is None:
         _fail("verification", "the Drive file does not exist")
     mime = str(meta.get("mimeType", ""))
@@ -399,8 +402,9 @@ def _check_remote(drive, meta, folder_id, file_id, sha256, size, name=None):
     if remote:
         if str(remote).lower() != sha256:
             _fail("conflict", "the Drive file SHA-256 differs from the declared digest")
-        return
-    sink = _HashSink(size)
+        if output is None:
+            return
+    sink = _HashSink(size, output)
     drive.download(file_id, sink)
     if sink.total != size or sink.digest.hexdigest() != sha256:
         _fail("conflict", "the Drive file content differs from the declared digest")
@@ -411,10 +415,10 @@ def op_generate_id(drive, params):
     return {"id": check_id(value, "file id")}
 
 
-def op_verify(drive, params):
+def op_verify(drive, params, output=None):
     folder_id, file_id = check_id(params.get("folder_id"), "folder id"), check_id(params.get("file_id"), "file id")
     sha256, size = check_digest(params.get("sha256")), check_size(params.get("size_bytes"))
-    _check_remote(drive, drive.metadata(file_id, FILE_FIELDS), folder_id, file_id, sha256, size)
+    _check_remote(drive, drive.metadata(file_id, FILE_FIELDS), folder_id, file_id, sha256, size, output=output)
     return {"id": file_id, "verified": True}
 
 
@@ -450,7 +454,7 @@ def op_upload(drive, params, stream, source_info):
     return {"id": file_id, "verified": True}
 
 
-def _dispatch(operation, params, drive):
+def _dispatch(operation, params, drive, output):
     if operation == "upload":
         stream, info = open_source(params.get("path"))
         with stream:
@@ -459,18 +463,18 @@ def _dispatch(operation, params, drive):
             check_source(params, stream, info)
             return op_upload(drive or open_drive(), params, stream, info)
     if operation == "verify":
-        return op_verify(drive or open_drive(), params)
+        return op_verify(drive or open_drive(), params, output)
     if operation == "generate_id":
         return op_generate_id(drive or open_drive(), params)
     _fail("input", "unknown operation")
 
 
-def execute(operation, params, drive=None):
+def execute(operation, params, drive=None, *, output=None):
     """Run one operation. Raises DriveTransferError only; the raise happens outside the handler so
     no library exception stays attached as context."""
     error = None
     try:
-        return _dispatch(operation, params, drive)
+        return _dispatch(operation, params, drive, output)
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException as exc:  # noqa: BLE001 - nothing but a fixed message may leave

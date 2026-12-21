@@ -2,7 +2,6 @@
 
 import contextlib
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -84,13 +83,18 @@ def _remote(adapter, action, source, names, **kwargs):
     return files
 
 
-def _verify(path, item):
-    if (path.resolve() != path.absolute() or not path.is_file() or path.stat().st_size != item["size_bytes"]
-            or path.stat().st_nlink != 1 or path.stat().st_uid != os.geteuid()):
-        raise ValueError("required local copy missing")
-    with path.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != item["sha256"]:
+def verified_stream(path, item):
+    from controller import result_snapshot
+    with result_snapshot.directory(str(path.parent)) as root, result_snapshot.regular(root, path.name) as source:
+        receipt = result_snapshot.stream(source)
+        if any(receipt[key] != item[key] for key in receipt):
             raise ValueError("retrieved result differs from receipt")
+        source.seek(0)
+        return os.fdopen(os.dup(source.fileno()), "rb")
+
+
+def _verify(path, item):
+    verified_stream(path, item).close()
 
 
 def _retrieve(adapter, source, local, item):
@@ -137,6 +141,8 @@ def _stage(adapter, campaign, task, record):
     if record["state"] in ("pending", "protected"):
         names = _selected(task)
         expected = _remote(adapter, "inspect", source, names, budget=campaign["spec"]["storage_bytes"])
+        if record["state"] == "protected" and expected != _receipts(record):
+            raise ValueError("scratch no longer matches the protected recovery copy")
         size = sum(f["size_bytes"] for f in expected)
         try:
             remaining = _staging_budget(campaign, record, results, adapter, size)
@@ -157,7 +163,7 @@ def _stage(adapter, campaign, task, record):
     else:
         manifest = record["manifest"]
 
-    # Both routes retain a verified controller copy for the artifact API and offline fallback.
+    # The attempt copy is permanent for local storage and temporary for new Drive publications.
     local = _local(record)
     for item in manifest:
         _retrieve(adapter, target, local, item)
@@ -171,7 +177,7 @@ def _stage(adapter, campaign, task, record):
             _retrieve(adapter, directory, public, item)
     for item in manifest:
         path = item["path"]
-        if path in task["spec"]["outputs"]:
+        if "result_storage" not in backend["managed_storage"] and path in task["spec"]["outputs"]:
             dest = public / path
             dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
@@ -185,7 +191,13 @@ def _stage(adapter, campaign, task, record):
         if campaign["state"] == "cancelling":
             use_recovery(record)
     else:
-        store.update_archive(record, "local" if manifest else "empty")
+        _publish_local(campaign, record)
+
+
+def _publish_local(campaign, record):
+    destination = campaign["spec"]["backend"]["managed_storage"].get("result_storage")
+    state = "local_verified" if destination == "local" else "local"
+    store.update_archive(record, state if record["manifest"] else "empty")
 
 
 def use_recovery(record):
@@ -193,7 +205,7 @@ def use_recovery(record):
         raise contract.CampaignError("a verified local recovery copy is required")
     for item in record["manifest"]:
         _verify(_local(record) / item["path"], item)
-    store.update_archive(record, "local")
+    _publish_local(store.worker_read(record["campaign_id"]), record)
 
 
 def _deliver_layout(campaign, record, layout):
@@ -214,6 +226,8 @@ def _deliver_layout(campaign, record, layout):
 
 def _deliver(adapter, campaign, record):
     from controller import drive_transfer as drive
+    if campaign["spec"]["backend"]["managed_storage"].get("result_storage") == "local":
+        raise ValueError("local results cannot be sent to Drive")
     layout = _layout(campaign)
     if layout:
         return _deliver_layout(campaign, record, layout)
@@ -223,6 +237,8 @@ def _deliver(adapter, campaign, record):
         local = _local(record) / item["path"]
         _verify(local, item)
         if item.get("verified"):
+            sender = adapter if item["route"] == "B" else None
+            drive.verify(sender, folder, item["drive_id"], item["sha256"], item["size_bytes"])
             continue
         name = f'{campaign["id"]}-{record["task_id"]}-a{record["attempt"]}-{number}'
         for sender in ([adapter, None] if config["direct"] and not item.get("recovery") else [None]):
@@ -264,6 +280,19 @@ def _exclusive(name):
             yield True
 
 
+def _discard_transfer(record):
+    # Never remove recovery data. A crash here may leave an extra copy, never a lost receipt.
+    for item in record["manifest"]:
+        if item.get("recovery") or item.get("verified") is not True:
+            continue
+        path = _local(record) / item["path"]
+        try:
+            _verify(path, item)
+            path.unlink()
+        except (OSError, ValueError):
+            events.record("result-archive-error", "retained unexpected transfer file", ok=False)
+
+
 def process(adapter_for, *, upload=False, due_only=False):
     """Separate queues keep a slow or unavailable Drive from delaying retrieval or Slurm."""
     states = ("local",) if upload else ("pending", "staged", "protected")
@@ -276,6 +305,8 @@ def process(adapter_for, *, upload=False, due_only=False):
                 adapter = adapter_for(campaign)
                 if upload:
                     _deliver(adapter, campaign, record)
+                    if campaign["spec"]["backend"]["managed_storage"].get("result_storage") == "gdrive":
+                        _discard_transfer(record)
                 else:
                     task = next(t for t in campaign["tasks"] if t["task_id"] == record["task_id"])
                     if task["attempt"] != record["attempt"] or task["state"] != "fetching":
@@ -336,8 +367,10 @@ def reclaim(campaign, task_id, attempt, *, live, adapter, apply=False):
     from controller import drive_transfer as drive
     policy = campaign["spec"]["backend"]["managed_storage"]
     record = next((r for r in campaign["result_archives"] if r["task_id"] == task_id and r["attempt"] == attempt), None)
-    if not record or record["state"] != "verified":
-        raise contract.CampaignError("complete Drive verification is required")
+    controller_local = policy.get("result_storage") == "local"
+    if not record or record["state"] != ("local_verified" if controller_local else "verified"):
+        raise contract.CampaignError("complete local verification is required" if controller_local else
+                                     "complete Drive verification is required")
     if any(item.get("recovery") for item in record["manifest"]):
         raise contract.CampaignError("a recovery-only archive requires separate manual review")
     if campaign["state"] not in lifecycle.CAMPAIGN_TERMINAL:
@@ -363,17 +396,25 @@ def reclaim(campaign, task_id, attempt, *, live, adapter, apply=False):
     targets = [_destination(campaign, record)]
     if not released and task["attempt"] == attempt:
         targets.append(output_dir(campaign["spec"]["backend"], campaign, task))
-    layout = _layout(campaign)
+    layout = None if controller_local else _layout(campaign)
     if apply:
-        with _exclusive("drive.lock") as available:
+        with _exclusive("drive.lock") as available, contextlib.ExitStack() as stack:
             if not available:
                 raise contract.CampaignError("transfer in progress")
+            local = _local(record)
+            if policy.get("result_storage") == "gdrive":
+                from controller import project_results
+                local = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+                for item in record["manifest"]:
+                    target = local / contract.relative(item["path"])
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    project_results.restore(policy, campaign["spec"].get("project_id"), record, item, target)
             for item in record["manifest"]:
-                _verify(_local(record) / item["path"], item)
+                _verify(local / item["path"], item)
             if layout:
                 from controller import drive_layout
-                drive_layout.verify(*layout, campaign["id"], task_id, attempt, _local(record), record["manifest"])
-            else:
+                drive_layout.verify(*layout, campaign["id"], task_id, attempt, local, record["manifest"])
+            elif not controller_local:
                 for item in record["manifest"]:
                     sender = adapter if item["route"] == "B" else None
                     drive.verify(sender, policy["drive"]["folder_id"], item["drive_id"], item["sha256"], item["size_bytes"])

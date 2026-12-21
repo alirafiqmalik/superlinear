@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import parse_qs, urlparse
 
 from controller import events, telemetry, campaigns, campaign_lifecycle, campaign_store, catalog, mcp_tools, storage_index, unity_usage_email, usage
@@ -34,6 +34,7 @@ class Response:
     content_type: str = "application/json"
     headers: dict[str, str] = field(default_factory=dict)
     file_path: Path | None = None
+    file_stream: BinaryIO | None = None
 
 
 def _json(status: int, payload: Any) -> Response:
@@ -149,6 +150,9 @@ def _route(method: str, path: str, req: Request) -> Response:
                 for partition in task["placement"]["partitions"]:
                     partition["matching_node_count"] = len(partition.pop("matching_nodes"))
         return _json(200, plan)
+    if path == "/api/v1/results" and method == "GET":
+        from controller import project_results
+        return _json(200, project_results.listing(_q(req, "project_id"), int(_q(req, "after", "0")), _page_limit(req)))
     if path == "/api/v1/campaigns" and method == "GET":
         limit = _page_limit(req)
         after, state, task_state = (_q(req, name) for name in ("after", "state", "task_state"))
@@ -173,7 +177,12 @@ def _route(method: str, path: str, req: Request) -> Response:
         if rest == "results" and method == "GET":
             return _json(200, campaign_store.results(identity, int(_q(req, "after", "0")), int(_q(req, "limit", "100"))))
         if rest == "artifacts" and method == "GET":
-            return Response(200, b"", "application/octet-stream", file_path=campaigns.artifact(identity, _q(req, "task_id"), _q(req, "path")))
+            attempt = _q(req, "attempt")
+            file = campaigns.artifact(identity, _q(req, "task_id"), _q(req, "path"), _q(req, "project_id"),
+                                      int(attempt) if attempt is not None else None, True)
+            if isinstance(file, Path):
+                return Response(200, b"", "application/octet-stream", file_path=file)
+            return Response(200, b"", "application/octet-stream", file_stream=file)
         if rest == "cancel" and method == "POST":
             return _json(202, _campaign_reply(campaigns.cancel(identity), req))
         return _error(404, "unknown campaign route")

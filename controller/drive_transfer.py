@@ -13,15 +13,18 @@ overwritten or deleted. Every failure raises `DriveTransferError` with a fixed c
 """
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
+import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 from controller import drive_transfer_remote as core
 from controller.drive_transfer_remote import DriveTransferError
 
-__all__ = ["DriveTransferError", "generate_id", "upload", "verify"]
+__all__ = ["DriveTransferError", "generate_id", "upload", "verify", "restore"]
 
 REMOTE_COMMAND = "umask 077; cd / && exec python3 -I -B -"
 GENERATE_TIMEOUT = 120
@@ -104,6 +107,29 @@ def verify(adapter, folder_id, file_id, sha256, size_bytes) -> None:
         core.execute("verify", params)
     else:
         _confirm(_remote(adapter, "verify", params, _timeout(VERIFY_BASE_TIMEOUT, size_bytes, VERIFY_BYTES_PER_SECOND)), file_id)
+
+
+@contextlib.contextmanager
+def restore_target(target: Path):
+    """Make a verified download visible only on success, without replacing another file."""
+    core.check_path(str(target))
+    if target.parent.resolve() != target.parent or target.exists() or target.is_symlink():
+        raise DriveTransferError("input", "restore requires a new path in a real directory")
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent) as output:
+            yield output
+            output.flush()
+            os.link(output.name, target)
+    except OSError:
+        raise DriveTransferError("transient", "could not save the restored file", True) from None
+
+
+def restore(folder_id, file_id, sha256, size_bytes, target: Path) -> None:
+    """Read one object by ID with the controller's credentials, verifying metadata and bytes."""
+    params = {"folder_id": core.check_id(folder_id, "folder id"), "file_id": core.check_id(file_id, "file id"),
+              "sha256": core.check_digest(sha256), "size_bytes": core.check_size(size_bytes)}
+    with restore_target(target) as output:
+        core.execute("verify", params, output=output)
 
 
 def _confirm(reply, file_id):

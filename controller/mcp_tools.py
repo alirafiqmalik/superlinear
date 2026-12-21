@@ -50,6 +50,11 @@ TOOLS: list[dict[str, Any]] = [
     {"name": "unity_campaign_results",
      "description": "Read a bounded page of durable result and state events. Save next_cursor and pass it as after on the next read.",
      "inputSchema": {"type": "object", "properties": {**_IDENTITY, "after": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 1000}}, "required": ["campaign_id"]}},
+    {"name": "unity_project_results",
+     "description": "List managed attempt receipts for one project. Recheck publication by reading the chosen artifact.",
+     "inputSchema": {"type": "object", "required": ["project_id"], "properties": {
+         "project_id": {"type": "string"}, "after": {"type": "integer", "minimum": 0},
+         "limit": {"type": "integer", "minimum": 1, "maximum": 100}}}},
     {"name": "unity_campaign_cancel",
      "description": "Request cancellation of only the named controller campaign and its recorded jobs.",
      "inputSchema": {"type": "object", "properties": _IDENTITY, "required": ["campaign_id"]}},
@@ -158,6 +163,8 @@ def call(name: str, args: dict) -> tuple[int, str]:
         if after < 0 or not 1 <= limit <= 1000:
             return 400, json.dumps({"ok": False, "error": "after must be nonnegative; limit must be 1 to 1000", "status": 400})
         return _route("GET", f"/api/v1/campaigns/{quote(str(args['campaign_id']), safe='')}/results", {"after": after, "limit": limit})
+    if name == "unity_project_results":
+        return _route("GET", "/api/v1/results", {k: args[k] for k in ("project_id", "after", "limit") if k in args})
     if name == "unity_campaign_cancel":
         return _route("POST", f"/api/v1/campaigns/{quote(str(args['campaign_id']), safe='')}/cancel", payload={})
     if name == "unity_backend":
