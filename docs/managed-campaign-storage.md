@@ -142,7 +142,7 @@ python3 -m controller.drive_catalog duplicates
 python3 -m controller.drive_catalog --inventory-sha256 "$INVENTORY_DIGEST" restore "$SOURCE_ID" ./recovered.bin
 ```
 
-Only `init` writes to Drive. It creates missing folders and a stable `project.json` for the chosen ID. Repeating it checks existing content and refuses conflicting metadata. The live `projects` command lists project IDs and Drive folder IDs. Initializing a folder does not submit a campaign or modify campaign settings.
+Of these commands, only `init` writes to Drive. It creates the project folder and a stable `project.json` for the chosen ID. The `folders` field lists supported roles. The controller creates each role folder when it first publishes data there. Repeating `init` verifies existing metadata and leaves unused folders absent. The live `projects` command lists project IDs and Drive folder IDs. Initializing a folder does not submit a campaign or modify campaign settings.
 
 | Location under each project | Contents |
 | --- | --- |

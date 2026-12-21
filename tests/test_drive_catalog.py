@@ -45,14 +45,30 @@ def test_initialization_is_repeatable_and_rejects_conflicts(archive):
     writes = remote.writes.copy()
     assert drive.initialize("example") == initial
     identity = dict(drive.projects())["example"]
-    assert {item["Name"] for item in remote.children[identity]} == {*catalog.ROLES, "project.json"}
-    assert json.loads(drive.read("example/project.json"))["project_id"] == "example"
+    assert [item["Name"] for item in remote.children[identity]] == ["project.json"]
+    metadata = json.loads(drive.read("example/project.json"))
+    assert metadata["project_id"] == "example"
+    assert metadata["folders"] == list(catalog.ROLES)
     with pytest.raises(layout.DriveTransferError):
         drive.write("example/project.json", b"unexpected")
     assert remote.writes == writes
     remote.add(ROOT, "example")
     with pytest.raises(ValueError):
         list(drive.projects())
+
+
+@pytest.mark.parametrize("role", catalog.ROLES)
+def test_first_archive_creates_only_the_required_folders(archive, role):
+    drive, remote = archive
+    metadata = drive.initialize("example")
+    path = f"example/{role}/sample.bin"
+    identity = drive.write(path, b"sample")
+    project = dict(drive.projects())["example"]
+    assert {item["Name"] for item in remote.children[project]} == {"project.json", role}
+    writes = remote.writes.copy()
+    assert drive.initialize("example") == metadata
+    assert drive.write(path, b"sample") == identity
+    assert remote.writes == writes
 
 
 @pytest.mark.parametrize("name", ["_catalog", "_unmapped", "..", "a/b", ".secrets", "a\\b"])

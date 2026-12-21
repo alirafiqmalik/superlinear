@@ -137,13 +137,11 @@ class Catalog:
             return self.publish(name, f, hashlib.sha256(data).hexdigest(), len(data))
 
     def initialize(self, project):
+        """Declare the available roles. Publishing the first file creates its folder."""
         project_name(project)
         key = project + "/project.json"
         payload = encoded({"schema_version": 1, "project_id": project, "folders": list(ROLES)})
-        result = self.write(key, payload)
-        for role in ROLES:
-            self.folder(project + "/" + role, create=True)
-        return result
+        return self.write(key, payload)
 
     def read(self, name):
         parent, entry = self.locate(name)
