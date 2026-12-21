@@ -384,6 +384,9 @@ def _archive(remote, root_id, project_id, campaign_id, task_id, attempt, local, 
                 or any(path not in final_files or final_files[path]["ID"] != receipt["drive_id"]
                        for path, receipt in receipts.items())):
             _fail("verification", "the Drive archive changed during delivery")
+        for path, receipt in receipts.items():
+            _check_file(drive, final_folders[path[:-1]], final_files[path],
+                        receipt["sha256"], receipt["size_bytes"])
     manifest_sha256 = hashlib.sha256(data).hexdigest()
     _check_file(drive, attempt_id, archive, manifest_sha256, len(data))
     for path, item in paths.items():

@@ -396,3 +396,18 @@ def test_root_must_be_private_and_pinned(archive, change):
     with pytest.raises(layout.DriveTransferError):
         archive.deliver()
     assert archive.remote.writes == []
+
+
+def test_payload_changed_under_same_id_at_publication(archive, monkeypatch):
+    upload = layout._Drive.upload
+
+    def replace(drive, folder, name, source, size):
+        upload(drive, folder, name, source, size)
+        if name == "manifest.json":
+            identity = archive.manifest[0]["drive_id"]
+            archive.remote.content[identity] = b"changed data"
+
+    monkeypatch.setattr(layout._Drive, "upload", replace)
+    with pytest.raises(layout.DriveTransferError, match="SHA-256"):
+        archive.deliver()
+    assert not any("drive_manifest_id" in row for row in archive.manifest)

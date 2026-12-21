@@ -93,8 +93,15 @@ def verified_stream(path, item):
         return os.fdopen(os.dup(source.fileno()), "rb")
 
 
-def _verify(path, item):
-    verified_stream(path, item).close()
+def _verify(path, item, *, durable=False):
+    with verified_stream(path, item) as source:
+        if durable:
+            from controller import bundle_storage
+            os.fsync(source.fileno())
+            for parent in path.parents:
+                bundle_storage.sync_directory(parent)
+                if parent == paths.controller_dir():
+                    break
 
 
 def _retrieve(adapter, source, local, item):
@@ -110,7 +117,9 @@ def _retrieve(adapter, source, local, item):
             adapter.transfer(path, source + "/" + item["path"], pull=True, size_bytes=item["size_bytes"])
             _verify(path, item)
             os.replace(path, target)
-    _verify(target, item)
+    # Retries can find a file left after a failed sync. Persist its entire path
+    # before the journal can authorize release of the other copies.
+    _verify(target, item, durable=True)
 
 
 def _receipts(record):
@@ -204,7 +213,7 @@ def use_recovery(record):
     if record["state"] != "protected":
         raise contract.CampaignError("a verified local recovery copy is required")
     for item in record["manifest"]:
-        _verify(_local(record) / item["path"], item)
+        _verify(_local(record) / item["path"], item, durable=True)
     _publish_local(store.worker_read(record["campaign_id"]), record)
 
 
@@ -264,6 +273,10 @@ def _deliver(adapter, campaign, record):
             item["verified"] = True
             store.update_archive(record, "local")
             break
+    # Earlier IDs can change while a later upload is in flight.
+    for item in record["manifest"][:-1]:
+        sender = adapter if item["route"] == "B" else None
+        drive.verify(sender, folder, item["drive_id"], item["sha256"], item["size_bytes"])
     store.update_archive(record, "verified")
 
 
@@ -410,7 +423,7 @@ def reclaim(campaign, task_id, attempt, *, live, adapter, apply=False):
                     target.parent.mkdir(parents=True, exist_ok=True)
                     project_results.restore(policy, campaign["spec"].get("project_id"), record, item, target)
             for item in record["manifest"]:
-                _verify(local / item["path"], item)
+                _verify(local / item["path"], item, durable=controller_local)
             if layout:
                 from controller import drive_layout
                 drive_layout.verify(*layout, campaign["id"], task_id, attempt, local, record["manifest"])

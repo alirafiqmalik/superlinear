@@ -332,14 +332,15 @@ def _collect(campaign, task, adapter, successful, archive=None):
     if archive and policy.get("result_storage") == "gdrive":
         # Transfer workers may already have retired the verified local payload.
         artifacts = []
-        missing = list(names)
+        missing = dict.fromkeys(names)
         for item in archive["manifest"]:
             name = item["path"]
             if name in missing and item["size_bytes"]:
                 query = urlencode({"task_id": task["task_id"], "path": name, "attempt": task["attempt"]})
                 artifacts.append({"path": name, "size_bytes": item["size_bytes"], "sha256": item["sha256"],
                                   "download_url": f"/api/v1/campaigns/{campaign['id']}/artifacts?{query}"})
-                missing.remove(name)
+                del missing[name]
+        missing = list(missing)
     else:
         if archive and policy.get("result_storage") == "local":
             from controller import result_archive
