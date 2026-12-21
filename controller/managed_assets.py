@@ -9,7 +9,7 @@ from pathlib import Path
 from stat import S_ISREG
 
 from controller.campaign_contract import CampaignError, Conflict, Unavailable
-from controller import storage_scan
+from controller import storage_placement, storage_scan
 
 
 _NAME = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
@@ -298,6 +298,12 @@ def verified_cache(command, root, assets, *, seconds=8):
 
 def stage(adapter, root, assets, guard, *, reserve_missing=None):
     """Verify and publish each asset under its cache lock."""
+    def run(operation, **kwargs):
+        result = adapter.command(prefix + _cache_command(root, operation, requested), timeout=timeout, **kwargs)
+        if result.returncode and storage_placement.SQUOTA_TIMEOUT in (result.stderr or "").splitlines():
+            raise RuntimeError(storage_placement.SQUOTA_TIMEOUT)
+        return result
+
     required = {asset["sha256"] for asset in assets if asset.get("cache_hit")}
     seen = set()
     prefix = "set -eu\numask 077\n" + guard + "\n"
@@ -309,7 +315,7 @@ def stage(adapter, root, assets, guard, *, reserve_missing=None):
         size = asset["size_bytes"]
         requested = {digest: size}
         timeout = min(7 * 86400, 900 + size // (1024 * 1024))
-        result = adapter.command(prefix + _cache_command(root, "probe", requested), timeout=timeout)
+        result = run("probe")
         if result.returncode == 0 and "HPC_ASSET_READY" in result.stdout.splitlines():
             continue
         if digest in required:
@@ -332,7 +338,7 @@ def stage(adapter, root, assets, guard, *, reserve_missing=None):
             if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
                 raise RuntimeError(f"managed asset {asset['name']} source differs from its pin")
             stream.seek(0)
-            result = adapter.command(prefix + _cache_command(root, "upload", requested), timeout=timeout, input=stream)
+            result = run("upload", input=stream)
         if result.returncode or "HPC_ASSET_READY" not in result.stdout.splitlines():
             raise RuntimeError(f"managed asset {asset['name']} publication failed")
 

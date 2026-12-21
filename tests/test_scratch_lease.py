@@ -51,7 +51,7 @@ esac
             path.chmod(0o700)
 
     def command(self, command, timeout, input=None):
-        if timeout == 12:
+        if command.startswith("timeout --kill-after=1s ") and shlex.split(command)[-1] in ("scratch", "home", "pi"):
             return subprocess.CompletedProcess(command, 0, "10000 10 9990", "")
         argv = shlex.split(command)
         action = argv[-1]

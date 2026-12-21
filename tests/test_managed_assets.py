@@ -167,3 +167,11 @@ def test_credited_eviction_checks_for_space_before_replacement(tmp_path, pin):
     checked = []
     managed_assets.stage(adapter, str(root), [asset], "", reserve_missing=checked.append)
     assert checked == [asset] and target.read_bytes() == b"test image"
+
+
+def test_quota_timeout_does_not_report_a_corrupt_cached_asset(tmp_path, pin):
+    from controller.storage_placement import SQUOTA_TIMEOUT
+    asset, = managed_assets.resolve(pin, {"assets": ["IMAGE"]})
+    guard = f"echo '{SQUOTA_TIMEOUT}' >&2; exit 1"
+    with pytest.raises(RuntimeError, match="personal scratch quota timed out"):
+        managed_assets.stage(LocalAdapter(), str(tmp_path), [{**asset, "cache_hit": True}], guard)
