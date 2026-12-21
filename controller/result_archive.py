@@ -298,7 +298,9 @@ def run(stop, adapter_for, mode):
     while not stop.is_set():
         try:
             if mode == "checkpoints":
-                _protect_running(adapter_for)
+                with _exclusive("checkpoints.lock") as available:
+                    if available:
+                        _protect_running(adapter_for)
             else:
                 process(adapter_for, upload=mode == "drive", due_only=True)
         except Exception:
@@ -344,7 +346,12 @@ def reclaim(campaign, task_id, attempt, *, live, adapter, apply=False):
         raise contract.CampaignError("retention period has not elapsed")
     current = live.get("managed_storage") or {}
     role = "home" if "buffer_percent" in policy["results"] else "pi"
-    for source, approved in [(policy["results"], current.get(role, {})), (policy["scratch"], current.get("scratch", {}))]:
+    from controller import scratch_lease
+    released = scratch_lease.retired(policy["scratch"])
+    required = [(policy["results"], current.get(role, {}))]
+    if not released:
+        required.append((policy["scratch"], current.get("scratch", {})))
+    for source, approved in required:
         if any(approved.get(k) != source[k] for k in ("path", "quota_anchor", "quota_pool")) or not approved.get("eligible"):
             raise contract.CampaignError("frozen storage is no longer approved")
     if live["ssh_host"] != campaign["spec"]["backend"]["ssh_host"]:
@@ -354,7 +361,7 @@ def reclaim(campaign, task_id, attempt, *, live, adapter, apply=False):
     if not set(names) <= set(_selected(task)) or not names:
         raise contract.CampaignError("result manifest differs from declaration")
     targets = [_destination(campaign, record)]
-    if task["attempt"] == attempt:
+    if not released and task["attempt"] == attempt:
         targets.append(output_dir(campaign["spec"]["backend"], campaign, task))
     layout = _layout(campaign)
     if apply:

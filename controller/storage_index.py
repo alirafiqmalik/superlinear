@@ -206,6 +206,11 @@ def _pools(backend, cfg) -> dict:
                 remote = backend_root  # the controller's own root belongs to the pool that holds it
                 claimed.add(backend_root)
             out[name] = build(name, entry, remote)
+        if backend.get("automatic_scratch"):
+            scratch = backend["managed_storage"]["scratch"]["quota_pool"]
+            if scratch in out:
+                persistent = {name: pool for name, pool in out.items() if name != scratch}
+                out[scratch]["index_dir"] = _scan_index_dir(persistent)
         return out
     if cfg["roots"]:
         return {LEGACY_POOL: build(LEGACY_POOL, {"roots": cfg["roots"], "quota_path": cfg["quota_path"]}, backend_root)}
@@ -228,6 +233,8 @@ def _roots_by_pool(pools) -> dict:
 
 def _index_dir(pool) -> str:
     """Where one pool keeps scan files and reclaim logs: inside its approved root."""
+    if "index_dir" in pool:
+        return pool["index_dir"]
     if pool["remote_root"] and any(_within(pool["remote_root"], root) for root in pool["roots"]):
         return pool["remote_root"].rstrip("/") + "/storage-index"
     return pool["roots"][0].rstrip("/") + "/.storage-index"
@@ -442,7 +449,17 @@ def _running_scan(con):
     return {"id": row[0], "started_at": row[1], "index_dir": row[2]} if row else None
 
 
+def busy():
+    with _lock, _db() as con:
+        return bool(_running_scan(con) or con.execute("SELECT 1 FROM reclaims WHERE status='running'").fetchone())
+
+
 def start_scan(reason="manual") -> dict:
+    with _lock:
+        return _start_scan(reason)
+
+
+def _start_scan(reason) -> dict:
     """Start one detached scan of every pool's approved roots, unless one runs."""
     backend, cfg = _config()
     pools = _pools(backend, cfg)
@@ -583,6 +600,11 @@ _WORKER = "\n".join([
 
 
 def reclaim(apply=False, pool=None) -> dict:
+    with _lock:
+        return _reclaim(apply, pool)
+
+
+def _reclaim(apply, pool) -> dict:
     """Plan, or with apply=True start, removal of unused controller source snapshots.
 
     Only source snapshots in a configured pool's own cache are eligible; a campaign result never is.
@@ -736,7 +758,7 @@ def classify(path: str, backend: dict, cfg: dict) -> str:
     legacy = (backend.get("remote_root") or "").rstrip("/")
     if legacy and not cfg.get("pools"):
         remotes.append(legacy)
-    if any(_within(path, remote) for remote in remotes):
+    if any(_within(path, remote) and not _within(path, remote + "/projects") for remote in remotes):
         return "controller"
     if path.rstrip("/").endswith("/.storage-index"):
         return "controller"

@@ -22,12 +22,12 @@ from urllib.parse import urlencode
 
 from lib import paths
 from controller import bundle_storage, campaign_contract as contract, campaign_lifecycle as lifecycle, campaign_planner as planner, campaign_store as store, catalog, events, gpu_idle, hardware_class
-from controller import managed_storage, storage_index, storage_placement
+from controller import managed_storage, scratch_lease, storage_index, storage_placement
 from controller.campaign_slurm import SlurmAdapter
 from controller.cluster_access import clean_ssh_host, clean_ssh_identity
 
 DEFAULTS = {"ssh_host": "unity", "ssh_identity": "", "account": "", "remote_root": "", "storage_locations": [], "allowed_partitions": ["gpu", "gpu-preempt"],
-            "managed_storage": {},
+            "managed_storage": {}, "automatic_scratch": False,
             "cpu_partitions": ["cpu", "cpu-preempt"], "qos": "normal", "mail_user": "", "poll_seconds": 30, "catalog_max_age_seconds": 3600,
             "max_active_tasks": 32, "max_active_gpus": 32, "max_new_tasks_per_pass": 4, "admission_budget_seconds": 10, "allow_preemptible": True, "sample_gpu_metrics": True, "gpu_idle_limit_seconds": gpu_idle.DEFAULT_LIMIT_SECONDS, "retry_backoff_seconds": 60, "max_fetch_attempts": 5, "storage_index": {}}
 _thread = None
@@ -57,12 +57,26 @@ def settings():
 def _write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
-    temp.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
-    temp.chmod(0o600)
+    with temp.open("x") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        json.dump(value, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
     os.replace(temp, path)
+    directory = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def configure(changes):
+    with lock():
+        return _configure(changes)
+
+
+def _configure(changes):
     if not isinstance(changes, dict) or changes.keys() - DEFAULTS.keys():
         raise contract.CampaignError("unknown backend setting")
     value = {**settings(), **changes}
@@ -92,10 +106,12 @@ def configure(changes):
             raise contract.CampaignError(f"{key} must contain partition names")
     for key, minimum, maximum in (("poll_seconds", 15, 3600), ("catalog_max_age_seconds", 60, 86400), ("max_active_tasks", 1, 128), ("max_active_gpus", 1, 128), ("max_new_tasks_per_pass", 1, 128), ("admission_budget_seconds", 1, 300), ("retry_backoff_seconds", 1, 86400), ("max_fetch_attempts", 1, 100), ("gpu_idle_limit_seconds", 0, 86400)):
         contract._positive(value[key], key, maximum, minimum)
-    for key in ("allow_preemptible", "sample_gpu_metrics"):
+    for key in ("allow_preemptible", "sample_gpu_metrics", "automatic_scratch"):
         if not isinstance(value[key], bool):
             raise contract.CampaignError(f"{key} must be boolean")
+    scratch_lease.configure(value, settings())
     _write_json(paths.controller_dir() / "backend.json", value)
+    value.pop("_lease", None)
     return value
 
 
@@ -168,7 +184,9 @@ def create(raw):
             conflict = hardware_class.conflicting_class(hardware, locked)
             if conflict is not None:
                 raise contract.Conflict(f"model_class {conflict} is locked to different hardware; use an explicit new scientific regime")
-            backend = settings()
+            live = settings()
+            backend = live.copy()
+            automatic = backend.pop("automatic_scratch")
             locations = storage_placement.parse_locations(backend.pop("storage_locations"))
             managed = managed_storage.parse(backend.pop("managed_storage"))
             backend.pop("storage_index", None)  # operator storage accounting, not part of a campaign's frozen backend
@@ -182,8 +200,10 @@ def create(raw):
                 if locations:
                     raise contract.CampaignError("managed_storage requires empty storage_locations")
                 scratch_bytes, result_bytes, assets = managed_storage.declaration(managed, specification, bundle["size_bytes"])
-                scratch = managed["scratch"]
                 command = slurm_adapter(live=backend).command
+                if automatic:
+                    managed["scratch"] = scratch_lease.ensure(live, command)
+                scratch = managed["scratch"]
                 hits = managed_assets.verified_cache(command, scratch["path"], assets) if scratch["eligible"] else set()
                 for asset in assets:
                     if asset["sha256"] in hits:
@@ -584,6 +604,7 @@ class Worker:
         while not self.stop.is_set():
             try:
                 report = self.run_pass()
+                scratch_lease.maintain(working=report is not None)
                 if report is not None and report["continue_immediately"]:
                     continue
             except Exception as exc:

@@ -380,6 +380,12 @@ def consumed_result_budget(identity):
                            (identity,)).fetchone()[0]
 
 
+def at_root(root):
+    with _read() as con:
+        return [row["id"] for row in con.execute(
+            "SELECT id FROM campaigns WHERE json_extract(spec, '$.backend.remote_root')=?", (root,))]
+
+
 def _storage_claims():
     states = tuple(sorted(lifecycle.CAMPAIGN_TERMINAL))
     placeholders = ",".join("?" for _ in states)

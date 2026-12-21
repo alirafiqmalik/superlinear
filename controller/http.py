@@ -126,7 +126,11 @@ def _route(method: str, path: str, req: Request) -> Response:
             plan["kept_for_unfinished_campaigns_count"] = len(plan.pop("kept_for_unfinished_campaigns"))
         return _json(202 if body.get("apply") else 200, plan)
     if path == "/api/v1/backend" and method == "GET":
-        return _json(200, {"settings": campaigns.settings(), "catalog": _catalog_reply(req, catalog.load())})
+        from controller import scratch_lease
+        reply = {"settings": campaigns.settings(), "catalog": _catalog_reply(req, catalog.load())}
+        if reply["settings"]["automatic_scratch"]:
+            reply["scratch_lease"] = scratch_lease.status()
+        return _json(200, reply)
     if path == "/api/v1/backend" and method == "PATCH":
         return _json(200, {"settings": campaigns.configure(_read_json(req))})
     if path == "/api/v1/backend/probe" and method == "POST":
