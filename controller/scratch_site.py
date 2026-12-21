@@ -66,6 +66,8 @@ def check_outputs(folder, outputs):
 
 def check_contents(root, inventory):
     allowed = {"campaigns", "source-cache", "asset-cache"}
+    grace = inventory["grace"]
+    hold = None
     for folder in root.iterdir():
         owned(folder)
         require(folder.name in allowed, "unknown scratch directory")
@@ -114,7 +116,9 @@ def check_contents(root, inventory):
                     require(lock.name.endswith(".lock") and lock.name[:-5] in known, "unknown lock")
             elif source:
                 info = owned(entry)
-                require(entry.name in known and time.time() - info.st_mtime >= inventory["grace"], "cache grace or unknown source")
+                require(entry.name in known, "unknown source")
+                if grace and time.time() - info.st_mtime < grace:
+                    hold = "source cache grace"
                 require({p.name for p in entry.iterdir()} == {"source", ".controller-source-manifest-sha256",
                                                                ".bundle-sha256"}, "unknown cache data")
                 owned(entry / "source")
@@ -124,6 +128,7 @@ def check_contents(root, inventory):
             else:
                 owned(entry, False)
                 require(entry.name.removesuffix(".verified") in known, "unknown asset")
+    return hold
 
 
 def run(action, request):
@@ -177,7 +182,11 @@ def run(action, request):
         expected.add(marker)
     if action in ("release", "check"):
         require(request.get("proof") and set(anchor.iterdir()) == expected, "unknown workspace data")
-        check_contents(root, request["inventory"])
+        hold = check_contents(root, request["inventory"])
+        if hold:
+            if action == "check":
+                return {"hold": hold}
+            raise ValueError(hold)
         if action == "check":
             return {"ready": True}
         site("ws_release", "-F", "workspace", name)

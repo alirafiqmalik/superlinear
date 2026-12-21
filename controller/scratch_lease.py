@@ -13,7 +13,6 @@ from controller import campaign_contract as contract, campaign_lifecycle as life
 from controller import campaign_store as store, events, gpu_idle, hardware_class, storage_index
 
 DAY = 86400
-IDLE = 3600
 
 
 def record():
@@ -139,7 +138,7 @@ def ensure(settings, command):
 
 def _inventory(settings, now, *, manual=False):
     scratch = settings["managed_storage"]["scratch"]
-    grace = max(48, settings["storage_index"].get("reclaim_grace_hours", 48)) * 3600
+    grace = storage_index.parse(settings["storage_index"])["reclaim_grace_hours"] * 3600
     inventory = {"campaigns": {}, "outputs": {}, "jobs": {}, "attempts": {}, "sources": [], "assets": [], "grace": grace}
     for identity in store.at_root(scratch["path"]):
         campaign = store.read(identity)
@@ -161,7 +160,9 @@ def _inventory(settings, now, *, manual=False):
             record = records.get((attempt["task_id"], attempt["attempt"]))
             if attempt["state"] == lifecycle.REJECTED and not attempt["job_id"]:
                 continue
-            if attempt["state"] not in lifecycle.TERMINAL or not record:
+            retry_ended = (attempt["state"] in lifecycle.SLURM_RETRYABLE
+                           and (attempt.get("observation") or {}).get("state") == attempt["state"])
+            if not record or (attempt["state"] not in lifecycle.TERMINAL and not retry_ended):
                 return None, f"{identity} unresolved attempt or missing receipt"
         for item in records.values():
             if item["state"] not in ("verified", "reclaimed", "empty"):
@@ -227,7 +228,8 @@ def maintain(*, working=False):
             if reason:
                 state.pop("idle_since", None)
                 return hold(reason)
-            if now < state.setdefault("idle_since", now) + IDLE:
+            idle = settings["scratch_idle_seconds"]
+            if state["phase"] == "active" and idle and now < state.setdefault("idle_since", now) + idle:
                 return hold("idle grace")
             with result_archive._exclusive("staging.lock") as staging, result_archive._exclusive("drive.lock") as drive, \
                     result_archive._exclusive("checkpoints.lock") as checkpoints, storage_index._lock:
@@ -235,7 +237,10 @@ def maintain(*, working=False):
                     return hold("transfer or storage operation in progress")
                 if state["phase"] != "releasing":
                     # First validate the inventory while the lease can still serve new work.
-                    if _call(command, "check", state, inventory=inventory) != {"ready": True}:
+                    check = _call(command, "check", state, inventory=inventory)
+                    if check == {"hold": "source cache grace"}:
+                        return hold(check["hold"])
+                    if check != {"ready": True}:
                         raise contract.Unavailable("scratch preflight unconfirmed")
                     state.update(phase="releasing", reason="release pending")
                     _publish(settings, state)

@@ -3,6 +3,7 @@
 The cluster side runs for real through the local-shell transport: the
 detached scanner, the quota reading, and the snapshot removal."""
 
+import fcntl
 import gzip
 import json
 import os
@@ -131,6 +132,59 @@ def test_reclaim_removes_only_unpinned_old_snapshots_under_the_lock(owned):
     done = _wait(storage.poll_reclaim)
     assert done["removed"] == 2
     assert {p.name for p in owned["cache"].iterdir() if p.name != "locks"} == {SHA[0], SHA[3]}
+
+
+def test_zero_grace_reclaims_fresh_snapshots_without_waiting_for_the_filesystem_clock(owned):
+    cfg = owned["cfg"]
+    assert cfg["reclaim_grace_hours"] == 48
+    with pytest.raises(ValueError, match="reclaim_grace_hours"):
+        storage.parse({"reclaim_grace_hours": -1})
+    cfg.update(storage.parse({**cfg, "reclaim_grace_hours": 0}))
+    cache = owned["cache"]
+    fresh = cache / SHA[3]
+    ahead = time.time() + 30
+    os.utime(fresh, (ahead, ahead))
+    (cache / SHA[4]).symlink_to(cache / SHA[0])
+
+    plan = storage.reclaim()
+    assert plan["grace_hours"] == 0
+    assert set(plan["snapshots"]) == set(SHA[1:4])
+    assert fresh.exists()
+    assert storage.reclaim(apply=True)["applied"]
+    assert _wait(storage.poll_reclaim)["removed"] == 3
+    assert not fresh.exists()
+    assert (cache / SHA[0]).is_dir()
+    assert (cache / SHA[4]).is_symlink()
+
+
+def test_zero_grace_preserves_a_snapshot_reused_while_reclaim_waits_for_staging(owned):
+    owned["cfg"]["reclaim_grace_hours"] = 0
+    cache = owned["cache"]
+    (cache / "locks").mkdir()
+    with (cache / "locks" / f"{SHA[1]}.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert storage.reclaim(apply=True)["count"] == 3
+        os.utime(cache / SHA[1])  # Staging refreshes a reused snapshot under this lock.
+    assert _wait(storage.poll_reclaim)["removed"] == 2
+    assert (cache / SHA[1]).is_dir()
+
+
+@pytest.mark.parametrize("hours", [0, 48])
+def test_managed_reclaim_requires_matching_source_markers(owned, hours):
+    owned["cfg"].update(managed_storage=True, reclaim_grace_hours=hours)
+    cache = owned["cache"]
+    marker = ".controller-source-manifest-sha256"
+    (cache / SHA[1] / marker).write_text(SHA[1] + "\n")
+    (cache / SHA[2] / marker).write_text(SHA[1] + "\n")
+    for digest in SHA[1:4]:
+        os.utime(cache / digest, (1, 1))
+    storage.start_scan()
+    _wait(storage.poll_scan)
+    assert storage.reclaim(apply=True)["applied"]
+    assert _wait(storage.poll_reclaim)["removed"] == 1
+    assert not (cache / SHA[1]).exists()
+    assert (cache / SHA[2]).is_dir()
+    assert (cache / SHA[3]).is_dir()
 
 
 def test_signal_warns_under_headroom(owned, monkeypatch):

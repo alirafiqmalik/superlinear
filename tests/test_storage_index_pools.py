@@ -32,6 +32,7 @@ def _cache(remote, digests, size, age_days=5):
     for digest in digests:
         (remote / "source-cache" / digest / "source").mkdir(parents=True)
         (remote / "source-cache" / digest / "source" / "m.py").write_bytes(b"y" * size)
+        (remote / "source-cache" / digest / ".controller-source-manifest-sha256").write_text(digest + "\n")
         old = time.time() - age_days * 86400
         os.utime(remote / "source-cache" / digest, (old, old))
 

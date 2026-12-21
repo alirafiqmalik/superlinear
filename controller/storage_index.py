@@ -156,7 +156,7 @@ def parse(raw) -> dict:
     if value["quota_path"]:
         _absolute(value["quota_path"], "storage_index.quota_path")
     for key, low, high in (("headroom_bytes", 0, 1 << 60), ("growth_limit_bytes", 0, 1 << 60), ("scan_hours", 1, 24 * 30),
-                           ("depth", 1, 6), ("threads", 1, 64), ("reclaim_grace_hours", 1, 24 * 90)):
+                           ("depth", 1, 6), ("threads", 1, 64), ("reclaim_grace_hours", 0, 24 * 90)):
         _int(value[key], key, low, high)
     for key in ("auto_reclaim", "managed_storage"):
         if type(value[key]) is not bool:
@@ -569,19 +569,26 @@ def _plan_pool(name, pool, transport, pinned, cfg, managed) -> dict:
     cache = _cache_of(name, pool, managed)
     q = shlex.quote
     grace_minutes = cfg["reclaim_grace_hours"] * 60
+    age_filter = f"-mmin +{grace_minutes} " if grace_minutes else ""
     guard = f"if test -L {q(cache)}; then echo 'source cache is a symlink' >&2; exit 4; fi; "
     guard += f'if test -d {q(cache)} && test "$(cd {q(cache)} && pwd -P)" != {q(cache)}; then echo \'source cache path crosses a link\' >&2; exit 4; fi; '
     listing = transport.run(
-        guard + f"cd {q(cache)} 2>/dev/null || exit 0; find . -mindepth 1 -maxdepth 1 -type d -regextype posix-extended "
-        f"-regex './[a-f0-9]{{64}}' -mmin +{grace_minutes} -printf '%f\\n'", timeout=300)
+        guard + f"cd {q(cache)} 2>/dev/null || exit 0; LC_ALL=C find . -mindepth 1 -maxdepth 1 -type d -regextype posix-extended "
+        f"-regex './[a-f0-9]{{64}}' -uid \"$(id -u)\" {age_filter}-printf '%f %i:%T@\\n'", timeout=300)
     if listing.returncode:
         raise RuntimeError(f"snapshot listing failed for pool {name}: " + listing.stderr[-500:])
-    candidates = sorted(d for d in listing.stdout.split() if _SHA.fullmatch(d) and d not in pinned)
+    # Staging touches the snapshot on reuse, including after our last check of the journal.
+    versions = {}
+    for line in listing.stdout.splitlines():
+        digest, _, version = line.partition(" ")
+        if _SHA.fullmatch(digest) and digest not in pinned and re.fullmatch(r"[0-9]+:-?[0-9]+[.][0-9]+", version):
+            versions[digest] = version
+    candidates = sorted(versions)
     sizes = _snapshot_sizes(cache, name)
     known = [sizes.get(d) for d in candidates]
     return {"pool": name, "cache": cache, "count": len(candidates), "bytes": sum(s for s in known if s),
             "unsized": sum(1 for s in known if s is None), "kept_count": len(pinned),
-            "grace_hours": cfg["reclaim_grace_hours"], "snapshots": candidates[:50], "_all": candidates, "applied": False}
+            "grace_hours": cfg["reclaim_grace_hours"], "snapshots": candidates[:50], "_versions": versions, "applied": False}
 
 
 _WORKER = "\n".join([
@@ -593,7 +600,10 @@ _WORKER = "\n".join([
     'if test "$(pwd -P)" != "$C"; then echo "refused cache"; exit 1; fi',
     'test ! -L locks && mkdir -p locks && test ! -L "locks/$d.lock" || exit 1',
     'exec 9>>"locks/$d.lock" || exit 1', "flock 9 || exit 1",
-    'if test -d "$d" && ! test -L "$d" && test -n "$(find "$d" -maxdepth 0 -mmin +"$G")"; then',
+    'marker="$d/.controller-source-manifest-sha256"',
+    'if test -d "$d" && test -O "$d" && ! test -L "$d" && test -n "$2" && '
+    'test "$(LC_ALL=C find "$d" -maxdepth 0 -printf \'%i:%T@\')" = "$2" && '
+    '{ test "$M" = 0 || { test -f "$marker" && ! test -L "$marker" && test -O "$marker" && test "$(cat "$marker")" = "$d"; }; }; then',
     '  chmod -R u+w -- "$d" 2>/dev/null',
     '  if rm -rf -- "$d"; then echo "removed $d"; else echo "failed $d"; fi',
     'else echo "kept $d"; fi'])
@@ -627,10 +637,10 @@ def _reclaim(apply, pool) -> dict:
         _states, pinned = _references()  # the journal again, right before removal: a campaign accepted meanwhile pins its snapshot
         started = {}
         for name, plan in plans.items():
-            names = [d for d in plan["_all"] if d not in pinned]
+            names = sorted(d for d in plan["_versions"] if d not in pinned)
             if not names or _reclaim_running(name):
                 continue
-            started[name] = _start_reclaim(name, targets[name], plan, names, transport, cfg, managed)
+            started[name] = _start_reclaim(name, targets[name], plan, names, transport, managed)
         if not started:
             return _public({**result, "summary": ["Nothing to remove now: every candidate is pinned or a reclaim already runs."]})
         for name, info in started.items():
@@ -639,7 +649,7 @@ def _reclaim(apply, pool) -> dict:
         result = _merge_plans(plans, pinned, cfg, pool, managed)
         ids = {n: i["id"] for n, i in started.items()}
         result.update(applied=True, reclaim_id=next(iter(ids.values())), reclaim_ids=ids,
-                      summary=[f"Removing {sum(i['count'] for i in started.values())} snapshots on the cluster "
+                      summary=[f"Started reclamation checks for {sum(i['count'] for i in started.values())} snapshots on the cluster "
                                f"({', '.join(ids.values())}); status shows when it ends."])
         return _public(result)
 
@@ -650,7 +660,7 @@ def _reclaim_running(pool) -> bool:
 
 
 def _public(result):
-    result["pools"] = {n: {k: v for k, v in p.items() if k != "_all"} for n, p in result["pools"].items()}
+    result["pools"] = {n: {k: v for k, v in p.items() if k != "_versions"} for n, p in result["pools"].items()}
     return result
 
 
@@ -668,11 +678,12 @@ def _merge_plans(plans, pinned, cfg, pool, managed) -> dict:
         merged["cache"] = only["cache"]
     else:
         merged["caches"] = {n: p["cache"] for n, p in plans.items()}
-    lines = [f"{p['count']} unused source snapshots older than {cfg['reclaim_grace_hours']} h in pool {n}, "
+    age = f" older than {cfg['reclaim_grace_hours']} h" if cfg["reclaim_grace_hours"] else ""
+    lines = [f"{p['count']} unused source snapshots{age} in pool {n}, "
              f"{_gib(p['bytes'])} by the latest index." for n, p in plans.items()]
     if single:
-        lines = [f"{count} unused source snapshots older than {cfg['reclaim_grace_hours']} h, "
-                 f"{_gib(size)} by the latest index; kept: {len(pinned)} used by unfinished campaigns."]
+        lines = [f"{count} unused source snapshots{age}, "
+                 f"{_gib(size)} by the latest index. Unfinished campaigns still use {len(pinned)} snapshots."]
     else:
         lines.append(f"Kept: {len(pinned)} used by unfinished campaigns.")
     lines.append("Remove them with unity_storage action reclaim apply=true (hpc-storage reclaim --apply)"
@@ -681,18 +692,18 @@ def _merge_plans(plans, pinned, cfg, pool, managed) -> dict:
     return merged
 
 
-def _start_reclaim(name, pool, plan, names, transport, cfg, managed) -> dict:
+def _start_reclaim(name, pool, plan, names, transport, managed) -> dict:
     q = shlex.quote
     cache = plan["cache"]
     index = _index_dir(pool)
     reclaim_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + name
-    grace_minutes = cfg["reclaim_grace_hours"] * 60
+    entries = [f"{digest} {plan['_versions'][digest]}" for digest in names]
     script = "\n".join([
         "set -e", "umask 077", f"I={q(index)}", f"ID={q(reclaim_id)}", _PREPARE_INDEX,
-        "cat > \"$I/reclaim-$ID.list\" <<'HPC_LIST_EOF'", *names, "HPC_LIST_EOF",
+        "cat > \"$I/reclaim-$ID.list\" <<'HPC_LIST_EOF'", *entries, "HPC_LIST_EOF",
         "cat > \"$I/reclaim-$ID.sh\" <<'HPC_WORKER_EOF'", _WORKER, "HPC_WORKER_EOF",
-        f"export C={q(cache)} G={grace_minutes} M={1 if managed else 0}",
-        "nohup setsid nice -n 10 bash -c 'xargs -a \"$1\" -P 8 -n 1 bash \"$2\"; echo HPC_RECLAIM_DONE' _ "
+        f"export C={q(cache)} M={int(managed)}",
+        "nohup setsid nice -n 10 bash -c 'xargs -a \"$1\" -P 8 -n 2 bash \"$2\"; echo HPC_RECLAIM_DONE' _ "
         '"$I/reclaim-$ID.list" "$I/reclaim-$ID.sh" > "$I/reclaim-$ID.log" 2>&1 < /dev/null &',
         'echo "HPC_RECLAIM_STARTED $ID"',
     ])

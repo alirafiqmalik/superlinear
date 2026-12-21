@@ -3,6 +3,7 @@
 hpc-storage                       status from the index, one section for each quota pool
 hpc-storage --pool NAME status    status of one pool only
 hpc-storage ls PATH               what is inside an indexed folder (the path names its pool)
+hpc-storage policy                show or edit managed storage limits and cleanup delays
 hpc-storage scan                  start a fresh scan of the approved roots of every pool
 hpc-storage reclaim               list unused controller source snapshots, for every pool
 hpc-storage reclaim --apply       remove them on the cluster
@@ -18,6 +19,7 @@ import os
 import sys
 import urllib.error
 import urllib.parse
+from pathlib import Path
 
 from controller.campaign_cli import request
 
@@ -38,6 +40,14 @@ def main(argv=None):
     listing = sub.add_parser("ls")
     listing.add_argument("path")
     sub.add_parser("scan")
+    policy = sub.add_parser("policy", help="show current limits or apply selected changes")
+    policy.add_argument("--file", type=Path, help="apply an edited JSON policy or partial update")
+    home = policy.add_mutually_exclusive_group()
+    home.add_argument("--home-buffer-gb", type=int, help="reserve decimal GB instead of a percentage")
+    home.add_argument("--home-buffer-percent", type=int, help="reserve a percentage instead of fixed bytes")
+    policy.add_argument("--cache-grace-hours", type=int, dest="reclaim_grace_hours")
+    policy.add_argument("--idle-seconds", type=int, dest="scratch_idle_seconds")
+    policy.add_argument("--retention-seconds", type=int, dest="result_retention_seconds")
     reclaim = sub.add_parser("reclaim")
     reclaim.add_argument("--apply", action="store_true", help="remove the listed snapshots")
     args = parser.parse_args(argv)
@@ -55,6 +65,26 @@ def main(argv=None):
             if args.pool and result.get("pool") != args.pool:
                 print(f"{args.path} is not in storage pool {args.pool}", file=sys.stderr)
                 return 1
+        elif args.command == "policy":
+            if args.pool:
+                parser.error("policy applies to managed storage across pools")
+            changes = {k: getattr(args, k) for k in ("reclaim_grace_hours", "scratch_idle_seconds",
+                                                     "result_retention_seconds") if getattr(args, k) is not None}
+            if args.home_buffer_gb is not None:
+                changes.update(home_headroom_bytes=args.home_buffer_gb * 10**9, home_buffer_percent=0)
+            if args.home_buffer_percent is not None:
+                changes.update(home_headroom_bytes=0, home_buffer_percent=args.home_buffer_percent)
+            if args.file:
+                if changes:
+                    parser.error("use a policy file or individual options")
+                try:
+                    changes = json.loads(args.file.read_text())
+                except (OSError, ValueError) as exc:
+                    parser.error(str(exc))
+                if not isinstance(changes, dict) or not changes:
+                    parser.error("expected a nonempty JSON policy object")
+            route = "/api/v1/storage/policy"
+            result = request(args.url, route, "PATCH", changes) if changes else request(args.url, route)
         elif args.command == "scan":
             result = request(args.url, "/api/v1/storage/scan", "POST", {})
         else:

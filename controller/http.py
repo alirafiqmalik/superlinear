@@ -111,6 +111,11 @@ def _campaign_reply(campaign, req):
 def _route(method: str, path: str, req: Request) -> Response:
     if path == "/mcp":
         return mcp_tools.handle(req)
+    if path == "/api/v1/storage/policy" and method == "GET":
+        from controller import storage_policy
+        return _json(200, storage_policy.read(campaigns.settings()))
+    if path == "/api/v1/storage/policy" and method == "PATCH":
+        return _json(200, campaigns.update_storage_policy(_read_json(req)))
     if path == "/api/v1/storage" and method == "GET":
         return _json(200, storage_index.status(_q(req, "path"), pool=_q(req, "pool")))
     if path == "/api/v1/storage/scan" and method == "POST":

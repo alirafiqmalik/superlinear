@@ -90,6 +90,27 @@ The [runner contract](runner-contract.md) gives the full rules for assets, bindi
 
 The Planner checks the declaration without probing or reserving Unity storage. Acceptance checks the quota under the campaign lock. The personal test is `100 * (used + unconsumed reservations + incoming) < (100 - buffer_percent) * limit`, plus any free-space floor. With 75 GB used and 5 GB outstanding on a 100 GB quota, 9 GB fits and 10 GB falls through to the PI pool. That pool has independent headroom. If neither fits, no campaign is accepted and the reply is 503. The frozen choice and fallback reason are in `spec.backend.managed_storage`. An identical resend reuses them. A fresh campaign ID selects again.
 
+## Edit storage limits and cleanup delays
+
+Run `scripts/hpc-storage policy` to read the live numeric settings. Change just the values you need. For example, to leave 30 decimal GB free at home and release scratch on the first safe controller pass, run
+
+```sh
+scripts/hpc-storage policy --home-buffer-gb 30 --cache-grace-hours 0 --idle-seconds 0 --retention-seconds 0
+```
+
+The fixed buffer replaces the percentage. With 100 GB available and 5 GB already reserved, up to 65 GB of new results fit. A larger request falls through to the PI check. To switch back to percentage mode, run `scripts/hpc-storage policy --home-buffer-percent 10`. Percentage mode requires usage strictly below the threshold.
+
+For other limits, save the current values, edit the JSON and apply the file.
+
+```sh
+scripts/hpc-storage policy > storage-policy.json
+scripts/hpc-storage policy --file storage-policy.json
+```
+
+The file can contain a subset of the fields. Values are integers in the units named by each key. If both `home_headroom_bytes` and `home_buffer_percent` are positive, both checks apply. Set the unused one to zero. Changes to headroom also update the matching index pool. The controller validates the whole patch before saving it. This interface leaves paths, credentials, lease identity and project configuration outside the editable file. The file is an input to the command. Editing it alone leaves the service unchanged.
+
+`scratch_idle_seconds` controls how long the controller waits once obligations clear. `reclaim_grace_hours` controls source snapshot age. `result_retention_seconds` is fixed when a campaign is accepted. With all three at zero, automatic scratch release runs on the first safe Worker pass. `poll_seconds` controls the interval between passes. The advance margin for starting a job, `scratch_margin_seconds`, protects running work and adds no cleanup delay. Change scratch headroom and margin while the lease is idle. Explicit result reclamation still requires separate approval.
+
 ## Automatic scratch allocation and release
 
 Set the top-level backend flag `automatic_scratch` to `true` with a managed policy and a persistent Storage index pool with a controller root. Keep the scratch pool dedicated to one allocation. The controller writes the lease record, placement and index settings together in the private backend file. Keep a protected copy of that file for rollback. Do not copy lease records between hosts.
@@ -99,7 +120,7 @@ Set the top-level backend flag `automatic_scratch` to `true` with a managed poli
 * An existing eligible allocation remains manual and protected. Keep its matching personal index pool enabled. After independent cleanup, the operator may authorize one handover with `python3 -m controller.scratch_lease --approve-manual ANCHOR --inode INODE --expiry EPOCH --reclaimed CAMPAIGN ...` on the service host with its data directory. Include all campaigns present at cutover. The command checks their reclamation and the live owner, identity and expiry. The ordinary idle checks still apply. An expired manual lease can also be replaced on demand after its absence and settled obligations are confirmed.
 * Inspect `scratch_lease` in `GET /api/v1/backend` or `unity_backend` status. A pending allocation or release is reconciled by name and identity. On missing proof, inspect the named allocation and the private record. Preserve unrecognized data. Never fabricate a marker or retry under a fresh name to resolve an ambiguous reply.
 * The controller warns near expiry. Renew through the site on the same path before the margin. New automatic admissions read the current expiry. Queued scripts keep the last-start deadline set at submission. A renewal cannot rewrite a queued script. An attempt that cannot fit its rounded wall time and safety margin must wait for safe placement. An explicitly approved manual handover pins the expiry as well as the path.
-* Release requires an hour of idle time after work and retention settle, a minimum 48-hour source-cache grace, terminal attempts, verified or reclaimed results or an empty result record, and no active transfer, index scan or reclamation. The default result retention is seven days. Unknown files, mismatched outputs, missing receipts and recovery-only records hold the lease. Treat per-attempt runtime caches and the contents of verified source snapshots as disposable. Put valuable data in declared outputs and checkpoints.
+* Automatic mode defaults to zero idle delay, zero source-cache grace and zero result retention unless values are explicitly configured. Release requires terminal attempts, verified or reclaimed results or an empty result record, and no active transfer, index scan or reclamation. Unknown files, mismatched outputs, missing receipts and recovery-only records hold the lease. Treat per-attempt runtime caches and the contents of verified source snapshots as disposable. Put valuable data in declared outputs and checkpoints.
 * The controller uses `ws_release` without the permanent deletion flag. It preserves retained results in home or PI, the local journal, recovery copies and Drive. After a confirmed release, explicit result reclamation still checks the frozen result root and verifies local and Drive evidence. It skips the retired scratch path. The next new submission obtains a fresh allocation.
 
 ## Transfers and recovery

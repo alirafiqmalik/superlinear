@@ -27,12 +27,22 @@ from controller.campaign_slurm import SlurmAdapter
 from controller.cluster_access import clean_ssh_host, clean_ssh_identity
 
 DEFAULTS = {"ssh_host": "unity", "ssh_identity": "", "account": "", "remote_root": "", "storage_locations": [], "allowed_partitions": ["gpu", "gpu-preempt"],
-            "managed_storage": {}, "automatic_scratch": False,
+            "managed_storage": {}, "automatic_scratch": False, "scratch_idle_seconds": 0,
             "cpu_partitions": ["cpu", "cpu-preempt"], "qos": "normal", "mail_user": "", "poll_seconds": 30, "catalog_max_age_seconds": 3600,
             "max_active_tasks": 32, "max_active_gpus": 32, "max_new_tasks_per_pass": 4, "admission_budget_seconds": 10, "allow_preemptible": True, "sample_gpu_metrics": True, "gpu_idle_limit_seconds": gpu_idle.DEFAULT_LIMIT_SECONDS, "retry_backoff_seconds": 60, "max_fetch_attempts": 5, "storage_index": {}}
 _thread = None
 _worker = None
 _transfers = []
+
+
+def _scratch_defaults(value):
+    if not value["automatic_scratch"]:
+        return
+    if isinstance(value["storage_index"], dict):
+        value["storage_index"] = {"reclaim_grace_hours": 0, **value["storage_index"]}
+    managed = value["managed_storage"]
+    if isinstance(managed, dict) and isinstance(managed.get("drive"), dict):
+        value["managed_storage"] = {**managed, "drive": {"retention_seconds": 0, **managed["drive"]}}
 
 
 def settings():
@@ -51,6 +61,7 @@ def settings():
     out["ssh_identity"] = out["ssh_identity"] or telemetry.get("ssh_identity", "")
     out["account"] = os.environ.get("UNITY_ACCOUNT", out["account"])
     out["remote_root"] = os.environ.get("UNITY_CONTROLLER_REMOTE_ROOT", out["remote_root"])
+    _scratch_defaults(out)
     return out
 
 
@@ -76,10 +87,20 @@ def configure(changes):
         return _configure(changes)
 
 
+def update_storage_policy(changes):
+    from controller import storage_policy
+    with lock():
+        value = settings()
+        storage_policy.update(value, changes)
+        return storage_policy.read(_configure(value))
+
+
 def _configure(changes):
     if not isinstance(changes, dict) or changes.keys() - DEFAULTS.keys():
         raise contract.CampaignError("unknown backend setting")
     value = {**settings(), **changes}
+    _scratch_defaults(value)
+    contract._positive(value["scratch_idle_seconds"], "scratch_idle_seconds", 2**31 - 1, 0)
     value["ssh_host"] = clean_ssh_host(value["ssh_host"])
     value["ssh_identity"] = clean_ssh_identity(value["ssh_identity"])
     recipient = value["mail_user"]
@@ -187,6 +208,7 @@ def create(raw):
             live = settings()
             backend = live.copy()
             automatic = backend.pop("automatic_scratch")
+            backend.pop("scratch_idle_seconds")
             locations = storage_placement.parse_locations(backend.pop("storage_locations"))
             managed = managed_storage.parse(backend.pop("managed_storage"))
             backend.pop("storage_index", None)  # operator storage accounting, not part of a campaign's frozen backend
@@ -604,7 +626,8 @@ class Worker:
         while not self.stop.is_set():
             try:
                 report = self.run_pass()
-                scratch_lease.maintain(working=report is not None)
+                working = report is not None and bool(store.identities_excluding(lifecycle.CAMPAIGN_TERMINAL))
+                scratch_lease.maintain(working=working)
                 if report is not None and report["continue_immediately"]:
                     continue
             except Exception as exc:

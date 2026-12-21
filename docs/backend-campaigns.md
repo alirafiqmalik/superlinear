@@ -54,7 +54,7 @@ scripts/hpc-campaign probe
 
 ### Campaign storage placement
 
-For scratch execution, separate personal and shared result quotas, pinned inputs and verified Drive transfers, use [managed campaign storage](managed-campaign-storage.md). It requires both `storage_bytes` and `result_bytes`. The private Drive layout also requires a stable `project_id`. The optional [automatic scratch policy](managed-campaign-storage.md#automatic-scratch-allocation-and-release) allocates on submission and releases idle leases. The following ordered job locations apply when managed storage is disabled.
+For scratch execution, separate personal and shared result quotas, pinned inputs and verified Drive transfers, use [managed campaign storage](managed-campaign-storage.md). It requires both `storage_bytes` and `result_bytes`. The private Drive layout also requires a stable `project_id`. Use `scripts/hpc-storage policy` or `GET` and `PATCH /api/v1/storage/policy` to [inspect and adjust numeric limits](managed-campaign-storage.md#edit-storage-limits-and-cleanup-delays). The optional [automatic scratch policy](managed-campaign-storage.md#automatic-scratch-allocation-and-release) allocates on submission and releases idle leases. The following ordered job locations apply when managed storage is disabled.
 
 Set `storage_locations` in the backend settings to enable quota-aware placement for new campaigns. List locations in preference order. Keep the quota anchors and campaign roots inside the operator's owned directories.
 
@@ -175,7 +175,7 @@ For a single shared quota set `storage_index` in the backend settings.
 ```
 
 List only directories you own. The scan never reads other users' folders: their use is the quota's used bytes minus the owned roots.
-Other keys: `growth_limit_bytes` (warn when owned roots grow more in one day, default 50 GiB), `scan_hours` (default 24), `depth` (index rows below each root, default 3), `threads` (default 16), `reclaim_grace_hours` (default 48), and `auto_reclaim` (default `false`).
+Other keys: `growth_limit_bytes` (warn when owned roots grow more in one day, default 50 GiB), `scan_hours` (default 24), `depth` (index rows below each root, default 3), `threads` (default 16), `reclaim_grace_hours` (zero by default for automatic scratch, otherwise 48), and `auto_reclaim` (default `false`).
 The controller's remote root is always class `controller`. An item that no class names is `unclaimed`.
 
 The controller reads each pool's quota with one `df` every 30 minutes. When the last scan is `scan_hours` old, it writes the scanner to `<remote_root>/storage-index/`, starts it detached on the login node with `nice`, and pulls the compressed result when it ends.

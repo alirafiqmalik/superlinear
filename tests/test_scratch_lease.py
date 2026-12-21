@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import shlex
@@ -10,7 +11,7 @@ from urllib.request import urlopen
 
 import pytest
 
-from controller import campaigns, campaign_contract as contract, campaign_store as store
+from controller import campaigns, campaign_contract as contract, campaign_lifecycle as lifecycle, campaign_store as store
 from controller import result_archive, scratch_lease as lease, serve
 
 
@@ -97,12 +98,7 @@ def setup(tmp_data_dir, tmp_path, monkeypatch):
                       storage_bytes=30, result_bytes=5, tasks=[{"task_id": "run", "argv": ["true"], "outputs": ["out"]}])
 
 
-def idle(monkeypatch):
-    monkeypatch.setattr(lease, "IDLE", 0)
-    lease.maintain()
-
-
-def test_concurrent_first_acceptance_and_resend(setup, monkeypatch):
+def test_concurrent_first_acceptance_and_resend(setup):
     site, raw = setup
     with pytest.raises(contract.CampaignError):
         campaigns.create(dict(raw, storage_bytes=1))
@@ -116,7 +112,7 @@ def test_concurrent_first_acceptance_and_resend(setup, monkeypatch):
     assert campaigns.create(raw)["idempotent"]
     assert site.actions == ["allocate", "inspect"]
     campaigns.cancel("first")
-    idle(monkeypatch)
+    lease.maintain()
     assert "unfinished" in lease.status()["reason"]
     campaigns.cancel("second")
     with result_archive._exclusive("drive.lock"):
@@ -131,7 +127,7 @@ def test_concurrent_first_acceptance_and_resend(setup, monkeypatch):
     assert site.calls() == ["allocate", "release", "allocate"]
 
 
-def test_recover_both_lost_replies(setup, monkeypatch):
+def test_recover_both_lost_replies(setup):
     site, raw = setup
     site.lose = "allocate"
     with pytest.raises(contract.Unavailable):
@@ -142,7 +138,7 @@ def test_recover_both_lost_replies(setup, monkeypatch):
     campaigns.cancel("first")
     site.lose = "release"
     with pytest.raises(contract.Unavailable):
-        idle(monkeypatch)
+        lease.maintain()
     assert lease.status()["phase"] == "releasing"
     with pytest.raises(contract.Unavailable):
         campaigns.create(dict(raw, campaign_id="second"))
@@ -151,7 +147,7 @@ def test_recover_both_lost_replies(setup, monkeypatch):
     assert site.calls() == ["allocate", "release"]
 
 
-def test_expiry_and_unknown_data_hold(setup, monkeypatch):
+def test_expiry_and_unknown_data_hold(setup):
     site, raw = setup
     site.expiry = int(time.time()) + lease.DAY
     with pytest.raises(contract.Unavailable, match="margin"):
@@ -159,7 +155,7 @@ def test_expiry_and_unknown_data_hold(setup, monkeypatch):
     directory = next(site.root.glob("*-unityctl-*"))
     (directory / "unrelated").touch()
     with pytest.raises(contract.Unavailable, match="unknown"):
-        idle(monkeypatch)
+        lease.maintain()
     assert site.calls() == ["allocate"]
     with pytest.raises(contract.CampaignError, match="detach"):
         campaigns.configure({"automatic_scratch": False})
@@ -195,6 +191,7 @@ def test_manual_protection_and_loopback_status(setup):
 
 def test_retention_and_blocked_archive(setup, monkeypatch):
     site, raw = setup
+    campaigns.update_storage_policy({"result_retention_seconds": 7 * lease.DAY})
     campaign = campaigns.create(raw)
     campaigns.cancel("first")
     campaign.update(state="completed", attempts=[dict(task_id="run", attempt=1, job_name="batch", state="completed")])
@@ -202,7 +199,7 @@ def test_retention_and_blocked_archive(setup, monkeypatch):
     item = dict(task_id="run", attempt=1, manifest=[], updated=time.time(), state="blocked")
     campaign["result_archives"] = [item]
     monkeypatch.setattr(store, "read", lambda identity: campaign)
-    idle(monkeypatch)
+    lease.maintain()
     assert "blocked" in lease.status()["reason"]
     item.update(state="verified")
     lease.maintain()
@@ -226,7 +223,6 @@ def test_release_and_new_work_serialize(setup, monkeypatch):
         return original(command, action, state, **extra)
 
     monkeypatch.setattr(lease, "_call", call)
-    monkeypatch.setattr(lease, "IDLE", 0)
     with ThreadPoolExecutor(2) as pool:
         releasing = pool.submit(lease.maintain)
         assert entered.wait(5)
@@ -237,29 +233,103 @@ def test_release_and_new_work_serialize(setup, monkeypatch):
     assert site.calls() == ["allocate", "release", "allocate"]
 
 
-def test_foreign_output_and_fresh_source_are_held(setup, monkeypatch):
+def test_zero_grace_still_preserves_unknown_outputs_and_sources(setup):
     site, raw = setup
-    campaign = campaigns.create(raw)
+    campaigns.create(raw)
     campaigns.cancel("first")
     root = next(site.root.glob("*-unityctl-*")) / "controller"
     outputs = root / "campaigns/first/outputs/run"
     outputs.mkdir(parents=True)
     (outputs / "unexpected").write_text("preserve me")
     with pytest.raises(contract.Unavailable, match="undeclared"):
-        idle(monkeypatch)
+        lease.maintain()
     assert (outputs / "unexpected").read_text() == "preserve me"
     (outputs / "unexpected").unlink()
+    unknown = root / "source-cache" / ("a" * 64)
+    unknown.mkdir(parents=True)
+    with pytest.raises(contract.Unavailable, match="unknown source"):
+        lease.maintain()
+    assert site.calls() == ["allocate"]
+
+
+def stage_source(site, campaign):
+    root = next(site.root.glob("*-unityctl-*")) / "controller"
     digest = campaign["spec"]["bundle_manifest"]["sha256"]
     cache = root / "source-cache" / digest
     (cache / "source").mkdir(parents=True)
     (cache / ".controller-source-manifest-sha256").write_text(digest)
     (cache / ".bundle-sha256").touch()
-    with pytest.raises(contract.Unavailable, match="cache grace"):
-        lease.maintain()
+    work = root / "campaigns" / campaign["id"]
+    work.mkdir(parents=True)
+    (work / "source").symlink_to(cache / "source")
+    return cache, work
+
+
+def test_cache_grace_uses_exact_configured_hours(setup):
+    site, raw = setup
+    index = campaigns.settings()["storage_index"]
+    campaigns.configure({"storage_index": {**index, "reclaim_grace_hours": 1}})
+    cache, _ = stage_source(site, campaigns.create(raw))
+    campaigns.cancel("first")
+    lease.maintain()
+    assert lease.status()["reason"] == "source cache grace"
     assert site.calls() == ["allocate"]
-    os.utime(cache, (0, 0))
+    two_hours_ago = time.time() - 7200
+    os.utime(cache, (two_hours_ago, two_hours_ago))
     lease.maintain()
     assert site.calls() == ["allocate", "release"]
+
+
+def test_live_idle_setting_can_clear_a_wait(setup):
+    site, raw = setup
+    campaigns.configure({"scratch_idle_seconds": 600})
+    campaigns.create(raw)
+    campaigns.cancel("first")
+    lease.maintain()
+    assert lease.status()["reason"] == "idle grace"
+    assert site.calls() == ["allocate"]
+    campaigns.configure({"scratch_idle_seconds": 0})
+    lease.maintain()
+    assert site.calls() == ["allocate", "release"]
+
+
+@pytest.mark.parametrize("late_write", [False, True])
+def test_release_on_first_verified_pass_after_retry_with_zero_delays(setup, late_write):
+    site, raw = setup
+    assert campaigns.settings()["managed_storage"]["drive"]["retention_seconds"] == 0
+    cache, work = stage_source(site, campaigns.create(dict(raw, max_attempts=2)))
+    # Zero grace must also work when the filesystem clock is ahead.
+    future = time.time() + 120
+    os.utime(cache, (future, future))
+    store.record_intent("first", "run", lifecycle.intent(1, "batch1"))
+    first = store.request_archive("first", "run", 1)
+    store.update_archive(first, "empty")
+    store.record_transition("first", "run", "waiting", observation={"state": "PREEMPTED"})
+    lease.maintain()
+    assert site.calls() == ["allocate"]
+    store.record_intent("first", "run", lifecycle.intent(2, "batch2"))
+    output = work / "outputs/run/out"
+    output.parent.mkdir(parents=True)
+    output.write_bytes(b"done")
+    final = store.request_archive("first", "run", 2)
+    final["manifest"] = [dict(path="out", sha256=hashlib.sha256(b"done").hexdigest(), size_bytes=4)]
+    store.update_archive(final, "local")
+    store.record_transition("first", "run", "completed")
+    store.roll_up("first")
+    lease.maintain()
+    assert "archive local" in lease.status()["reason"]
+    assert site.calls() == ["allocate"]
+    store.update_archive(final, "verified")
+    if late_write:
+        output.write_bytes(b"late")
+        with pytest.raises(contract.Unavailable, match="output changed"):
+            lease.maintain()
+        assert site.calls() == ["allocate"]
+        assert output.read_bytes() == b"late"
+        return
+    lease.maintain()
+    assert site.calls() == ["allocate", "release"]
+    assert lease.status()["phase"] == "idle"
 
 
 def test_missing_expired_manual_lease_can_transition_without_release(setup):
@@ -303,7 +373,7 @@ def test_manual_handover_needs_proof_and_completed_cleanup(setup, monkeypatch):
     assert lease.status()["phase"] == "manual"
     lease.approve_manual(anchor, inode, expiry, ["first"])
     assert directory.exists()
-    idle(monkeypatch)
+    lease.maintain()
     assert site.calls() == ["release"]
 
 
