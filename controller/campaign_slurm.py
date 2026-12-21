@@ -20,6 +20,22 @@ from controller.campaign_contract import CampaignError
 
 MAIL_TYPES = "END,FAIL,TIME_LIMIT,REQUEUE"
 
+# NFS can rename an unlinked, still-open upload to .nfs* until the last
+# handle closes. Keep its parent writable until that name is gone. Once
+# published, the snapshot is immutable and would block scratch release.
+_WAIT_FOR_UNLINK = """\
+retries=50
+while :; do
+    set -- "${HPC_STAGE_DIR}"/.nfs*
+    if ! test -e "$1" && ! test -L "$1"; then break; fi
+    if test "$retries" -eq 0; then
+        echo 'source upload still open on NFS, retry staging' >&2
+        exit 1
+    fi
+    sleep 0.1
+    retries=$((retries - 1))
+done"""
+
 
 def remote_root(settings, campaign):
     return settings["remote_root"].rstrip("/") + "/campaigns/" + campaign["id"]
@@ -195,6 +211,7 @@ class SlurmAdapter:
                     "printf '%s  %s\\n' " + sha_word + ' "${HPC_ARCHIVE}" | sha256sum -c -',
                     'mkdir "${HPC_STAGE_DIR}/source"', 'tar -xzf "${HPC_ARCHIVE}" -C "${HPC_STAGE_DIR}/source"',
                     'rm -- "${HPC_ARCHIVE}"',
+                    _WAIT_FOR_UNLINK,
                     "printf '%s\\n' " + manifest_word + " >\"${HPC_STAGE_DIR}/.controller-source-manifest-sha256\"",
                     "printf '%s\\n' " + sha_word + " >\"${HPC_STAGE_DIR}/.bundle-sha256\"",
                     'chmod -R a-w "${HPC_STAGE_DIR}"', 'mv -T -- "${HPC_STAGE_DIR}" ' + cached, "trap - EXIT",
