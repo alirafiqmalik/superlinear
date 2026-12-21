@@ -87,7 +87,15 @@ def scratch_quota(mount, output, free):
     return total, used, min(free, total - used)
 """
 
-_PROBE = _SCRATCH_QUOTA + """\
+SQUOTA_SECONDS = 20
+SQUOTA_TIMEOUT = f"personal scratch quota timed out after {SQUOTA_SECONDS} seconds"
+
+
+def quota_probe_seconds(kind):
+    return SQUOTA_SECONDS + 2 if kind == "scratch" else 8
+
+
+_PROBE = _SCRATCH_QUOTA + f"""\
 from contextlib import ExitStack
 import os
 import sys
@@ -133,8 +141,11 @@ with ExitStack() as stack:
         free = quota.f_bavail * quota.f_frsize
         if managed == ["scratch"] and total > 15_000_000_000_000:
             # Staging streams the source archive on the same SSH connection.
-            output = subprocess.check_output(["/modules/user-resources/bin/squota"],
-                                             stdin=subprocess.DEVNULL, text=True, timeout=6)
+            try:
+                output = subprocess.check_output(["/modules/user-resources/bin/squota"],
+                                                 stdin=subprocess.DEVNULL, text=True, timeout={SQUOTA_SECONDS})
+            except subprocess.TimeoutExpired:
+                sys.exit({SQUOTA_TIMEOUT!r})
             print(*scratch_quota(anchor.split("/")[1], output, free))
         else:
             print(total, (quota.f_blocks - quota.f_bfree) * quota.f_frsize, free)
@@ -144,7 +155,7 @@ with ExitStack() as stack:
 
 
 def quota_probe(anchor, path, kind=None):
-    return shlex.join(["timeout", "--kill-after=1s", "8s", "python3", "-I", "-B", "-S", "-c", _PROBE,
+    return shlex.join(["timeout", "--kill-after=1s", f"{quota_probe_seconds(kind)}s", "python3", "-I", "-B", "-S", "-c", _PROBE,
                        anchor, path, *([kind] if kind else [])])
 
 

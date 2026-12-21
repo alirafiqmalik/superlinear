@@ -33,8 +33,8 @@ class Quotas:
         self.calls = []
 
     def command(self, command, *, timeout):
-        assert timeout == 12
         kind = shlex.split(command)[-1]
+        assert timeout == (26 if kind == "scratch" else 12)
         self.calls.append(kind)
         return subprocess.CompletedProcess(command, 0, self.values[kind], "")
 
@@ -427,3 +427,21 @@ def test_misplaced_result_preference_never_falls_through_to_drive(campaign):
     for operation in (campaigns.plan, campaigns.create):
         with pytest.raises(CampaignError, match="result_storage"):
             operation(campaign)
+
+
+def test_slow_personal_quota_still_verifies_before_admission(tmp_path):
+    helper = tmp_path / "squota"
+    helper.write_text("#!/bin/sh\nsleep 7\necho 'scratch4 1.0KB 0B 5.0TB 0%'\n")
+    helper.chmod(0o700)
+
+    def command(probe, timeout):
+        args = shlex.split(probe)
+        code = args.index("-c") + 1
+        args[code] = (args[code].replace("/modules/user-resources/bin/squota", str(helper))
+                      .replace("total > 15_000_000_000_000", "total > 0")
+                      .replace('anchor.split("/")[1]', '"scratch4"'))
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+
+    path = str(tmp_path)
+    quota = managed_storage._quota(command, {"quota_anchor": path, "path": path}, "scratch")
+    assert quota and quota[0] == 4_900_000_000_000 and quota[1] >= 1024

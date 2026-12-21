@@ -119,7 +119,7 @@ def declaration(config, spec, bundle_size):
 def _quota(command, location, kind):
     probe = storage_placement.quota_probe(location["quota_anchor"], location["path"], kind)
     try:
-        result = command(probe, timeout=12)
+        result = command(probe, timeout=storage_placement.quota_probe_seconds(kind) + 4)
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
     value = result.stdout.strip()
