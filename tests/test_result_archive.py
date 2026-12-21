@@ -461,7 +461,7 @@ def test_local_publication_requires_no_drive_and_rechecks_bytes(attempt):
 
 def test_drive_read_after_transfer_and_restart(attempt, monkeypatch):
     from controller import drive_transfer as drive, http
-    adapter, _, _, _ = attempt(destination="gdrive", direct=False)
+    adapter, output, target, live = attempt(destination="gdrive", direct=False)
     archive.process(lambda _: adapter)
     campaigns.tick("study", adapter=adapter)
     assert store.read("study")["state"] == "completed"
@@ -496,6 +496,14 @@ def test_drive_read_after_transfer_and_restart(attempt, monkeypatch):
         assert source.read() == b"value"
     monkeypatch.setattr(drive, "restore", lambda *args: args[-1].write_bytes(b"wrong"))
     assert fetch().status == 409
+    with pytest.raises(contract.Conflict):
+        archive.reclaim(store.read("study"), "prepare", 1, live=live, adapter=adapter, apply=True)
+    assert (target / "nested/result").exists() and (output / "nested/result").exists()
+    monkeypatch.setattr(drive, "restore", restore)
+    archive.reclaim(store.read("study"), "prepare", 1, live=live, adapter=adapter, apply=True)
+    assert not (target / "nested/result").exists() and not (output / "nested/result").exists()
+    with fetch().file_stream as source:
+        assert source.read() == b"value"
 
 
 def test_protected_copy_survives_missing_scratch(attempt):

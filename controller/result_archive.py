@@ -391,7 +391,7 @@ def reclaim(campaign, task_id, attempt, *, live, adapter, apply=False):
         raise contract.CampaignError("cluster has changed")
     names = [f["path"] for f in record["manifest"]]
     task = next(t for t in campaign["tasks"] if t["task_id"] == task_id)
-    if not set(names) <= set(_selected(task)) or not names:
+    if not names or len(names) != len(set(names)) or not set(names) <= set(_selected(task)):
         raise contract.CampaignError("result manifest differs from declaration")
     targets = [_destination(campaign, record)]
     if not released and task["attempt"] == attempt:

@@ -86,6 +86,10 @@ def _layout_project(spec):
 
 
 def destination(config, spec):
+    if any("result_storage" in task for task in spec.get("tasks", [])):
+        raise contract.CampaignError("set result_storage on the campaign, not a task")
+    if "project_id" in spec:
+        _layout_project(spec)
     choice = spec.get("result_storage", "auto")
     if choice not in ("auto", "local", "gdrive"):
         raise contract.CampaignError("result_storage must be auto, local or gdrive")
@@ -103,7 +107,7 @@ def declaration(config, spec, bundle_size):
     if scratch_bytes is None or scratch_bytes < bundle_size:
         raise contract.CampaignError(f"storage_bytes must be declared and cover the {bundle_size}-byte bundle")
     result_bytes = contract._positive(spec.get("result_bytes"), "result_bytes", 2**63 - 1)
-    if config["drive"].get("rclone_remote") or ("result_storage" in spec and "project_id" in spec):
+    if config["drive"].get("rclone_remote") and spec.get("result_storage") != "local":
         _layout_project(spec)
     managed_assets.validate(spec)
     assets = managed_assets.resolve(config.get("assets", {}), spec)

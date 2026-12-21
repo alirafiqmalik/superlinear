@@ -273,7 +273,7 @@ def test_runner_to_worker_to_verified_local_result(campaign, config, tmp_path, m
     config["assets"] = {"DATA": {"kind": "dataset", "path": str(data), "size_bytes": 6,
                                  "sha256": hashlib.sha256(data.read_bytes()).hexdigest()}}
     campaigns.configure({"managed_storage": config})
-    campaign.update(storage_bytes=100000, result_bytes=1024, assets=["DATA"],
+    campaign.update(result_storage="local", storage_bytes=100000, result_bytes=1024, assets=["DATA"],
                     asset_sha256={"DATA": config["assets"]["DATA"]["sha256"]})
     campaign["tasks"][0]["argv"] = ["python3", "prepare.py", "{output_dir}"]
     submissions = []
@@ -420,3 +420,10 @@ def test_result_destination_is_planned_and_frozen(campaign, config, monkeypatch,
 def test_invalid_result_preference(campaign, bad):
     with pytest.raises(CampaignError, match="result_storage"):
         campaigns.plan({**campaign, "result_storage": bad})
+
+
+def test_misplaced_result_preference_never_falls_through_to_drive(campaign):
+    campaign["tasks"][0]["result_storage"] = "local"
+    for operation in (campaigns.plan, campaigns.create):
+        with pytest.raises(CampaignError, match="result_storage"):
+            operation(campaign)

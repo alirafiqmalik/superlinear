@@ -26,6 +26,7 @@ import pytest
 from controller import campaign_cli, campaign_slurm, campaigns, cluster_access, http, managed_storage
 from controller import drive_layout, drive_transfer, drive_transfer_remote, mcp_tools, result_archive, serve
 from controller import storage_placement
+from controller.drive_layout import deliver as deliver_to_layout
 from controller import campaign_store as store
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "runner-contract-v1"
@@ -653,7 +654,7 @@ def test_one_project_reads_drive_and_local_metrics_after_defaults_change(cluster
     remote.migrate()
     monkeypatch.setattr(drive_layout, "_run", remote.run)
     monkeypatch.setattr(drive_layout._Drive, "sha256", lambda drive, *args: remote.sha256(drive, *args))
-    monkeypatch.setattr(drive_layout, "deliver", lambda *args: drive_layout._archive(*args))
+    monkeypatch.setattr(drive_layout, "deliver", deliver_to_layout)
     drive = dict(folder_id=ROOT, rclone_remote="fixture", direct=False, retention_seconds=0)
     cluster.configure(managed_storage={**cluster.policy(), "drive": drive})
     project = "llm-retrival-rag"
@@ -689,3 +690,5 @@ def test_one_project_reads_drive_and_local_metrics_after_defaults_change(cluster
                             query={**query, "task_id": "prepare", "attempt": "1", "path": "metrics.json"})
         assert status == 200 and json.loads(data) == row["campaign_id"], data
     assert remote.downloads == ["metrics.json"]
+    status, text = mcp_tools.call("unity_project_results", query)
+    assert status == 200 and json.loads(text)["results"] == [first, second]

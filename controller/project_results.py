@@ -79,8 +79,10 @@ def artifact(identity, task_id, output, project=None, attempt=None, stream=False
     local = policy.get("result_storage") == "local"
     if record["state"] == "empty":
         raise FileNotFoundError("no result files")
+    if record["state"] == "blocked":
+        raise contract.Conflict("result publication is blocked")
     if record["state"] not in ("reclaimed", "local_verified" if local else "verified"):
-        raise contract.Unavailable("result publication is pending or blocked")
+        raise contract.Unavailable("result publication is pending")
     matches = [f for f in record["manifest"] if f["path"] == output]
     if len(matches) != 1:
         raise FileNotFoundError("no unique file receipt")
