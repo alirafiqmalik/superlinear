@@ -41,8 +41,8 @@ def _scratch_defaults(value):
     if isinstance(value["storage_index"], dict):
         value["storage_index"] = {"reclaim_grace_hours": 0, **value["storage_index"]}
     managed = value["managed_storage"]
-    if isinstance(managed, dict) and isinstance(managed.get("drive"), dict):
-        value["managed_storage"] = {**managed, "drive": {"retention_seconds": 0, **managed["drive"]}}
+    if managed and isinstance(managed, dict) and isinstance(managed.get("drive", {}), dict):
+        value["managed_storage"] = {**managed, "drive": {"retention_seconds": 0, **managed.get("drive", {})}}
 
 
 def settings():
@@ -159,6 +159,7 @@ def plan(raw):
     planned = planner.plan(raw, backend)
     managed = managed_storage.parse(backend["managed_storage"])
     from controller import managed_assets
+    planned["result_storage"] = managed_storage.destination(managed, raw)
     if managed:
         specification = contract.validate(raw)
         _, _, assets = managed_storage.declaration(managed, specification, planned["bundle"]["size_bytes"])
@@ -213,6 +214,7 @@ def create(raw):
             managed = managed_storage.parse(backend.pop("managed_storage"))
             backend.pop("storage_index", None)  # operator storage accounting, not part of a campaign's frozen backend
             from controller import managed_assets
+            destination = managed_storage.destination(managed, specification)
             if not managed:
                 managed_assets.reject_unmanaged(specification)
             if not backend["account"]:
@@ -235,6 +237,7 @@ def create(raw):
                     store.active_assets(scratch["path"]), command,
                     walltime_seconds=max(task["resources"]["walltime_seconds"] for task in specification["tasks"]),
                 )
+                placement["result_storage"] = destination
                 backend.update(remote_root=scratch["path"], quota_anchor=scratch["quota_anchor"],
                                quota_pool=scratch["quota_pool"], managed_storage=placement, assets=assets)
             elif locations:

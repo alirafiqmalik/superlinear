@@ -45,9 +45,9 @@ def _location(raw, name):
 def parse(raw):
     if raw == {}:
         return {}
-    required = {"scratch", "home", "pi", "drive"}
-    if not isinstance(raw, dict) or required - raw.keys() or raw.keys() - required - {"assets"}:
-        raise contract.CampaignError("managed_storage must specify scratch, home, pi, and drive")
+    required = {"scratch", "home", "pi"}
+    if not isinstance(raw, dict) or required - raw.keys() or raw.keys() - required - {"assets", "drive"}:
+        raise contract.CampaignError("managed_storage must specify scratch, home and pi")
     contract.reject_credentials(raw)
     value = {name: _location(raw[name], name) for name in ("scratch", "home", "pi")}
     for left, right in combinations(value.values(), 2):
@@ -57,7 +57,12 @@ def parse(raw):
                 or right_anchor.is_relative_to(left_anchor)):
             raise contract.CampaignError("managed scratch, home, and PI require independent quota pools")
     from controller import result_archive
-    value["drive"] = result_archive.validate_drive(raw["drive"])
+    drive = raw.get("drive", {})
+    if isinstance(drive, dict) and drive.keys() <= {"retention_seconds"}:
+        value["drive"] = {"retention_seconds": contract._positive(
+            drive.get("retention_seconds", 604800), "retention_seconds", 2**31 - 1, 0)}
+    else:
+        value["drive"] = result_archive.validate_drive(drive)
     if "assets" in raw:
         from controller import managed_assets
         catalog = raw["assets"]
@@ -80,13 +85,25 @@ def _layout_project(spec):
     return project
 
 
+def destination(config, spec):
+    choice = spec.get("result_storage", "auto")
+    if choice not in ("auto", "local", "gdrive"):
+        raise contract.CampaignError("result_storage must be auto, local or gdrive")
+    configured = bool(config.get("drive", {}).get("folder_id"))
+    if choice == "gdrive" and not configured:
+        raise contract.CampaignError("Google Drive is not configured for result storage")
+    if choice == "auto":
+        return "gdrive" if configured else "local"
+    return choice
+
+
 def declaration(config, spec, bundle_size):
     from controller import managed_assets
     scratch_bytes = contract.validate_storage_bytes(spec)
     if scratch_bytes is None or scratch_bytes < bundle_size:
         raise contract.CampaignError(f"storage_bytes must be declared and cover the {bundle_size}-byte bundle")
     result_bytes = contract._positive(spec.get("result_bytes"), "result_bytes", 2**63 - 1)
-    if config.get("drive", {}).get("rclone_remote"):
+    if config["drive"].get("rclone_remote") or ("result_storage" in spec and "project_id" in spec):
         _layout_project(spec)
     managed_assets.validate(spec)
     assets = managed_assets.resolve(config.get("assets", {}), spec)

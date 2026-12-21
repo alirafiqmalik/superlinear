@@ -42,7 +42,7 @@ def update(settings, changes):
     if "scratch_margin_seconds" in changes:
         managed["scratch"]["margin_seconds"] = changes["scratch_margin_seconds"]
     if "result_retention_seconds" in changes:
-        managed["drive"]["retention_seconds"] = changes["result_retention_seconds"]
+        managed.setdefault("drive", {})["retention_seconds"] = changes["result_retention_seconds"]
     if "reclaim_grace_hours" in changes:
         index["reclaim_grace_hours"] = changes["reclaim_grace_hours"]
     for key in ("scratch_idle_seconds", "poll_seconds"):
