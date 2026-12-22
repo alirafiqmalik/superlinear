@@ -68,7 +68,7 @@ def _local_path(value):
     return path
 
 
-def resolve(catalog, specification):
+def resolve(catalog, specification, *, pi=None):
     validate(specification)
     if not isinstance(catalog, dict):
         raise CampaignError("managed_storage.assets must be a mapping")
@@ -85,8 +85,12 @@ def resolve(catalog, specification):
             raise CampaignError(f"invalid managed asset digest for {name}")
         if type(size) is not int or size <= 0 or lengths.setdefault(digest, size) != size:
             raise CampaignError(f"invalid managed asset size for {name}")
-        path = _local_path(asset.get("path"))
-        resolved.append(dict(name=name, kind=kind, sha256=digest, size_bytes=size, path=str(path)))
+        record = dict(name=name, kind=kind, sha256=digest, size_bytes=size)
+        if asset.get("source") == "unity":
+            record["unity_root"] = pi["path"]
+        else:
+            record["path"] = str(_local_path(asset.get("path")))
+        resolved.append(record)
     images = {item["name"] for item in resolved if item["kind"] == "image"}
     if any("container" in task and task["container"] not in images for task in specification.get("tasks", [])):
         raise CampaignError("task.container must name an image asset")
@@ -105,8 +109,10 @@ def require_pins(specification, assets):
 
 
 def require_sources(assets):
-    """Each pinned source exists as one regular, single-link file of the pinned size. Staging still hashes it."""
+    """Check local inputs offline. Acceptance checks Unity pins before acquiring scratch."""
     for asset in assets:
+        if "unity_root" in asset:
+            continue
         local = _local_path(asset["path"])
         try:
             info = local.lstat()
@@ -131,7 +137,7 @@ def public(assets):
 
 
 def path(root, asset):
-    return root.rstrip("/") + "/asset-cache/" + asset["sha256"]
+    return asset.get("unity_root", root).rstrip("/") + "/asset-cache/" + asset["sha256"]
 
 
 _CACHE_PROGRAM = """\
@@ -140,7 +146,6 @@ import fcntl
 import hashlib
 import json
 import os
-import secrets
 import signal
 import stat
 import sys
@@ -184,7 +189,7 @@ def stamp_matches(digest, size):
                 stream.read(513) == json.dumps(signature(asset)).encode())
 
 def write_stamp(digest, info):
-    temporary = ".stamp-" + secrets.token_hex(16)
+    temporary = ".stamp-" + digest
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=cache)
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -230,18 +235,28 @@ def stage_asset(digest, size):
         if not safe_file(os.fstat(fd)):
             raise PermissionError("unsafe asset cache lock")
         fcntl.flock(fd, fcntl.LOCK_EX)
+        temporary = ".upload-" + digest
+        for pending in (temporary, ".stamp-" + digest):
+            try:
+                info = os.stat(pending, dir_fd=cache, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if not safe_file(info):
+                raise PermissionError("unexpected asset temporary file")
+            unlink_temporary(pending)
         try:
             info = verify(digest, digest, size)
         except FileNotFoundError:
             if operation != "upload":
                 print("HPC_ASSET_MISSING")
                 return
-            temporary = ".upload-" + secrets.token_hex(16)
             upload = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=cache)
             try:
                 with os.fdopen(upload, "wb") as stream:
                     receive(stream, size)
                     os.fchmod(stream.fileno(), 0o400)
+                    stream.flush()
+                    os.fsync(stream.fileno())
                 verify(temporary, digest, size)
                 os.rename(temporary, digest, src_dir_fd=cache, dst_dir_fd=cache)
                 info = os.stat(digest, dir_fd=cache, follow_symlinks=False)
@@ -263,9 +278,14 @@ with ExitStack() as stack:
     for component in root.strip("/").split("/"):
         directory = open_directory(component, directory)
     if os.fstat(directory).st_uid != uid:
-        sys.exit("scratch workspace is not owned by the operator")
-    cache = open_directory("asset-cache", directory, create=operation != "admit", private=True)
-    if operation == "admit":
+        sys.exit("asset root is not owned by the operator")
+    cache = open_directory("asset-cache", directory, create=operation in ("probe", "upload"), private=True)
+    if os.fstat(cache).st_dev != os.fstat(directory).st_dev:
+        sys.exit("asset cache crosses a filesystem boundary")
+    if operation == "verify":
+        for digest, size in json.loads(requested).items():
+            verify(digest, digest, size)
+    elif operation == "admit":
         for digest, size in json.loads(requested).items():
             try:
                 if stamp_matches(digest, size):
@@ -284,6 +304,15 @@ def _cache_command(root, operation, requested):
                        root, operation, json.dumps(requested)])
 
 
+def job_checks(assets):
+    """Verify each durable pin inside the allocation, even after a long queue wait."""
+    by_root = {}
+    for asset in assets:
+        if "unity_root" in asset:
+            by_root.setdefault(asset["unity_root"], {})[asset["sha256"]] = asset["size_bytes"]
+    return [_cache_command(root, "verify", pins) for root, pins in by_root.items()]
+
+
 def verified_cache(command, root, assets, *, seconds=8):
     requested = {asset["sha256"]: asset["size_bytes"] for asset in assets}
     if not requested:
@@ -296,34 +325,62 @@ def verified_cache(command, root, assets, *, seconds=8):
     return set() if result.returncode else requested.keys() & set(result.stdout.splitlines())
 
 
-def stage(adapter, root, assets, guard, *, reserve_missing=None):
+class MissingUnity(Unavailable):
+    def __init__(self, missing):
+        self.names = [a["name"] for a in missing]
+        super().__init__(f"managed asset {self.names[0]} is unavailable or changed on Unity")
+
+
+def require_unity(command, assets):
+    remote = [a for a in assets if "unity_root" in a]
+    if not remote:
+        return
+    hits = verified_cache(command, remote[0]["unity_root"], remote)
+    missing = [a for a in remote if a["sha256"] not in hits]
+    if missing:
+        raise MissingUnity(missing)
+    for asset in remote:
+        asset["cache_hit"] = True
+
+
+def stage(adapter, root, assets, guard, *, reserve_missing=None, restore=None):
     """Verify and publish each asset under its cache lock."""
     def run(operation, **kwargs):
-        result = adapter.command(prefix + _cache_command(root, operation, requested), timeout=timeout, **kwargs)
+        check = "" if "unity_root" in asset else prefix
+        result = adapter.command(check + _cache_command(target, operation, requested), timeout=timeout, **kwargs)
         if result.returncode and storage_placement.SQUOTA_TIMEOUT in (result.stderr or "").splitlines():
             raise RuntimeError(storage_placement.SQUOTA_TIMEOUT)
         return result
 
-    required = {asset["sha256"] for asset in assets if asset.get("cache_hit")}
+    required = {asset["sha256"] for asset in assets if asset.get("cache_hit") and "unity_root" not in asset}
     seen = set()
     prefix = "set -eu\numask 077\n" + guard + "\n"
     for asset in assets:
         digest = asset["sha256"]
-        if digest in seen:
+        target = asset.get("unity_root", root)
+        if (target, digest) in seen:
             continue
-        seen.add(digest)
+        seen.add((target, digest))
         size = asset["size_bytes"]
         requested = {digest: size}
         timeout = min(7 * 86400, 900 + size // (1024 * 1024))
         result = run("probe")
         if result.returncode == 0 and "HPC_ASSET_READY" in result.stdout.splitlines():
             continue
+        if "unity_root" in asset and restore is None:
+            raise RuntimeError(f"managed asset {asset['name']} failed Unity verification")
         if digest in required:
             if reserve_missing is None or result.returncode or "HPC_ASSET_MISSING" not in result.stdout.splitlines():
                 raise RuntimeError("an asset counted as a cache hit is missing or changed; restore the pinned copy before staging")
             reserve_missing(asset)
         if result.returncode or "HPC_ASSET_MISSING" not in result.stdout.splitlines():
             raise RuntimeError(f"managed asset {asset['name']} cache verification failed")
+        if restore is not None:
+            with restore(asset) as stream:
+                result = run("upload", input=stream)
+            if result.returncode or "HPC_ASSET_READY" not in result.stdout.splitlines():
+                raise RuntimeError(f"managed asset {asset['name']} recovery failed")
+            continue
         local = _local_path(asset["path"])
         try:
             if local.resolve(strict=True) != local or not S_ISREG(local.lstat().st_mode) or local.stat().st_nlink != 1:

@@ -175,3 +175,23 @@ def test_quota_timeout_does_not_report_a_corrupt_cached_asset(tmp_path, pin):
     guard = f"echo '{SQUOTA_TIMEOUT}' >&2; exit 1"
     with pytest.raises(RuntimeError, match="personal scratch quota timed out"):
         managed_assets.stage(LocalAdapter(), str(tmp_path), [{**asset, "cache_hit": True}], guard)
+
+
+def test_retry_retires_only_owned_partials_for_the_locked_pin(tmp_path, pin):
+    root = tmp_path / "unity"
+    root.mkdir()
+    cache = root / "asset-cache"
+    cache.mkdir(mode=0o700)
+    asset, = managed_assets.resolve(pin, {"assets": ["IMAGE"]})
+    interrupted = [cache / (prefix + asset["sha256"]) for prefix in (".upload-", ".stamp-")]
+    unrelated = cache / (".upload-" + "e" * 64)
+    for path in [*interrupted, unrelated]:
+        path.write_bytes(b"incomplete")
+        path.chmod(0o600)
+    managed_assets.stage(LocalAdapter(), str(root), [asset], "")
+    assert not any(path.exists() for path in interrupted)
+    assert unrelated.read_bytes() == b"incomplete"
+    interrupted[0].symlink_to(unrelated)
+    with pytest.raises(RuntimeError):
+        managed_assets.stage(LocalAdapter(), str(root), [asset], "")
+    assert interrupted[0].is_symlink() and unrelated.read_bytes() == b"incomplete"

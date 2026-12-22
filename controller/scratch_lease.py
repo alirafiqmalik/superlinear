@@ -185,7 +185,7 @@ def _inventory(settings, now, *, manual=False):
         digest = campaign["spec"]["bundle_manifest"]["sha256"]
         inventory["campaigns"][identity] = digest
         inventory["sources"].append(digest)
-        inventory["assets"].extend(a["sha256"] for a in backend.get("assets", []))
+        inventory["assets"].extend(a["sha256"] for a in backend.get("assets", []) if "unity_root" not in a)
     return inventory, ""
 
 

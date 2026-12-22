@@ -1,6 +1,6 @@
 # Headless campaign architecture
 
-Version 0.22.0. The controller owns all cluster execution.
+The controller owns all cluster execution.
 Projects provide portable argument vectors, source bundles, and scientific output declarations.
 Runner adapters translate experiment definitions into this contract.
 
@@ -142,7 +142,7 @@ Reclamation removes only source snapshots that no unfinished campaign names and 
 
 ## Managed storage
 
-[Managed campaign storage](docs/managed-campaign-storage.md) is opt-in. `managed_storage.py` selects scratch and a result pool while acceptance holds the campaign lock. The frozen backend, unconsumed reservations and pinned asset references survive restart. `managed_assets.py` checks each declared pin and source before acceptance, verifies shared files under a per-digest lock and binds them to managed tasks. Scratch lease checks fence new attempts. Running jobs retain their original paths. With automatic scratch enabled, `scratch_lease.py` serializes allocation and retirement with acceptance. `scratch_site.py` checks the site identity and inventory through Cluster access. A single backend file records pending operations and publishes matching lease and Storage index settings.
+[Managed campaign storage](docs/managed-campaign-storage.md) is opt-in. `managed_storage.py` selects scratch and a result pool while acceptance holds the campaign lock. The frozen backend, unconsumed reservations and pinned asset references survive restart. `managed_assets.py` resolves pins and binds read-only files to managed tasks. [ADR 0017](docs/adr/0017-persistent-unity-assets.md) allows a persistent Unity file to replace a local source. `asset_store.py` imports and restores pins outside the campaign lock. The Worker checks Unity verification stamps and each compute allocation checks the full digest. Scratch lease checks fence new attempts. Running jobs retain their original paths. With automatic scratch enabled, `scratch_lease.py` serializes allocation and retirement with acceptance. `scratch_site.py` checks the site identity and inventory through Cluster access. A single backend file records pending operations and publishes matching lease and Storage index settings.
 
 The Worker records a terminal observation as `fetching` and requests a per-attempt archive in the campaign journal. `result_archive.py` performs staging, checkpoint recovery and Drive delivery on separate threads outside the campaign lock. `result_snapshot.py` publishes exact files beneath the selected root. `checkpoint_recovery.py` preserves live checkpoints on the controller. The next Worker pass uses the terminal observation and snapshot receipts. `project_results.py` lists recorded attempts and verifies individual reads at the destination frozen by acceptance. New Drive attempts retire temporary payloads after publication. An infrastructure retry waits for collection. Scientific completion and Drive verification have separate evidence.
 

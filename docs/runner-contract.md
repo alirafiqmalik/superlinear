@@ -40,8 +40,8 @@ A name such as `tokenizer.json` is not a credential name. Do not put credentials
 
 ## 2. Asset identifiers
 
-- An asset is a named, pinned, regular file on the controller host. The operator records it in private settings under `managed_storage.assets` as `{"kind", "path", "size_bytes", "sha256"}`. Kinds: `image`, `runtime`, `model`, `dataset`.
-- The catalog path must be absolute, without `..`, and outside credential folders.
+- An asset is a regular file pinned by name, kind, size and SHA-256. The operator sets either a local `path` or `"source":"unity"` under `managed_storage.assets`. Supported kinds are `image`, `runtime`, `model` and `dataset`.
+- A local catalog path must be absolute, without `..`, and outside credential folders.
 - The project knows only the name and the expected digest. It never sends or reads the catalog path.
 - A directory is not an asset. Pack it as one archive file and extract it at run time into the per-attempt temporary directory. Include the extracted size in `storage_bytes`.
 
@@ -56,14 +56,15 @@ A name such as `tokenizer.json` is not a credential name. Do not put credentials
 
 ### 3.2 Source and cache verification
 
-1. At plan and at acceptance, each catalog source must exist as a regular file with no symbolic-link component, one link, and the pinned size. Otherwise the reply is **503** `managed asset NAME source is missing or differs from its pinned size`. The file is not hashed at this step.
-2. At staging, before any job submission, the controller hashes the controller-host source and compares it with the frozen digest and size. A difference stops staging: `managed asset NAME source differs from its pin`.
-3. On scratch, each asset is stored once for each scratch root as `asset-cache/<sha256>`. Upload goes to a temporary file, is hashed again, then renamed atomically under a lock for each digest. A cached copy is hashed again at each staging, also when its verification stamp matches.
-4. A staging failure does not submit a job. The campaign shows `error: "stage: <reason>"` and the Worker tries staging again on each pass.
+[Persistent Unity inputs](managed-campaign-storage.md#keep-inputs-on-unity) need no controller-host file. Planning checks the catalog offline. Acceptance checks the Unity verification stamp and can restore a missing object from its pinned Drive backup. An unavailable or changed source returns 503 before the controller reserves scratch. The Worker rechecks the stamp at staging. Each allocation verifies the file against its size and SHA-256 before running the task.
+
+Local inputs must be single-link regular files with the pinned size and no symbolic link in the path at plan and acceptance. A missing or wrong-size source returns 503. Staging rehashes a scratch hit, or hashes the local file and uploads it to a private temporary file. Publication verifies the upload and renames it under the digest lock.
+
+A staging failure stops submission and appears as a campaign error beginning with `stage:`. The Worker retries staging on later passes. A failure inside an allocation ends that attempt before the project command runs.
 
 ### 3.3 Incremental charge for assets (scratch)
 
-- At acceptance the controller checks scratch for `storage_bytes` plus the size of each **new** asset digest.
+- At acceptance the controller checks scratch for `storage_bytes` plus each new digest it must upload to scratch. Direct Unity bindings add no scratch bytes. Budget for any files the project extracts.
 - A digest is not charged again when a verified copy is already in the scratch cache, or when another unfinished campaign on the same scratch root already counts it.
 - Each digest counts once for each scratch root across all unfinished campaigns. The charge ends when the campaign ends. The cache file stays.
 - If a credited cache file disappears before staging, staging checks scratch capacity again under the campaign lock before it uploads the file again.
@@ -171,7 +172,7 @@ After acceptance, Worker failures (staging, lease, placement, reconciliation) do
 | `id`, `state`, `request_hash`, `created_at`, `error` | Campaign identity and state. |
 | `assets[]` | `name`, `kind`, `size_bytes`, `sha256` of each resolved asset, in declaration order. No path. Frozen at acceptance. |
 | `spec.bundle_manifest.sha256`, `size_bytes` | Bundle identity. |
-| `spec.backend.assets[]` | The same records plus `path` and optional `cache_hit`. Contains an operator path. |
+| `spec.backend.assets[]` | The frozen operator `path` or `unity_root` and optional `cache_hit`. Keep these private. |
 | `tasks[].attempt`, `tasks[].state`, `tasks[].job_name` | Current attempt of each task. |
 | `attempts[]` | `task_id`, `attempt`, `job_name`, `job_id`, `state`, `created_at`, `receipt`, `observation`. One row for each submission. |
 | `tasks[].artifacts` | `files[]` and `controller_files[]`, each with `path`, `size_bytes`, `sha256`, `download_url` and optional `local_path`. Also `missing[]`, `complete`, `attempt`, `job_id`, `hardware`. |

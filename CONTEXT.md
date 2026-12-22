@@ -117,8 +117,8 @@ Questions about space are answered from it, not from a live walk.
 _Avoid_: disk report, du output
 
 **Managed asset**:
-A named, pinned regular file on the controller host (an image, runtime, model, or dataset) that a managed campaign declares by name and SHA-256.
-The controller stages one verified, read-only copy for each digest on scratch. A pin that differs from the catalog stops acceptance.
+A named, pinned regular file on Unity or the controller host (an image, runtime, model, or dataset) that a managed campaign declares by name and SHA-256.
+The controller binds persistent Unity files directly and stages controller-host files on scratch. Both bindings are read-only. A pin that differs from the catalog stops acceptance.
 _Avoid_: dependency, mount, input folder
 
 **Storage class**:

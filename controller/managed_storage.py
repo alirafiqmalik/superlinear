@@ -66,12 +66,24 @@ def parse(raw):
     if "assets" in raw:
         from controller import managed_assets
         catalog = raw["assets"]
-        if not isinstance(catalog, dict) or any(
-            not isinstance(entry, dict) or entry.keys() != {"kind", "path", "sha256", "size_bytes"}
-            for entry in catalog.values()
-        ):
+        if not isinstance(catalog, dict):
             raise contract.CampaignError("managed_storage.assets must contain only pinned asset records")
-        managed_assets.resolve(catalog, {"assets": list(catalog)})
+        for entry in catalog.values():
+            if not isinstance(entry, dict):
+                raise contract.CampaignError("managed_storage.assets must contain only pinned asset records")
+            if entry.keys() == {"kind", "path", "sha256", "size_bytes"}:
+                continue
+            if entry.get("source") != "unity" or entry.keys() - {"backup"} != {"kind", "source", "sha256", "size_bytes"}:
+                raise contract.CampaignError("managed_storage.assets must contain only pinned asset records")
+            if "backup" in entry:
+                from controller.drive_transfer_remote import DRIVE_ID
+                backup = entry["backup"]
+                if (not value["drive"].get("rclone_remote") or not isinstance(backup, dict)
+                        or backup.keys() != {"project_id", "file_id"} or not isinstance(backup["file_id"], str)
+                        or not DRIVE_ID.fullmatch(backup["file_id"])):
+                    raise contract.CampaignError("invalid managed asset Drive backup")
+                _layout_project(backup)
+        managed_assets.resolve(catalog, {"assets": list(catalog)}, pi=value["pi"])
         value["assets"] = catalog
     return value
 
@@ -109,9 +121,10 @@ def declaration(config, spec, bundle_size):
     result_bytes = contract._positive(spec.get("result_bytes"), "result_bytes", 2**63 - 1)
     if config["drive"].get("rclone_remote") and spec.get("result_storage") != "local":
         _layout_project(spec)
-    managed_assets.validate(spec)
-    assets = managed_assets.resolve(config.get("assets", {}), spec)
+    assets = managed_assets.resolve(config.get("assets", {}), spec, pi=config["pi"])
     managed_assets.require_pins(spec, assets)
+    if not config["pi"]["eligible"] and any("unity_root" in a for a in assets):
+        raise contract.Unavailable("Unity assets need an eligible persistent PI location")
     managed_assets.require_sources(assets)
     return scratch_bytes, result_bytes, assets
 

@@ -692,3 +692,203 @@ def test_one_project_reads_drive_and_local_metrics_after_defaults_change(cluster
     assert remote.downloads == ["metrics.json"]
     status, text = mcp_tools.call("unity_project_results", query)
     assert status == 200 and json.loads(text)["results"] == [first, second]
+
+
+def durable_image(cluster):
+    from controller import managed_assets
+
+    asset, = managed_assets.resolve(cluster.catalog, {"assets": [IMAGE]})
+    adapter = campaigns.slurm_adapter()
+    root = managed_storage.parse(cluster.policy())["pi"]["path"]
+    managed_assets.stage(adapter, root, [asset], "")
+    Path(cluster.catalog[IMAGE].pop("path")).unlink()
+    cluster.catalog[IMAGE]["source"] = "unity"
+    cluster.configure()
+    return Path(root) / "asset-cache" / asset["sha256"]
+
+
+def test_unity_asset_survives_fresh_scratch_and_missing_local_source(cluster):
+    image = durable_image(cluster)
+    req = cluster.declaration("prepare")
+    cluster.shell.commands.clear()
+    status, planned = plan(req)
+    assert status == 200 and planned["assets"][0]["sha256"] == pin(cluster)
+    assert not cluster.shell.commands
+    cluster.quota["scratch"] = (req["storage_bytes"], 0, req["storage_bytes"])
+    status, response = submit(req)
+    assert status == 202, response
+    assert store.storage_reservations()["scratch"] == req["storage_bytes"]
+    assert not store.active_assets(response["campaign"]["spec"]["backend"]["remote_root"])
+    assert run(req["campaign_id"])["state"] == "completed"
+    assert f"{image}:{image}:ro" in cluster.apptainer()[0]
+    scratch = cluster.root / "roots/scratch/controller"
+    assert not (scratch / "asset-cache").exists()
+    scratch.rename(scratch.with_name("retired"))
+    scratch.mkdir()
+    again = cluster.declaration("prepare", campaign_id="prepare-again")
+    assert submit(again)[0] == 202
+    assert run(again["campaign_id"])["state"] == "completed"
+    assert f"{image}:{image}:ro" in cluster.apptainer()[-1]
+    assert not (scratch / "asset-cache").exists()
+    assert image.is_file()
+    image.unlink()
+    assert submit(req)[0] == 200
+    assert submit(cluster.declaration("search"))[0] == 503
+    assert not store.storage_reservations()
+
+
+def test_remote_asset_changed_after_acceptance_never_submits(cluster):
+    image = durable_image(cluster)
+    req = cluster.declaration("prepare")
+    assert submit(req)[0] == 202
+    image.chmod(0o600)
+    image.write_bytes(b"x" * image.stat().st_size)
+    image.chmod(0o400)
+    campaigns.tick(req["campaign_id"])
+    assert "stage:" in store.read(req["campaign_id"])["error"]
+    assert not cluster.calls("sbatch")
+    assert submit(cluster.declaration("search"))[0] == 503
+
+
+def test_lost_unity_stamp_is_rebuilt_only_for_verified_content(cluster):
+    image = durable_image(cluster)
+    stamp = image.with_suffix(".verified")
+    stamp.unlink()
+    req = cluster.declaration("prepare")
+    assert plan(req)[0] == 200 and not stamp.exists()
+    assert submit(req)[0] == 202
+    assert stamp.is_file()
+    assert run(req["campaign_id"])["state"] == "completed"
+    stamp.unlink()
+    image.chmod(0o600)
+    image.write_bytes(b"x" * image.stat().st_size)
+    image.chmod(0o400)
+    assert submit(cluster.declaration("search"))[0] == 503
+    assert not stamp.exists() and not store.storage_reservations()
+
+
+def test_publish_activate_recover_without_a_local_input(cluster, monkeypatch):
+    from controller import asset_store, drive_layout
+    from test_drive_layout import FakeDrive, ROOT
+
+    drive = FakeDrive()
+    monkeypatch.setattr(drive_layout, "_run", drive.run)
+    monkeypatch.setattr(drive_layout._Drive, "sha256", lambda client, *args, **kw: drive.sha256(client, *args, **kw))
+    cluster.configure(managed_storage={**cluster.policy(), "drive": {
+        "folder_id": ROOT, "rclone_remote": "fixture", "direct": False}})
+    local = Path(cluster.catalog[IMAGE]["path"])
+    original = local.read_bytes()
+    req = cluster.declaration("prepare", result_storage="local")
+    asset_store.publish([IMAGE], backup="synthetic-study", activate=False)
+    assert campaigns.settings()["managed_storage"]["assets"][IMAGE]["path"] == str(local)
+    writes = drive.writes.copy()
+    asset_store.publish([IMAGE], backup="synthetic-study", activate=True)
+    assert drive.writes == writes
+    pin_record = campaigns.settings()["managed_storage"]["assets"][IMAGE]
+    assert pin_record["source"] == "unity" and "path" not in pin_record
+    assert drive.content[pin_record["backup"]["file_id"]] == original
+    local.unlink()
+    cached = cluster.root / "roots/pi/controller/asset-cache" / pin(cluster)
+    assert cached.read_bytes() == original
+    cached.unlink()
+    assert plan(req)[0] == 200
+    assert not cached.exists()
+    drive.content[pin_record["backup"]["file_id"]] = b"x" * len(original)
+    assert submit(req)[0] == 503
+    assert not cached.exists() and not store.storage_reservations()
+    drive.content[pin_record["backup"]["file_id"]] = original
+    assert submit(req)[0] == 202
+    assert cached.read_bytes() == original and not local.exists()
+    assert run(req["campaign_id"])["state"] == "completed"
+    assert not list(cached.parent.glob(".upload-*"))
+
+
+def test_asset_cutover_refuses_low_quota_and_keeps_catalog(cluster):
+    from controller import asset_store
+    cluster.quota["pi"] = (100, 80, 20)
+    with pytest.raises(ValueError, match="insufficient"):
+        asset_store.publish([IMAGE], activate=True)
+    assert campaigns.settings()["managed_storage"]["assets"] == cluster.catalog
+    assert not store.storage_reservations()
+
+
+def test_publication_skips_even_the_cache_probe_for_ineligible_pi(cluster):
+    from controller import asset_store
+    config = cluster.policy()
+    config["pi"]["eligible"] = False
+    cluster.configure(managed_storage=config)
+    cluster.shell.commands.clear()
+    with pytest.raises(ValueError, match="ineligible"):
+        asset_store.publish([IMAGE], activate=True)
+    assert not cluster.shell.commands
+    assert campaigns.settings()["managed_storage"]["assets"] == cluster.catalog
+
+
+def test_queued_job_rehashes_unity_pin_before_starting_container(cluster):
+    image = durable_image(cluster)
+    req = cluster.declaration("prepare")
+    assert submit(req)[0] == 202
+    cluster.plan("hold")
+    campaigns.tick(req["campaign_id"])
+    job, = cluster.jobs().values()
+    image.chmod(0o600)
+    image.write_bytes(b"x" * image.stat().st_size)
+    image.chmod(0o400)
+    result = subprocess.run(["bash", job["script"]], env={"PATH": f"{cluster.bin}:/usr/bin:/bin"},
+                            capture_output=True, text=True)
+    assert result.returncode != 0
+    assert not cluster.apptainer()
+
+
+def test_pi_import_does_not_hold_campaign_lock_or_spend_result_capacity(cluster, monkeypatch):
+    from controller import asset_store, managed_assets
+    from concurrent.futures import ThreadPoolExecutor
+
+    started, proceed = threading.Event(), threading.Event()
+    original = managed_assets.stage
+
+    def paused(*args, **kwargs):
+        started.set()
+        assert proceed.wait(timeout=10)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(managed_assets, "stage", paused)
+    with ThreadPoolExecutor(1) as pool:
+        transfer = pool.submit(asset_store.publish, [IMAGE], activate=True)
+        try:
+            assert started.wait(timeout=5)
+            assert submit(cluster.declaration("prepare"))[0] == 202
+            cluster.quota["home"] = (100, 80, 20)
+            assert submit(cluster.declaration("search"))[0] == 503
+            cluster.catalog[IMAGE]["path"] = str(cluster.root / "new.img")
+            cluster.configure()
+        finally:
+            proceed.set()
+        with pytest.raises(ValueError, match="settings changed"):
+            transfer.result()
+    assert campaigns.settings()["managed_storage"]["assets"] == cluster.catalog
+
+
+def test_ineligible_pi_only_blocks_declarations_using_unity_assets(cluster):
+    durable_image(cluster)
+    config = cluster.policy()
+    config["pi"]["eligible"] = False
+    cluster.configure(managed_storage=config)
+    req = cluster.declaration("prepare")
+    assert plan(req)[0] == submit(req)[0] == 503
+    del req["assets"], req["asset_sha256"], req["tasks"][0]["container"]
+    assert plan(req)[0] == 200 and submit(req)[0] == 202
+
+
+def test_pinned_unity_origin_cannot_be_overridden_or_repointed_by_a_runner(cluster):
+    image = durable_image(cluster)
+    req = cluster.declaration("prepare")
+    req["asset_sha256"][IMAGE] = "0" * 64
+    cluster.shell.commands.clear()
+    assert plan(req)[0] == submit(req)[0] == 409
+    assert not cluster.shell.commands
+    for field in ("path", "unity_root", "url"):
+        config = cluster.policy()
+        config["assets"] = {IMAGE: {**cluster.catalog[IMAGE], field: str(image)}}
+        with pytest.raises(ValueError):
+            cluster.configure(managed_storage=config)

@@ -331,7 +331,7 @@ A project's runner can translate its portable YAML experiment into this declarat
 }
 ```
 
-The bundle must contain all source and input files that the task reads.
+The bundle must contain the portable source and small input files. Declare large managed inputs separately.
 `bundle.path` names an absolute directory readable on the controller host.
 The controller reads and freezes that directory when it accepts the request.
 This supports multiple repositories on the same host without project registration.
@@ -342,7 +342,7 @@ Remote clients can monitor campaigns and download results through HTTP.
 Submission still requires the prepared bundle to be readable by the controller.
 
 Large model caches and Python environments remain external runtime dependencies.
-The request records their paths through the runner's environment.
+For [persistent Unity inputs](managed-campaign-storage.md#keep-inputs-on-unity), declare their names and SHA-256 pins. The controller supplies the paths. Unmanaged campaigns can pass external paths in the runner's environment.
 The controller excludes `.git`, virtual environments, `.env`, key files, caches, and compiled Python files by default.
 It rejects symlinks and bundles larger than 256 MiB.
 The project can add exclusion patterns.

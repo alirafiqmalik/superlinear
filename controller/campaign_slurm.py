@@ -77,6 +77,7 @@ def script(settings, campaign, task, placement):
            "HPC_EXPECT_GPU_NAME": resources.get("expected_gpu_name", ""), "HPC_EXPECT_GPU_MEMORY_MB": str(resources.get("expected_gpu_memory_mb", ""))}
     if managed:
         assets = backend.get("assets", [])
+        lines.extend(managed_assets.job_checks(assets))
         runtime, scratch_env = managed_assets.launch_environment(base, task, assets, settings["remote_root"])
         directories = sorted({value for key, value in scratch_env.items() if not key.startswith("HPC_ASSET_")})
         lines.append(shlex.join(["mkdir", "-p", "--", *directories]))
@@ -162,7 +163,10 @@ class SlurmAdapter:
             legacy_sha = reference["legacy_archive_sha"] or ""
         if guard:
             scratch = backend["managed_storage"]["scratch"]
-            managed_assets.stage(self, self.settings["remote_root"], backend.get("assets", []), check_root,
+            assets = backend.get("assets", [])
+            managed_assets.require_unity(self.command, assets)
+            local = [asset for asset in assets if "unity_root" not in asset]
+            managed_assets.stage(self, self.settings["remote_root"], local, check_root,
                                  reserve_missing=lambda asset: managed_storage.verify_asset_replacement(scratch, asset, self.command))
         quote = shlex.quote
         link, cached, source, marker = quote(base + "/source"), quote(cache), quote(cache_source), quote(cache + "/.controller-source-manifest-sha256")

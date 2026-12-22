@@ -81,14 +81,37 @@ This CPU declaration works with an existing, nonempty portable bundle at the spe
 }
 ```
 
-* `storage_bytes` covers peak scratch writes across concurrent tasks and retries. Include temporary uploads, extraction, logs, caches, working outputs and one temporary copy of the largest checkpoint. The controller separately charges each new asset digest once per scratch root. If a credited cache file disappears, staging rechecks scratch capacity before restoring the pin. Changed files block staging.
+* `storage_bytes` covers peak scratch writes across concurrent tasks and retries. Include temporary uploads, extraction, logs, caches, working outputs and one temporary copy of the largest checkpoint. The controller separately charges each new local asset digest once per scratch root. If a credited cache file disappears, staging rechecks scratch capacity before restoring the pin. Changed files block staging.
 * `result_bytes` covers the sum of all retained attempt copies, including checkpoints, retries and allocation overhead. Each attempt archives declared outputs and existing selected checkpoints. If a retry exceeds the remaining estimate, it can reserve the measured difference after another locked capacity check. Use regular, single-link, relative file paths. Missing required outputs prevent successful completion. Checkpoints are optional and should be published by atomic rename. A periodic pass also keeps a verified local copy while a task runs. A file created and lost between polls cannot be recovered.
-* To use a pinned image, runtime, model or dataset, put an entry such as `"IMAGE":{"kind":"image","path":"/srv/inputs/cpu.sif","size_bytes":12345,"sha256":"<64 lowercase hex digits>"}` under the operator's `managed_storage.assets`. Each pin is a regular controller-host file. Use an archive for a directory and budget for extraction on scratch. Declare `"assets":["IMAGE"]` and `"asset_sha256":{"IMAGE":"<the same 64 lowercase hex digits>"}` at campaign level and optionally `"container":"IMAGE"` on the task. A pin that differs from the catalog gives 409. A missing or wrong-size source gives 503. The command reads `HPC_ASSET_IMAGE` and `HPC_OUTPUT_DIR` from its environment. Choose uppercase asset names. Do not put credentials in inputs or bindings.
+* To use a pinned image, runtime, model or dataset, put an entry such as `"IMAGE":{"kind":"image","path":"/srv/inputs/cpu.sif","size_bytes":12345,"sha256":"<64 lowercase hex digits>"}` under the operator's `managed_storage.assets`. Use `path` for an initial local source or [keep inputs on Unity](#keep-inputs-on-unity). Use an archive for a directory and budget for extraction on scratch. Declare `"assets":["IMAGE"]` and `"asset_sha256":{"IMAGE":"<the same 64 lowercase hex digits>"}` at campaign level and optionally `"container":"IMAGE"` on the task. A pin that differs from the catalog gives 409. A missing or wrong-size source gives 503. The command reads `HPC_ASSET_IMAGE` and `HPC_OUTPUT_DIR` from its environment. Choose uppercase asset names. Do not put credentials in inputs or bindings.
 * The controller sets scratch HOME, temporary paths and cache variables for uv, Apptainer, vLLM, Triton, Hugging Face, Torch and XDG. It rejects overrides of controller-owned names. Managed Apptainer commands use a clean environment and explicit read-only source and asset mounts, plus writable output and per-attempt runtime mounts. Verify `--no-mount` support and site-specific binds before use. Launching arbitrary other containers inside a command is outside this guarantee.
 
 The [runner contract](runner-contract.md) gives the full rules for assets, bindings, errors and receipts.
 
 The Planner checks the declaration without probing or reserving Unity storage. Acceptance checks the quota under the campaign lock. The personal test is `100 * (used + unconsumed reservations + incoming) < (100 - buffer_percent) * limit`, plus any free-space floor. With 75 GB used and 5 GB outstanding on a 100 GB quota, 9 GB fits and 10 GB falls through to the PI pool. That pool has independent headroom. If neither fits, no campaign is accepted and the reply is 503. The frozen choice and fallback reason are in `spec.backend.managed_storage`. An identical resend reuses them. A fresh campaign ID selects again.
+
+## Keep inputs on Unity
+
+Use controller version 0.30.0 or later. Set `UNITY_HPC_DATA` to the running service's data directory. Check that the eligible `managed_storage.pi.path` is a dedicated, operator-owned directory on persistent storage and that compute nodes can read it. Check the PI quota in the Storage index.
+
+1. Keep the original catalog entries and source files until you have checked the new bindings. Publish just the selected pins from the controller checkout.
+
+   ```bash
+   python3 -m controller.asset_store IMAGE RUNTIME WEIGHTS
+   ```
+
+2. Check the returned digests. To verify private Drive backups and switch all three names in one settings update, run the command below. Omit `--backup example-project` for Unity alone. The backup option requires the private rclone layout and the local sources on first publication.
+
+   ```bash
+   python3 -m controller.asset_store IMAGE RUNTIME WEIGHTS --backup example-project --activate
+   ```
+
+3. Submit a new campaign with the same pins and check its declared results. A resend of an accepted campaign preserves its original bindings. Keep local sources that any unfinished campaign, other catalog entry or separate project still needs.
+4. To roll back, restore the original entries and matching files before reverting the service. Keep the new controller until all campaigns with Unity bindings finish.
+
+The command checks quota and active reservations before writing. While it copies, new campaigns that need the same PI result pool receive 503. Uploads go to `<pi.path>/asset-cache/<sha256>` through a private temporary file. A retry reuses verified files and removes interrupted partials for that digest under its lock. The command creates no local migration tree and never deletes original files.
+
+Activation replaces `path` with `"source":"unity"`. With a backup, the entry also records `backup.project_id` and `backup.file_id`. Backups use the project's `assets/<sha256>` in private Drive. A missing Unity file can be restored during a new acceptance. Recovery streams the pinned Drive file through the controller without retaining a local copy. A conflict or failed verification leaves existing data untouched. Correct the cause and resend the same declaration. If the original file has changed, investigate before moving it aside. The controller never overwrites a conflicting object.
 
 ## Edit storage limits and cleanup delays
 

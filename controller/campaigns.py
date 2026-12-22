@@ -12,6 +12,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import threading
 import time
 import uuid
@@ -22,7 +23,7 @@ from urllib.parse import urlencode
 
 from lib import paths
 from controller import bundle_storage, campaign_contract as contract, campaign_lifecycle as lifecycle, campaign_planner as planner, campaign_store as store, catalog, events, gpu_idle, hardware_class
-from controller import managed_storage, scratch_lease, storage_index, storage_placement
+from controller import managed_assets, managed_storage, scratch_lease, storage_index, storage_placement
 from controller.campaign_slurm import SlurmAdapter
 from controller.cluster_access import clean_ssh_host, clean_ssh_identity
 
@@ -158,7 +159,6 @@ def plan(raw):
     backend = settings()
     planned = planner.plan(raw, backend)
     managed = managed_storage.parse(backend["managed_storage"])
-    from controller import managed_assets
     planned["result_storage"] = managed_storage.destination(managed, raw)
     if managed:
         specification = contract.validate(raw)
@@ -196,6 +196,19 @@ def create(raw):
             raise contract.Conflict("campaign_id already identifies a different declaration or source")
         accepted["idempotent"] = True
         return accepted
+    try:
+        return _accept(specification, bundle, request_hash)
+    except managed_assets.MissingUnity as missing:
+        from controller import asset_store
+        try:
+            asset_store.restore(missing.names, specification["asset_sha256"])
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+            raise contract.Unavailable(str(missing)) from error
+        return _accept(specification, bundle, request_hash)
+
+
+def _accept(specification, bundle, request_hash):
+    identity = specification["campaign_id"]
     with lock():
         hardware = hardware_class.class_locks(specification["tasks"])
         existing, locked = store.prior_acceptance(identity, [model_class for model_class, _ in hardware])
@@ -213,7 +226,6 @@ def create(raw):
             locations = storage_placement.parse_locations(backend.pop("storage_locations"))
             managed = managed_storage.parse(backend.pop("managed_storage"))
             backend.pop("storage_index", None)  # operator storage accounting, not part of a campaign's frozen backend
-            from controller import managed_assets
             destination = managed_storage.destination(managed, specification)
             if not managed:
                 managed_assets.reject_unmanaged(specification)
@@ -225,18 +237,25 @@ def create(raw):
                     raise contract.CampaignError("managed_storage requires empty storage_locations")
                 scratch_bytes, result_bytes, assets = managed_storage.declaration(managed, specification, bundle["size_bytes"])
                 command = slurm_adapter(live=backend).command
+                managed_assets.require_unity(command, assets)
                 if automatic:
                     managed["scratch"] = scratch_lease.ensure(live, command)
                 scratch = managed["scratch"]
-                hits = managed_assets.verified_cache(command, scratch["path"], assets) if scratch["eligible"] else set()
-                for asset in assets:
+                local = [a for a in assets if "unity_root" not in a]
+                hits = managed_assets.verified_cache(command, scratch["path"], local) if scratch["eligible"] else set()
+                for asset in local:
                     if asset["sha256"] in hits:
                         asset["cache_hit"] = True
-                placement = managed_storage.select(
-                    managed, scratch_bytes, result_bytes, assets, store.storage_reservations(),
-                    store.active_assets(scratch["path"]), command,
-                    walltime_seconds=max(task["resources"]["walltime_seconds"] for task in specification["tasks"]),
-                )
+                from controller import result_archive
+                # Sample before measuring quota. A new import must read our reservation under this lock.
+                with result_archive._exclusive("asset-import.lock") as available:
+                    placement = managed_storage.select(
+                        managed, scratch_bytes, result_bytes, assets, store.storage_reservations(),
+                        store.active_assets(scratch["path"]), command,
+                        walltime_seconds=max(task["resources"]["walltime_seconds"] for task in specification["tasks"]),
+                    )
+                    if not available and placement["results"]["quota_pool"] == managed["pi"]["quota_pool"]:
+                        raise contract.Unavailable("PI storage is receiving managed assets")
                 placement["result_storage"] = destination
                 backend.update(remote_root=scratch["path"], quota_anchor=scratch["quota_anchor"],
                                quota_pool=scratch["quota_pool"], managed_storage=placement, assets=assets)

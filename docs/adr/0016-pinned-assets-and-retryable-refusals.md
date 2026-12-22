@@ -1,5 +1,7 @@
 # Pin managed assets in the declaration and refuse unavailable storage with 503
 
+[ADR 0017](0017-persistent-unity-assets.md) replaces the local-only source rule.
+
 Accepted on 2026-12-20.
 
 A managed campaign names its pinned inputs (an image, a runtime, a model, a dataset) by asset name. The operator catalog maps each name to a controller-host file, its size and its SHA-256. Before this decision, the project could not state which bytes it expected.
