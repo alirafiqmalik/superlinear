@@ -25,6 +25,7 @@ Do not add project-side dispatchers; projects talk to the controller through the
 ## Rules
 
 - GPU allocation counts and step high-water marks are not time-weighted utilization. Name them as allocation or peaks.
+- The [Unity storage page](https://docs.unity.rc.umass.edu/documentation/cluster_specs/storage/) is only for reference, it does not decide what to do.
 - On the cluster, read, write, back up, or delete only under the operator's owned roots. A shared group allocation also holds other users' folders: do not scan, change, or delete them. The operator keeps the owned roots in local, unshipped settings.
 - Never put the maintainer's account, remote path, email, or home directory into shipped files. `tests/test_shipping_safety.py` enforces placeholders.
 - Bump the version in both plugin manifests when shipped code changes. `scripts/release-check` enforces this.

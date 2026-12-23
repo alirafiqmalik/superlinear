@@ -9,7 +9,7 @@ Use this mode for campaigns that compute in an allocated scratch directory, stag
 3. For Drive publication, set up the local Drive route first. Enable direct transfer only when the isolated Unity Python, credentials, network and destination have passed a synthetic test. Both routes need access to the same Drive folder and file IDs. Keep the controller journal, bundle objects, local results and their backups outside the cluster.
 4. Pause new admissions for cutover. Resolve unfinished campaigns and outstanding transfers. Confirm every active runner submits both estimates. Preserve the previous settings and historical roots for rollback.
 
-[Unity storage guidance](https://docs.unity.rc.umass.edu/documentation/cluster_specs/storage/) describes rolling snapshots of home and work. Scratch has no such protection. Verify permission to stage retained results in home separately from compute I/O.
+Home and work have rolling snapshots. Scratch has no such protection. The [Unity storage page](https://docs.unity.rc.umass.edu/documentation/cluster_specs/storage/) is reference material. The operator's policy decides where files go.
 
 ## Operator settings
 

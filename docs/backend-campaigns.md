@@ -106,7 +106,7 @@ Set `storage_locations` in the backend settings to enable quota-aware placement 
 }
 ```
 
-Use one stable `quota_pool` and one `headroom_bytes` value for locations that share a quota. Mark a location with `job_io: false` to exclude it from placement. Unity home is for user initialization files. Choose a job-capable root for campaign data. [Unity storage guide](https://docs.unity.rc.umass.edu/documentation/cluster_specs/storage/#storage-summary-and-mountpoint-table)
+Use one stable `quota_pool` and one `headroom_bytes` value for locations that share a quota. Mark a location with `job_io: false` to exclude it from placement. The operator's policy decides which roots hold campaign data.
 
 Set `storage_bytes` on each new declaration that uses placement. Include the peak temporary upload, extracted bundle, task results, checkpoints, and logs. Acceptance checks available quota, headroom, and active reservations before recording the campaign. Read `spec.backend.remote_root` in the response to see the selected location. The selected root stays part of the accepted campaign across retries and configuration changes.
 
