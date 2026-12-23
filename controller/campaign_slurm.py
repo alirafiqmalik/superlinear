@@ -210,7 +210,10 @@ class SlurmAdapter:
                 extract = "\n".join([
                     "set -e; umask 077; " + check_root + locked + ready,
                     "HPC_STAGE_DIR=$(mktemp -d " + quote(cache_parent + "/.stage-" + manifest_sha + ".XXXXXX") + ")",
-                    "trap 'chmod -R u+w -- \"${HPC_STAGE_DIR}\" || true; rm -rf -- \"${HPC_STAGE_DIR}\"' EXIT",
+                    # NFS reports a directory as not empty for a moment after its files are gone. Try again,
+                    # and keep that noise out of the error, which must show why the staging failed.
+                    "trap 'chmod -R u+w -- \"${HPC_STAGE_DIR}\" || true; for HPC_TRY in 1 2 3 4 5; do"
+                    " rm -rf -- \"${HPC_STAGE_DIR}\" 2>/dev/null && break; sleep 1; done' EXIT",
                     "trap 'exit 129' HUP", "trap 'exit 130' INT", "trap 'exit 143' TERM",
                     'HPC_ARCHIVE="${HPC_STAGE_DIR}/bundle.tar.gz"', 'cat >"${HPC_ARCHIVE}"',
                     "printf '%s  %s\\n' " + sha_word + ' "${HPC_ARCHIVE}" | sha256sum -c -',

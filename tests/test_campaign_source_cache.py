@@ -194,3 +194,29 @@ exec /bin/rm "$@"
         assert not (Path(remote_root(access.settings, campaigns[0])) / "source").is_symlink()
     assert not list(remote.rglob(".nfs*"))
     assert not list(remote.rglob(".stage-*"))
+
+
+def test_failed_staging_reports_its_cause_when_nfs_cleanup_needs_a_second_try(bundles, tmp_path):
+    campaigns, remote = bundles
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    broken = tools / "tar"
+    broken.write_text("#!/bin/sh\necho 'the real cause' >&2\nexit 1\n")
+    # NFS reports a directory as not empty for a moment after its files are gone.
+    remove = tools / "rm"
+    remove.write_text(f"""#!/bin/sh
+if [ "$1" = -rf ] && ! [ -e {tmp_path}/tried ]; then
+    touch {tmp_path}/tried
+    echo "rm: cannot remove '$3': Directory not empty" >&2
+    exit 1
+fi
+exec /bin/rm "$@"
+""")
+    for tool in (broken, remove):
+        tool.chmod(0o755)
+    access = SlurmAdapter({"remote_root": str(remote)}, transport=LocalShell(path=[tools]))
+    with pytest.raises(RuntimeError, match="the real cause") as failure:
+        access.stage(campaigns[0])
+    assert "Directory not empty" not in str(failure.value)
+    assert (tmp_path / "tried").exists()
+    assert not list(remote.rglob(".stage-*"))
