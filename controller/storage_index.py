@@ -731,11 +731,12 @@ def poll_reclaim() -> dict | None:
             if not pool:
                 continue
             log = shlex.quote(f"{_index_dir(pool)}/reclaim-{reclaim_id}.log")
-            result = _transport(backend).run(f"grep -c '^removed ' {log}; tail -n 1 {log}", timeout=60)
+            # Read the end marker first: only then is the count final.
+            result = _transport(backend).run(f"tail -n 1 {log}; grep -c '^removed ' {log}", timeout=60)
             lines = result.stdout.split("\n")
-            if result.returncode not in (0, 1) or len(lines) < 2 or lines[1].strip() != "HPC_RECLAIM_DONE":
+            if result.returncode not in (0, 1) or len(lines) < 2 or lines[0].strip() != "HPC_RECLAIM_DONE":
                 continue
-            removed = int(lines[0]) if lines[0].strip().isdigit() else 0
+            removed = int(lines[1]) if lines[1].strip().isdigit() else 0
             with _db() as con:
                 con.execute("UPDATE reclaims SET status='finished', finished_at=?, removed=? WHERE id=?", (time.time(), removed, reclaim_id))
             events.record("storage-reclaim", f"removed {removed} unused source snapshots in pool {name}")

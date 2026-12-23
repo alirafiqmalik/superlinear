@@ -7,6 +7,7 @@ import fcntl
 import gzip
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -132,6 +133,29 @@ def test_reclaim_removes_only_unpinned_old_snapshots_under_the_lock(owned):
     done = _wait(storage.poll_reclaim)
     assert done["removed"] == 2
     assert {p.name for p in owned["cache"].iterdir() if p.name != "locks"} == {SHA[0], SHA[3]}
+
+
+def test_a_removal_that_ends_during_the_poll_is_counted(owned, tmp_path, monkeypatch):
+    """The count is final only when it is read after the end marker."""
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    slow = tools / "grep"
+    slow.write_text("""#!/bin/bash
+/usr/bin/env -i PATH=/usr/bin:/bin grep "$@"; code=$?
+[ "$1" = -c ] && for i in $(seq 100); do [ "$(tail -n 1 "$3")" = HPC_RECLAIM_DONE ] && break; sleep 0.1; done
+exit $code
+""")
+    slow.chmod(0o755)
+    monkeypatch.setattr(storage, "transport_factory", lambda: LocalShell(path=[tools]))
+    (owned["cache"] / "locks").mkdir()
+    with (owned["cache"] / "locks" / f"{SHA[1]}.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert storage.reclaim(apply=True)["count"] == 2
+        release = threading.Timer(0.5, fcntl.flock, (lock, fcntl.LOCK_UN))
+        release.start()
+        first = storage.poll_reclaim()  # the last snapshot goes away while this poll runs
+        release.join()
+    assert (first or _wait(storage.poll_reclaim))["removed"] == 2
 
 
 def test_zero_grace_reclaims_fresh_snapshots_without_waiting_for_the_filesystem_clock(owned):
