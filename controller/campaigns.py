@@ -28,7 +28,7 @@ from controller.campaign_slurm import SlurmAdapter
 from controller.cluster_access import clean_ssh_host, clean_ssh_identity
 
 DEFAULTS = {"ssh_host": "unity", "ssh_identity": "", "account": "", "remote_root": "", "storage_locations": [], "allowed_partitions": ["gpu", "gpu-preempt"],
-            "managed_storage": {}, "automatic_scratch": False, "scratch_idle_seconds": 0,
+            "managed_storage": {}, "automatic_scratch": False, "scratch_idle_seconds": 0, "asset_idle_seconds": 0, "automatic_reclaim": False,
             "cpu_partitions": ["cpu", "cpu-preempt"], "qos": "normal", "mail_user": "", "poll_seconds": 30, "catalog_max_age_seconds": 3600,
             "max_active_tasks": 32, "max_active_gpus": 32, "max_new_tasks_per_pass": 4, "admission_budget_seconds": 10, "allow_preemptible": True, "sample_gpu_metrics": True, "gpu_idle_limit_seconds": gpu_idle.DEFAULT_LIMIT_SECONDS, "retry_backoff_seconds": 60, "max_fetch_attempts": 5, "storage_index": {}}
 _thread = None
@@ -101,7 +101,8 @@ def _configure(changes):
         raise contract.CampaignError("unknown backend setting")
     value = {**settings(), **changes}
     _scratch_defaults(value)
-    contract._positive(value["scratch_idle_seconds"], "scratch_idle_seconds", 2**31 - 1, 0)
+    for key in ("scratch_idle_seconds", "asset_idle_seconds"):
+        contract._positive(value[key], key, 2**31 - 1, 0)
     value["ssh_host"] = clean_ssh_host(value["ssh_host"])
     value["ssh_identity"] = clean_ssh_identity(value["ssh_identity"])
     recipient = value["mail_user"]
@@ -128,7 +129,7 @@ def _configure(changes):
             raise contract.CampaignError(f"{key} must contain partition names")
     for key, minimum, maximum in (("poll_seconds", 15, 3600), ("catalog_max_age_seconds", 60, 86400), ("max_active_tasks", 1, 128), ("max_active_gpus", 1, 128), ("max_new_tasks_per_pass", 1, 128), ("admission_budget_seconds", 1, 300), ("retry_backoff_seconds", 1, 86400), ("max_fetch_attempts", 1, 100), ("gpu_idle_limit_seconds", 0, 86400)):
         contract._positive(value[key], key, maximum, minimum)
-    for key in ("allow_preemptible", "sample_gpu_metrics", "automatic_scratch"):
+    for key in ("allow_preemptible", "sample_gpu_metrics", "automatic_scratch", "automatic_reclaim"):
         if not isinstance(value[key], bool):
             raise contract.CampaignError(f"{key} must be boolean")
     scratch_lease.configure(value, settings())
@@ -222,7 +223,8 @@ def _accept(specification, bundle, request_hash):
             live = settings()
             backend = live.copy()
             automatic = backend.pop("automatic_scratch")
-            backend.pop("scratch_idle_seconds")
+            for key in ("scratch_idle_seconds", "asset_idle_seconds", "automatic_reclaim"):
+                backend.pop(key)
             locations = storage_placement.parse_locations(backend.pop("storage_locations"))
             managed = managed_storage.parse(backend.pop("managed_storage"))
             backend.pop("storage_index", None)  # operator storage accounting, not part of a campaign's frozen backend
@@ -246,16 +248,12 @@ def _accept(specification, bundle, request_hash):
                 for asset in local:
                     if asset["sha256"] in hits:
                         asset["cache_hit"] = True
-                from controller import result_archive
-                # Sample before measuring quota. A new import must read our reservation under this lock.
-                with result_archive._exclusive("asset-import.lock") as available:
-                    placement = managed_storage.select(
-                        managed, scratch_bytes, result_bytes, assets, store.storage_reservations(),
-                        store.active_assets(scratch["path"]), command,
-                        walltime_seconds=max(task["resources"]["walltime_seconds"] for task in specification["tasks"]),
-                    )
-                    if not available and placement["results"]["quota_pool"] == managed["pi"]["quota_pool"]:
-                        raise contract.Unavailable("PI storage is receiving managed assets")
+                from controller import asset_store
+                placement = managed_storage.select(
+                    managed, scratch_bytes, result_bytes, assets, asset_store.reservations(),
+                    store.active_assets(scratch["path"]), command,
+                    walltime_seconds=max(task["resources"]["walltime_seconds"] for task in specification["tasks"]),
+                )
                 placement["result_storage"] = destination
                 backend.update(remote_root=scratch["path"], quota_anchor=scratch["quota_anchor"],
                                quota_pool=scratch["quota_pool"], managed_storage=placement, assets=assets)
@@ -669,7 +667,7 @@ class Worker:
 
 
 def start():
-    from controller import result_archive
+    from controller import asset_store, result_archive
     global _worker, _thread
     if _thread and _thread.is_alive():
         return
@@ -686,6 +684,9 @@ def start():
                                   name="campaign-" + mode, daemon=True)
         thread.start()
         _transfers.append(thread)
+    thread = threading.Thread(target=asset_store.run, args=(_worker.stop,), name="campaign-assets", daemon=True)
+    thread.start()
+    _transfers.append(thread)
 
 
 def stop():

@@ -43,7 +43,7 @@ A name such as `tokenizer.json` is not a credential name. Do not put credentials
 - An asset is a regular file pinned by name, kind, size and SHA-256. The operator sets either a local `path` or `"source":"unity"` under `managed_storage.assets`. Supported kinds are `image`, `runtime`, `model` and `dataset`.
 - A local catalog path must be absolute, without `..`, and outside credential folders.
 - The project knows only the name and the expected digest. It never sends or reads the catalog path.
-- A directory is not an asset. Pack it as one archive file and extract it at run time into the per-attempt temporary directory. Include the extracted size in `storage_bytes`.
+- A directory is not an asset. Pack it as one file. For an operator entry with `"format":"squashfs"`, the job mounts the file as a read-only directory and extracts nothing. For any other archive, extract it at run time into the per-attempt temporary directory and include the extracted size in `storage_bytes`.
 
 ## 3. Digest checks before submission
 
@@ -87,7 +87,7 @@ A staging failure stops submission and appears as a campaign error beginning wit
 | `HPC_OUTPUT_DIR` | The output directory of the task. All attempts of the task use the same directory. |
 | `HPC_TASK_ID`, `HPC_ATTEMPT`, `HPC_CAMPAIGN_ID` | Identity of the attempt. |
 | `HPC_HARDWARE_PROFILE_ID` | `model_class`, or `cpu` for a CPU task. |
-| `HPC_ASSET_<NAME>` | Absolute path of the verified, read-only cache file of each declared asset. |
+| `HPC_ASSET_<NAME>` | Absolute path of the verified, read-only cache file of each declared asset. For a squashfs asset, the mounted directory `/hpc-assets/<NAME>`. |
 | `HOME`, `TMPDIR`, `APPTAINER_TMPDIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR` | Directories in the per-attempt runtime directory on scratch. |
 | `XDG_CACHE_HOME`, `UV_CACHE_DIR`, `APPTAINER_CACHEDIR`, `VLLM_CACHE_ROOT`, `TRITON_CACHE_DIR`, `HF_HOME`, `HF_HUB_CACHE`, `HF_DATASETS_CACHE`, `TORCH_HOME` | `cache/<tool>` in the per-attempt runtime directory. |
 | `{output_dir}` in `argv` | The same string as `HPC_OUTPUT_DIR`. |

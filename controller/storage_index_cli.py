@@ -47,6 +47,8 @@ def main(argv=None):
     home.add_argument("--home-buffer-percent", type=int, help="reserve a percentage instead of fixed bytes")
     policy.add_argument("--cache-grace-hours", type=int, dest="reclaim_grace_hours")
     policy.add_argument("--idle-seconds", type=int, dest="scratch_idle_seconds")
+    policy.add_argument("--asset-idle-days", type=int,
+                        help="move models, runtimes, images and datasets to Drive after this time without use")
     policy.add_argument("--retention-seconds", type=int, dest="result_retention_seconds")
     reclaim = sub.add_parser("reclaim")
     reclaim.add_argument("--apply", action="store_true", help="remove the listed snapshots")
@@ -70,6 +72,8 @@ def main(argv=None):
                 parser.error("policy applies to managed storage across pools")
             changes = {k: getattr(args, k) for k in ("reclaim_grace_hours", "scratch_idle_seconds",
                                                      "result_retention_seconds") if getattr(args, k) is not None}
+            if args.asset_idle_days is not None:
+                changes["asset_idle_seconds"] = args.asset_idle_days * 86400
             if args.home_buffer_gb is not None:
                 changes.update(home_headroom_bytes=args.home_buffer_gb * 10**9, home_buffer_percent=0)
             if args.home_buffer_percent is not None:

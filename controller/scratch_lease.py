@@ -160,7 +160,7 @@ def _inventory(settings, now, *, manual=False):
             record = records.get((attempt["task_id"], attempt["attempt"]))
             if attempt["state"] == lifecycle.REJECTED and not attempt["job_id"]:
                 continue
-            retry_ended = (attempt["state"] in lifecycle.SLURM_RETRYABLE
+            retry_ended = (attempt["state"] in lifecycle.SLURM_TERMINAL
                            and (attempt.get("observation") or {}).get("state") == attempt["state"])
             if not record or (attempt["state"] not in lifecycle.TERMINAL and not retry_ended):
                 return None, f"{identity} unresolved attempt or missing receipt"
@@ -194,7 +194,7 @@ def retired(scratch):
 
 
 def maintain(*, working=False):
-    from controller import campaigns, result_archive
+    from controller import asset_store, campaigns, result_archive
     if not campaigns.settings()["automatic_scratch"]:
         return
     with campaigns.lock():
@@ -236,9 +236,13 @@ def maintain(*, working=False):
             if reason:
                 state.pop("idle_since", None)
                 return hold(reason)
-            idle = settings["scratch_idle_seconds"]
-            if state["phase"] == "active" and idle and now < state.setdefault("idle_since", now) + idle:
-                return hold("idle grace")
+            # Near its expiry the lease cannot serve new work, so a delay would only block the next campaign.
+            if state["phase"] == "active" and now + scratch["margin_seconds"] + DAY < scratch["expires_at"]:
+                if asset_store.waiting(settings, set(inventory["assets"])):
+                    return hold("assets wait for their persistent copy")
+                idle = settings["scratch_idle_seconds"]
+                if idle and now < state.setdefault("idle_since", now) + idle:
+                    return hold("idle grace")
             with result_archive._exclusive("staging.lock") as staging, result_archive._exclusive("drive.lock") as drive, \
                     result_archive._exclusive("checkpoints.lock") as checkpoints, storage_index._lock:
                 if not (staging and drive and checkpoints) or storage_index.busy():

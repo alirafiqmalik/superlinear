@@ -1,5 +1,7 @@
 # Keep pinned campaign assets across scratch leases
 
+[ADR 0019](0019-home-first-assets-and-idle-retirement.md) replaces the PI-only placement and adds the end of an asset's life.
+
 This amends the source rule in [ADR 0016](0016-pinned-assets-and-retryable-refusals.md). The project still supplies the name and SHA-256. A pin can now identify a read-only file in the operator's persistent Unity storage. The local path remains available for existing installations.
 
 ## Decision

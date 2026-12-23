@@ -118,8 +118,12 @@ _Avoid_: disk report, du output
 
 **Managed asset**:
 A named, pinned regular file on Unity or the controller host (an image, runtime, model, or dataset) that a managed campaign declares by name and SHA-256.
-The controller binds persistent Unity files directly and stages controller-host files on scratch. Both bindings are read-only. A pin that differs from the catalog stops acceptance.
+It stays under the home root first and the PI root second, and moves to Drive after a time without use. Every binding is read-only. A pin that differs from the catalog stops acceptance.
 _Avoid_: dependency, mount, input folder
+
+**Retirement**:
+The move of a Managed asset from Unity to private Drive after no campaign used it for the asset idle time. The Drive copy is verified first. The next campaign that pins the asset restores it.
+_Avoid_: eviction, cleanup, expiry
 
 **Storage class**:
 What an owned item is for: `controller`, `runtime`, `model-cache`, `dataset`, or `scratch`. An item with no class is **unclaimed**.

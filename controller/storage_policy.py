@@ -16,6 +16,7 @@ def read(settings):
         "result_retention_seconds": managed["drive"]["retention_seconds"],
         "reclaim_grace_hours": storage_index.parse(settings["storage_index"])["reclaim_grace_hours"],
         "scratch_idle_seconds": settings["scratch_idle_seconds"],
+        "asset_idle_seconds": settings["asset_idle_seconds"],
         "poll_seconds": settings["poll_seconds"],
     }
 
@@ -45,6 +46,6 @@ def update(settings, changes):
         managed.setdefault("drive", {})["retention_seconds"] = changes["result_retention_seconds"]
     if "reclaim_grace_hours" in changes:
         index["reclaim_grace_hours"] = changes["reclaim_grace_hours"]
-    for key in ("scratch_idle_seconds", "poll_seconds"):
+    for key in ("scratch_idle_seconds", "asset_idle_seconds", "poll_seconds"):
         if key in changes:
             settings[key] = changes[key]

@@ -92,7 +92,39 @@ The Planner checks the declaration without probing or reserving Unity storage. A
 
 ## Keep inputs on Unity
 
-Use controller version 0.30.0 or later. Set `UNITY_HPC_DATA` to the running service's data directory. Check that the eligible `managed_storage.pi.path` is a dedicated, operator-owned directory on persistent storage and that compute nodes can read it. Check the PI quota in the Storage index.
+Models, runtimes, images and datasets stay on Unity between campaigns. The controller puts each one under the home root first, and under the PI root only when home has no room. [ADR 0019](adr/0019-home-first-assets-and-idle-retirement.md) gives the reasons.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Local: catalog entry with a path
+    [*] --> Persistent: --from-unity
+    Local --> Scratch: first campaign uploads it
+    Scratch --> Persistent: copied inside Unity after use
+    Local --> Persistent: asset_store --activate
+    Persistent --> Persistent: a campaign uses it, the timer restarts
+    Persistent --> Drive: no use for asset_idle_seconds, verified copy first
+    Drive --> Persistent: next campaign that pins it
+```
+
+`asset_idle_seconds` is the time without use before an asset moves to private Drive. Zero turns off both promotion and retirement. Set 15 days with
+
+```bash
+scripts/hpc-storage policy --asset-idle-days 15
+```
+
+Retirement needs the private rclone layout. If the Drive copy cannot be verified, the asset stays on Unity and `events.jsonl` gets an `asset-retired` line with the reason. An asset that an unfinished campaign names never retires.
+
+To pin a file that is already on Unity, name it and its kind. The bytes stay inside the cluster.
+
+```bash
+python3 -m controller.asset_store WEIGHTS --kind model --squashfs --from-unity /home/operator/build/weights.sqsh
+```
+
+Use `--squashfs` for a directory that you packed with `mksquashfs`. The job mounts that one file as a read-only directory, and `HPC_ASSET_WEIGHTS` names the directory. No job extracts it, so it needs no `storage_bytes`.
+
+### Move existing entries
+
+Use controller version 0.31.0 or later. Set `UNITY_HPC_DATA` to the running service's data directory. Check that the eligible home and PI paths are dedicated, operator-owned directories on persistent storage and that compute nodes can read them. Check both quotas in the Storage index.
 
 1. Keep the original catalog entries and source files until you have checked the new bindings. Publish just the selected pins from the controller checkout.
 
@@ -109,9 +141,9 @@ Use controller version 0.30.0 or later. Set `UNITY_HPC_DATA` to the running serv
 3. Submit a new campaign with the same pins and check its declared results. A resend of an accepted campaign preserves its original bindings. Keep local sources that any unfinished campaign, other catalog entry or separate project still needs.
 4. To roll back, restore the original entries and matching files before reverting the service. Keep the new controller until all campaigns with Unity bindings finish.
 
-The command checks quota and active reservations before writing. While it copies, new campaigns that need the same PI result pool receive 503. Uploads go to `<pi.path>/asset-cache/<sha256>` through a private temporary file. A retry reuses verified files and removes interrupted partials for that digest under its lock. The command creates no local migration tree and never deletes original files.
+The command checks quota and active reservations before writing. It reserves the bytes in the chosen quota pool while it copies. A verified copy in home, PI or scratch is copied inside Unity. Only a file that Unity does not have is uploaded. Files go to `<root>/asset-cache/<sha256>` through a private temporary file. A retry reuses verified files and removes interrupted partials for that digest under its lock. The command creates no local migration tree and never deletes controller-host files. After activation it removes the same digest from the other persistent root when no unfinished campaign uses it there.
 
-Activation replaces `path` with `"source":"unity"`. With a backup, the entry also records `backup.project_id` and `backup.file_id`. Backups use the project's `assets/<sha256>` in private Drive. A missing Unity file can be restored during a new acceptance. Recovery streams the pinned Drive file through the controller without retaining a local copy. A conflict or failed verification leaves existing data untouched. Correct the cause and resend the same declaration. If the original file has changed, investigate before moving it aside. The controller never overwrites a conflicting object.
+Activation replaces `path` with `"source":"unity"` and records `location` as `home` or `pi`. With a backup, the entry also records `backup.project_id` and `backup.file_id`. Backups use the project's `assets/<sha256>` in private Drive. A missing Unity file can be restored during a new acceptance. Recovery streams the pinned Drive file through the controller without retaining a local copy. A conflict or failed verification leaves existing data untouched. Correct the cause and resend the same declaration. If the original file has changed, investigate before moving it aside. The controller never overwrites a conflicting object.
 
 ## Edit storage limits and cleanup delays
 
@@ -132,7 +164,7 @@ scripts/hpc-storage policy --file storage-policy.json
 
 The file can contain a subset of the fields. Values are integers in the units named by each key. If both `home_headroom_bytes` and `home_buffer_percent` are positive, both checks apply. Set the unused one to zero. Changes to headroom also update the matching index pool. The controller validates the whole patch before saving it. This interface leaves paths, credentials, lease identity and project configuration outside the editable file. The file is an input to the command. Editing it alone leaves the service unchanged.
 
-`scratch_idle_seconds` controls how long the controller waits once obligations clear. `reclaim_grace_hours` controls source snapshot age. `result_retention_seconds` is fixed when a campaign is accepted. With all three at zero, automatic scratch release runs on the first safe Worker pass. `poll_seconds` controls the interval between passes. The advance margin for starting a job, `scratch_margin_seconds`, protects running work and adds no cleanup delay. Change scratch headroom and margin while the lease is idle. Explicit result reclamation still requires separate approval.
+`scratch_idle_seconds` controls how long the controller waits once obligations clear. `reclaim_grace_hours` controls source snapshot age. `result_retention_seconds` is fixed when a campaign is accepted. With all three at zero, automatic scratch release runs on the first safe Worker pass. `asset_idle_seconds` controls the [life of inputs on Unity](#keep-inputs-on-unity). Results and inputs have separate delays, so results can leave at once while inputs stay. `poll_seconds` controls the interval between passes. The advance margin for starting a job, `scratch_margin_seconds`, protects running work and adds no cleanup delay. Change scratch headroom and margin while the lease is idle. Explicit result reclamation still requires separate approval. To remove delivered results without a separate approval, set the backend flag `automatic_reclaim` to `true`. The controller then applies the same checks to each terminal campaign after its frozen retention time. A failed check keeps the Unity copy and records the reason in `result_archives`.
 
 ## Automatic scratch allocation and release
 

@@ -347,6 +347,8 @@ def run(stop, adapter_for, mode):
                         _protect_running(adapter_for)
             else:
                 process(adapter_for, upload=mode == "drive", due_only=True)
+                if mode == "drive":
+                    reclaim_verified(adapter_for)
         except Exception:
             events.record("result-archive-error", f"{mode} pass failed, retained data for retry", ok=False)
         stop.wait(30)
@@ -435,6 +437,25 @@ def reclaim(campaign, task_id, attempt, *, live, adapter, apply=False):
                 _remote(adapter, "remove", source, names, expected=_receipts(record))
             store.update_archive(record, "reclaimed")
     return {"directories": targets, "files": names, "applied": apply}
+
+
+def reclaim_verified(adapter_for):
+    """Remove the Unity copies of delivered results when the operator turned `automatic_reclaim` on.
+    Each attempt passes the same checks as an explicit reclamation."""
+    from controller import campaigns
+    from controller.campaign_lifecycle import CAMPAIGN_TERMINAL
+    live = campaigns.settings()
+    if not live["automatic_reclaim"]:
+        return
+    for record in store.archive_queue(("verified", "local_verified"), due_only=True):
+        campaign = store.read(record["campaign_id"])
+        retention = campaign["spec"]["backend"]["managed_storage"]["drive"]["retention_seconds"]
+        if campaign["state"] not in CAMPAIGN_TERMINAL or time.time() < record["updated"] + retention:
+            continue
+        try:
+            reclaim(campaign, record["task_id"], record["attempt"], live=live, adapter=adapter_for(campaign), apply=True)
+        except Exception as exc:
+            store.update_archive(record, record["state"], error=f"Unity copy retained: {exc}")
 
 
 def main():

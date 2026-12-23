@@ -71,10 +71,18 @@ def parse(raw):
         for entry in catalog.values():
             if not isinstance(entry, dict):
                 raise contract.CampaignError("managed_storage.assets must contain only pinned asset records")
-            if entry.keys() == {"kind", "path", "sha256", "size_bytes"}:
+            if entry.get("format", "squashfs") != "squashfs" or entry.get("format") and entry.get("kind") == "image":
+                raise contract.CampaignError("managed asset format must be squashfs, and an image has no format")
+            if entry.keys() - {"format"} == {"kind", "path", "sha256", "size_bytes"}:
                 continue
-            if entry.get("source") != "unity" or entry.keys() - {"backup"} != {"kind", "source", "sha256", "size_bytes"}:
+            optional = {"backup", "format", "location", "published_at", "retired_at"}
+            if entry.get("source") != "unity" or entry.keys() - optional != {"kind", "source", "sha256", "size_bytes"}:
                 raise contract.CampaignError("managed_storage.assets must contain only pinned asset records")
+            if entry.get("location", "pi") not in ("home", "pi"):
+                raise contract.CampaignError("a persistent asset location must be home or pi")
+            for key in ("published_at", "retired_at"):
+                if key in entry:
+                    contract._positive(entry[key], f"managed asset {key}", 2**53 - 1)
             if "backup" in entry:
                 from controller.drive_transfer_remote import DRIVE_ID
                 backup = entry["backup"]
@@ -83,7 +91,7 @@ def parse(raw):
                         or not DRIVE_ID.fullmatch(backup["file_id"])):
                     raise contract.CampaignError("invalid managed asset Drive backup")
                 _layout_project(backup)
-        managed_assets.resolve(catalog, {"assets": list(catalog)}, pi=value["pi"])
+        managed_assets.resolve(catalog, {"assets": list(catalog)}, config=value)
         value["assets"] = catalog
     return value
 
@@ -121,10 +129,13 @@ def declaration(config, spec, bundle_size):
     result_bytes = contract._positive(spec.get("result_bytes"), "result_bytes", 2**63 - 1)
     if config["drive"].get("rclone_remote") and spec.get("result_storage") != "local":
         _layout_project(spec)
-    assets = managed_assets.resolve(config.get("assets", {}), spec, pi=config["pi"])
+    assets = managed_assets.resolve(config.get("assets", {}), spec, config=config)
     managed_assets.require_pins(spec, assets)
-    if not config["pi"]["eligible"] and any("unity_root" in a for a in assets):
-        raise contract.Unavailable("Unity assets need an eligible persistent PI location")
+    closed = {config[role]["path"]: role for role in ("home", "pi") if not config[role]["eligible"]}
+    for asset in assets:
+        if asset.get("unity_root") in closed:
+            raise contract.Unavailable(f"managed asset {asset['name']} is in the {closed[asset['unity_root']]} "
+                                       "location, which is ineligible")
     managed_assets.require_sources(assets)
     return scratch_bytes, result_bytes, assets
 

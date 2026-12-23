@@ -432,6 +432,43 @@ def active_assets(scratch_path):
             for asset in json.loads(row["assets"] or "[]") if not asset.get("cache_hit")}
 
 
+def active_unity_assets():
+    """(root, digest) of each persistent file that an unfinished campaign has frozen."""
+    return {(asset["unity_root"], asset["sha256"]) for row in _storage_claims()
+            for asset in json.loads(row["assets"] or "[]") if "unity_root" in asset}
+
+
+def asset_uses(since):
+    """The asset digests of unfinished campaigns, and the last start time of each digest used since a time."""
+    states = tuple(sorted(lifecycle.CAMPAIGN_TERMINAL))
+    marks = ",".join("?" for _ in states)
+    limit = datetime.fromtimestamp(max(0, since), timezone.utc).isoformat()
+    active, last = set(), {}
+    with _read() as con:
+        for digest, state, used in con.execute(f"""
+            SELECT json_extract(asset.value,'$.sha256'), c.state,
+                   unixepoch(coalesce((SELECT max(a.created_at) FROM attempts a WHERE a.campaign_id=c.id), c.created_at))
+              FROM campaigns c, json_each(c.spec,'$.backend.assets') asset
+             WHERE c.state NOT IN ({marks}) OR c.created_at>=?
+                OR c.id IN (SELECT campaign_id FROM attempts WHERE created_at>=?)
+        """, (*states, limit, limit)):
+            last[digest] = max(last.get(digest, 0), used)
+            if state not in lifecycle.CAMPAIGN_TERMINAL:
+                active.add(digest)
+    return active, last
+
+
+def asset_project(digest):
+    """The project of the newest campaign that used an asset, or None."""
+    with _read() as con:
+        row = con.execute("""
+            SELECT json_extract(c.spec,'$.project_id') FROM campaigns c, json_each(c.spec,'$.backend.assets') asset
+             WHERE json_extract(asset.value,'$.sha256')=? AND json_extract(c.spec,'$.project_id') IS NOT NULL
+             ORDER BY c.created_at DESC LIMIT 1
+        """, (digest,)).fetchone()
+        return row[0] if row else None
+
+
 def storage_reservations():
     reserved, seen = Counter(), set()
     for row in _storage_claims():

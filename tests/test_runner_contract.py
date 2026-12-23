@@ -790,7 +790,9 @@ def test_publish_activate_recover_without_a_local_input(cluster, monkeypatch):
     assert pin_record["source"] == "unity" and "path" not in pin_record
     assert drive.content[pin_record["backup"]["file_id"]] == original
     local.unlink()
-    cached = cluster.root / "roots/pi/controller/asset-cache" / pin(cluster)
+    assert pin_record["location"] == "home"
+    assert not (cluster.root / "roots/pi/controller/asset-cache" / pin(cluster)).exists()
+    cached = cluster.root / "roots/home/controller/asset-cache" / pin(cluster)
     assert cached.read_bytes() == original
     cached.unlink()
     assert plan(req)[0] == 200
@@ -807,17 +809,17 @@ def test_publish_activate_recover_without_a_local_input(cluster, monkeypatch):
 
 def test_asset_cutover_refuses_low_quota_and_keeps_catalog(cluster):
     from controller import asset_store
-    cluster.quota["pi"] = (100, 80, 20)
+    cluster.quota["home"] = cluster.quota["pi"] = (100, 80, 20)
     with pytest.raises(ValueError, match="insufficient"):
         asset_store.publish([IMAGE], activate=True)
     assert campaigns.settings()["managed_storage"]["assets"] == cluster.catalog
     assert not store.storage_reservations()
 
 
-def test_publication_skips_even_the_cache_probe_for_ineligible_pi(cluster):
+def test_publication_skips_even_the_cache_probe_for_ineligible_locations(cluster):
     from controller import asset_store
     config = cluster.policy()
-    config["pi"]["eligible"] = False
+    config["home"]["eligible"] = config["pi"]["eligible"] = False
     cluster.configure(managed_storage=config)
     cluster.shell.commands.clear()
     with pytest.raises(ValueError, match="ineligible"):
@@ -842,26 +844,31 @@ def test_queued_job_rehashes_unity_pin_before_starting_container(cluster):
     assert not cluster.apptainer()
 
 
-def test_pi_import_does_not_hold_campaign_lock_or_spend_result_capacity(cluster, monkeypatch):
+def test_asset_copy_does_not_hold_campaign_lock_or_spend_result_capacity(cluster, monkeypatch):
     from controller import asset_store, managed_assets
     from concurrent.futures import ThreadPoolExecutor
 
     started, proceed = threading.Event(), threading.Event()
-    original = managed_assets.stage
+    original = managed_assets.publish
 
     def paused(*args, **kwargs):
         started.set()
         assert proceed.wait(timeout=10)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(managed_assets, "stage", paused)
+    monkeypatch.setattr(managed_assets, "publish", paused)
     with ThreadPoolExecutor(1) as pool:
         transfer = pool.submit(asset_store.publish, [IMAGE], activate=True)
         try:
             assert started.wait(timeout=5)
             assert submit(cluster.declaration("prepare"))[0] == 202
-            cluster.quota["home"] = (100, 80, 20)
-            assert submit(cluster.declaration("search"))[0] == 503
+            # The running copy keeps its 4096 bytes in home, so the next result reservation does not fit there.
+            search = cluster.declaration("search")
+            cluster.quota["home"] = (10_000_000, 0, 2 * search["result_bytes"] + 4095)
+            cluster.quota["pi"] = (100, 80, 20)
+            assert submit(search)[0] == 503
+            cluster.quota["home"] = (10_000_000, 0, 2 * search["result_bytes"] + 4096)
+            assert submit(search)[0] == 202
             cluster.catalog[IMAGE]["path"] = str(cluster.root / "new.img")
             cluster.configure()
         finally:
