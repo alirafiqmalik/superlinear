@@ -87,6 +87,38 @@ def _optional(resources, key, pattern, message):
     return value
 
 
+def _device(value, subject):
+    """Check one exact device: its Slurm type, and the name and memory that the job must attest."""
+    gpu_type, expected = value.get("gpu_type"), value.get("expected_gpu_name")
+    if not isinstance(gpu_type, str) or not TOKEN.fullmatch(gpu_type):
+        raise CampaignError(f"{subject} an exact resources.gpu_type")
+    if not isinstance(expected, str) or not expected.strip() or any(c in expected for c in "\0\n\r"):
+        raise CampaignError(f"{subject} expected_gpu_name for in-job attestation")
+    value["expected_gpu_memory_mb"] = _positive(value.get("expected_gpu_memory_mb"), "expected_gpu_memory_mb", 1048576)
+
+
+def _gpu_options(resources):
+    """The GPU models that one job accepts. Slurm gives the first free one, and the job attests which one it got.
+    `feature` is the node feature that selects the model, when the GPU type alone does not (two A100 sizes)."""
+    options = resources["gpu_options"]
+    fixed = {"gpu_type", "expected_gpu_name", "expected_gpu_memory_mb", "expected_gpu_uuid", "gpu_request_by_constraint"}
+    if fixed & resources.keys():
+        raise CampaignError("resources.gpu_options replaces gpu_type, the expected_gpu fields and gpu_request_by_constraint")
+    if not isinstance(options, list) or not 1 <= len(options) <= 32:
+        raise CampaignError("resources.gpu_options must list 1 to 32 GPU models")
+    for option in options:
+        if (not isinstance(option, dict)
+                or option.keys() - {"feature"} != {"gpu_type", "expected_gpu_name", "expected_gpu_memory_mb"}):
+            raise CampaignError("each GPU option needs gpu_type, expected_gpu_name and expected_gpu_memory_mb")
+        _device(option, "GPU options require")
+        option.setdefault("feature", option["gpu_type"])
+        if not isinstance(option["feature"], str) or not TOKEN.fullmatch(option["feature"]):
+            raise CampaignError("a GPU option feature must be one node feature")
+    if len({option["feature"] for option in options}) != len(options):
+        raise CampaignError("resources.gpu_options must not repeat a node feature")
+    return sorted(options, key=lambda option: option["feature"])
+
+
 def expand_nodes(expression):
     """Expand bounded Slurm nodelists without a controller-side shell call."""
     if not expression:
@@ -180,18 +212,16 @@ def validate(raw, *, check_storage=True):
         _optional(resources, "expected_gpu_uuid", TOKEN, "expected_gpu_uuid must be a device identifier")
         if resources["gpu_count"]:
             safe_id(task.get("model_class"), "model_class")
-            gpu_type = resources.get("gpu_type")
-            if not isinstance(gpu_type, str) or not TOKEN.fullmatch(gpu_type):
-                raise CampaignError("GPU tasks require an exact resources.gpu_type")
-            by_constraint = resources.get("gpu_request_by_constraint", False)
-            if not isinstance(by_constraint, bool):
-                raise CampaignError("gpu_request_by_constraint must be a boolean")
-            if by_constraint and gpu_type not in constraint.split("&"):
-                raise CampaignError("constraint GPU requests require the exact gpu_type feature")
-            expected = resources.get("expected_gpu_name")
-            if not isinstance(expected, str) or not expected.strip() or any(c in expected for c in "\0\n\r"):
-                raise CampaignError("GPU tasks require expected_gpu_name for in-job attestation")
-            resources["expected_gpu_memory_mb"] = _positive(resources.get("expected_gpu_memory_mb"), "expected_gpu_memory_mb", 1048576)
+            if "gpu_options" in resources:
+                resources["gpu_options"] = _gpu_options(resources)
+            else:
+                gpu_type = resources.get("gpu_type")
+                by_constraint = resources.get("gpu_request_by_constraint", False)
+                if not isinstance(by_constraint, bool):
+                    raise CampaignError("gpu_request_by_constraint must be a boolean")
+                _device(resources, "GPU tasks require")
+                if by_constraint and gpu_type not in constraint.split("&"):
+                    raise CampaignError("constraint GPU requests require the exact gpu_type feature")
             resources["gpu_memory_tolerance_mb"] = _positive(resources.get("gpu_memory_tolerance_mb", 1024), "gpu_memory_tolerance_mb", 2048, 0)
             fingerprint = hardware_class.fingerprint(resources)
             cls = task["model_class"]
@@ -211,7 +241,13 @@ def validate(raw, *, check_storage=True):
     except graphlib.CycleError:
         raise CampaignError("task dependencies contain a cycle") from None
     value["max_concurrent"] = _positive(value.get("max_concurrent", 4), "max_concurrent", 128)
-    value["max_attempts"] = _positive(value.get("max_attempts", 2), "max_attempts", 10)
+    pool = value.get("work_pool", False)
+    if not isinstance(pool, bool):
+        raise CampaignError("work_pool must be a boolean")
+    if pool and any(graph.values()):
+        raise CampaignError("work_pool tasks are interchangeable and cannot use depends_on")
+    # A pool task continues in a new attempt after a time limit or preemption, so it needs more of them.
+    value["max_attempts"] = _positive(value.get("max_attempts", 2), "max_attempts", 100 if pool else 10)
     return value
 
 

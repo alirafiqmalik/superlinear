@@ -555,12 +555,12 @@ def launch_environment(base, task, assets, root):
     return runtime, env
 
 
-def container_argv(argv, environment, assets, root, source, output, runtime, image, gpu):
+def container_argv(argv, environment, assets, root, source, output, runtime, image, gpu, writable=()):
     command = ["apptainer", "exec", "--containall", "--cleanenv", "--no-eval",
                "--no-mount", "home,cwd,hostfs,bind-paths", "--pwd", source]
     if gpu:
         command.append("--nv")
-    mounts = [(source, "ro"), (output, "rw"), (runtime, "rw")]
+    mounts = [(source, "ro"), (output, "rw"), (runtime, "rw"), *((shared, "rw") for shared in writable)]
     mounts.extend((asset_path, "ro") for asset_path in sorted(
         {path(root, asset) for asset in assets if asset.get("format") != "squashfs"}))
     for mount, mode in mounts:

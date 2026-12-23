@@ -727,11 +727,13 @@ def record_diagnostics(identity, task_id, diagnostics):
 def roll_up(identity):
     safe_id(identity, "campaign_id")
     with _write() as con:
-        row = con.execute("SELECT state FROM campaigns WHERE id=?", (identity,)).fetchone()
+        row = con.execute("SELECT state,json_extract(spec,'$.work_pool') FROM campaigns WHERE id=?", (identity,)).fetchone()
         if row is None:
             raise FileNotFoundError(f"unknown campaign: {identity}")
         states = [task[0] for task in con.execute("SELECT state FROM tasks WHERE campaign_id=? ORDER BY rowid", (identity,))]
-        state = lifecycle.campaign_state(row[0], states)
+        state = lifecycle.campaign_state(row[0], states, pool=bool(row[1]))
+        if row[1] and row[0] != lifecycle.CANCELLING and lifecycle.pool_finished(states):
+            state = lifecycle.CANCELLING  # the Worker cancels the tasks that no longer have work
         if state is not None:
             con.execute("UPDATE campaigns SET state=? WHERE id=?", (state, identity))
             _event(con, identity, None, state)

@@ -125,6 +125,14 @@ _Avoid_: dependency, mount, input folder
 The move of a Managed asset from Unity to private Drive after no campaign used it for the asset idle time. The Drive copy is verified first. The next campaign that pins the asset restores it.
 _Avoid_: eviction, cleanup, expiry
 
+**Work pool**:
+A campaign whose tasks are interchangeable workers for one project-owned list of work in a shared directory. The first completed task completes the campaign.
+_Avoid_: job array, queue, shards
+
+**GPU options**:
+The list of exact GPU models that one task accepts. Slurm gives one of them, and the Attestation records which.
+_Avoid_: GPU fallback, any GPU
+
 **Storage class**:
 What an owned item is for: `controller`, `runtime`, `model-cache`, `dataset`, or `scratch`. An item with no class is **unclaimed**.
 The class decides the item's lifetime and who may remove it.

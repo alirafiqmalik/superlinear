@@ -61,6 +61,17 @@ def historical_profile(partition, gpu_type, profiles=None):
     return value
 
 
+def gpu_types(resources):
+    """The Slurm GPU types that a task accepts: its gpu_options, else its one gpu_type."""
+    return list(dict.fromkeys(option["gpu_type"] for option in resources.get("gpu_options", []))) or [resources.get("gpu_type")]
+
+
+def _shortest_wait(name, types, profiles):
+    """The history of the accepted GPU type with the shortest median wait in one partition."""
+    found = [historical_profile(name, gpu_type, profiles) for gpu_type in types]
+    return min(found, key=lambda p: (p["wait_p50_seconds"] is None, p["wait_p50_seconds"] or 0))
+
+
 UNREAD = object()  # "read the stored Catalog"; a loaded document can itself be null
 
 
@@ -92,6 +103,7 @@ def select(resources, settings, observed=UNREAD, *, now=None, partition_nodes=No
     qos = observed.get("qos", {}).get(qos_name, {})
     account = settings.get("account", "")
     required = set(filter(None, resources.get("constraint", "").split("&")))
+    types, options = gpu_types(resources), resources.get("gpu_options")
     proposed = []
     age = catalog.age(observed, now)
     warnings = []
@@ -138,7 +150,7 @@ def select(resources, settings, observed=UNREAD, *, now=None, partition_nodes=No
         for bound in (entry.get("max_walltime_seconds"), qos.get("max_walltime_seconds"), association.get("max_walltime_seconds")):
             if bound is not None and resources["walltime_seconds"] > bound:
                 reasons.append("requested walltime exceeds partition/account/QOS ceiling")
-        fits = []
+        fits, mixed = [], False
         for node in partition_nodes.get(name, []):
             if not required <= set(node.get("features", [])):
                 continue
@@ -146,14 +158,23 @@ def select(resources, settings, observed=UNREAD, *, now=None, partition_nodes=No
                 continue
             if node.get("cpus", 0) < resources["cpus"] or node.get("memory_mb", 0) < resources["memory_mb"]:
                 continue
-            if resources.get("gpu_count") and node.get("gpus", {}).get(resources.get("gpu_type"), 0) < resources["gpu_count"]:
+            gpus = node.get("gpus", {})
+            if options:
+                # The job names the models as node features, because one Slurm GPU request holds only one type.
+                offered = {option["gpu_type"] for option in options if option["feature"] in node.get("features", [])}
+                if all(gpus.get(gpu_type, 0) < resources["gpu_count"] for gpu_type in offered):
+                    continue
+                mixed = mixed or bool(gpus.keys() - offered)
+            elif resources.get("gpu_count") and gpus.get(resources.get("gpu_type"), 0) < resources["gpu_count"]:
                 continue
             fits.append(node["name"])
+        if mixed:
+            reasons.append("a node has accepted and other GPU models together, so Slurm could give the wrong one")
         if not fits:
             reasons.append("no verified node fits the exact features, GPU type/count, CPU, and memory request")
         if entry.get("preempt_mode", "OFF") != "OFF" and not settings.get("allow_preemptible", True):
             reasons.append("preemptible partitions disabled by controller policy")
-        profile = historical_profile(name, resources.get("gpu_type"), profiles)
+        profile = _shortest_wait(name, types, profiles)
         proposed.append({"partition": name, "eligible": not reasons, "reasons": list(dict.fromkeys(reasons)), "matching_nodes": fits,
                          "history": profile, "preempt_mode": entry.get("preempt_mode"), "priority_tier": entry.get("priority_tier"),
                          "freshness_seconds": age, "estimated_queue_seconds": profile["wait_p50_seconds"]})

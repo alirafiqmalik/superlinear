@@ -11,6 +11,40 @@ contain the exact `gpu_type` feature. Slurm receives an untyped GPU count plus
 that constraint; catalog matching, hardware locks, and device attestation still
 use the declared exact type, name, and memory. Other GPU requests retain typed GRES.
 
+### Accept several GPU models
+
+Use `gpu_options` when the task gives a valid result on more than one GPU model. Slurm then starts the job on the first listed model that is free.
+
+```json
+"resources": {
+  "gpu_count": 1,
+  "gpu_options": [
+    {"gpu_type": "l40s", "expected_gpu_name": "NVIDIA L40S", "expected_gpu_memory_mb": 46068},
+    {"gpu_type": "a100", "feature": "a100-80g", "expected_gpu_name": "NVIDIA A100-SXM4-80GB", "expected_gpu_memory_mb": 81920}
+  ],
+  "cpus": 8, "memory_mb": 65536, "walltime_seconds": 14400,
+  "partitions": ["gpu", "gpu-preempt", "gpu-highvram", "gpu-preempt-highvram"]
+}
+```
+
+* `gpu_options` replaces `gpu_type`, `gpu_request_by_constraint` and the `expected_gpu` fields. List 1 to 32 models.
+* `feature` is the node feature that selects the model. It defaults to `gpu_type`. Set it when one type covers different devices, such as two A100 memory sizes.
+* All GPUs of one job are the same model. The job checks this, and the attestation file records which model it got.
+* Include each partition that holds a listed model. The planner reports a partition as ineligible when one of its nodes has a listed and an unlisted model together.
+* The model class covers the complete list. Record the attested model with each result, and keep paired comparisons on one device.
+
+### Share one work list between jobs
+
+Set `"work_pool": true` on the campaign when its tasks are interchangeable workers for one list. Each task gets the same writable directory in `HPC_POOL_DIR`. The project keeps its list, claims and finished blocks there, and must make each block safe to run twice.
+
+| Task outcome | Controller action |
+|---|---|
+| Exit 0 with the declared outputs | The campaign completes. Other tasks are cancelled. |
+| Exit 75, time limit, preemption or node failure | A new attempt starts, up to `max_attempts`. |
+| Any other exit | The task fails. Other tasks go on. |
+
+A pool cannot use `depends_on`. `max_attempts` can be up to 100. Mix one large job with a short time limit and several small jobs: whichever starts first takes work, and a job that waits in the queue holds nothing back. [ADR 0020](adr/0020-gpu-options-and-work-pools.md) gives the design.
+
 ## Start and configure
 
 Start the controller from this checkout:

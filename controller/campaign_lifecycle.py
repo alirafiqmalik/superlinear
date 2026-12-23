@@ -35,6 +35,7 @@ SLURM_TERMINAL = frozenset({"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "NODE
                             "BOOT_FAIL", "OUT_OF_MEMORY", "DEADLINE", "REVOKED"})
 SLURM_RETRYABLE = frozenset({"NODE_FAIL", "PREEMPTED", "BOOT_FAIL"})
 SLURM_RUNNING = frozenset({"RUNNING", "COMPLETING"})
+POOL_CONTINUE = "75:0"  # EX_TEMPFAIL: a work pool task stopped in good order and work remains
 
 # Effects the worker performs for a Decision.
 CANCEL_JOB = "cancel_job"  # cancel the Slurm job, then record the step
@@ -91,9 +92,16 @@ def submitted(receipt):
     return Step(state, {"job_id": receipt.get("job_id"), "error": receipt.get("error")})
 
 
-def observed(task, observation, *, cancelling, max_attempts, now):
+def _retryable(observation, pool):
+    """Infrastructure ended the job. A work pool task also continues after its time limit, or when it asks to."""
+    state = observation["state"]
+    return state in SLURM_RETRYABLE or pool and (
+        state == "TIMEOUT" or state == "FAILED" and observation.get("exit_code") == POOL_CONTINUE)
+
+
+def observed(task, observation, *, cancelling, max_attempts, now, pool=False):
     """One scheduler observation, or None, for an active task that has a job name.
-    task is the record from before this pass."""
+    task is the record from before this pass. pool marks a task of a work pool."""
     if not observation:
         if task["state"] == SUBMITTING:
             return Decision(Step(UNCERTAIN, {"error": INTERRUPTED}), None)
@@ -107,19 +115,23 @@ def observed(task, observation, *, cancelling, max_attempts, now):
     if state not in SLURM_TERMINAL:
         return Decision(Step(RUNNING if state in SLURM_RUNNING else ACCEPTED, {**job, "error": None}), None)
     fetching = Step(FETCHING, job)
-    if _ends_in_cancellation(observation, cancelling) or (state in SLURM_RETRYABLE and task["attempt"] < max_attempts):
+    if _ends_in_cancellation(observation, cancelling) or (_retryable(observation, pool) and task["attempt"] < max_attempts):
         return Decision(fetching, SALVAGE)
     if task["state"] == FETCHING and task["eligible_at"] > now:
         return Decision(fetching, HOLD)
     return Decision(fetching, RETRIEVE)
 
 
-def salvaged(task, observation, *, cancelling, retry_backoff_seconds, now, failure_reason=None):
+def salvaged(task, observation, *, cancelling, retry_backoff_seconds, now, failure_reason=None, pool=False):
     """After best-effort evidence collection: cancellation, idle failure, or a bounded retry."""
     if failure_reason and not cancelling:
         return Step(FAILED, {"observation": observation, "error": failure_reason})
     if _ends_in_cancellation(observation, cancelling):
         return Step(CANCELLED, {"observation": observation})
+    if pool:
+        # Each attempt keeps the finished blocks, so a repeated stop is normal and needs no longer delay.
+        return Step(WAITING, {"eligible_at": now + retry_backoff_seconds, "observation": observation,
+                              "error": f"work pool task stopped: {observation['state']}; it continues in a new attempt"})
     return Step(WAITING, {"eligible_at": now + _retry_delay(retry_backoff_seconds, task["attempt"]),
                           "observation": observation,
                           "error": f"infrastructure failure: {observation['state']}; bounded retry scheduled"})
@@ -164,11 +176,18 @@ def cancel_request(task):
     return Step(CANCELLED, {}) if task["state"] == WAITING else None
 
 
-def campaign_state(current, task_states):
-    """The campaign state its task states imply, or None when it does not change."""
+def pool_finished(task_states):
+    """The first completed task of a work pool proves that no work remains, while others are not finished."""
+    states = set(task_states)
+    return COMPLETED in states and not states <= TERMINAL
+
+
+def campaign_state(current, task_states, *, pool=False):
+    """The campaign state its task states imply, or None when it does not change.
+    A work pool is complete when one of its tasks is."""
     states = set(task_states)
     if states <= TERMINAL:
-        state = COMPLETED if states == {COMPLETED} else CANCELLED if states <= {COMPLETED, CANCELLED} else FAILED
+        state = COMPLETED if states == {COMPLETED} or pool and COMPLETED in states else CANCELLED if states <= {COMPLETED, CANCELLED} else FAILED
     else:
         state = CANCELLING if current == CANCELLING else RUNNING
     return None if state == current else state
@@ -183,6 +202,8 @@ def attempt_outcome(task_state, observation):
     """An attempt records its task's state. The infrastructure failure that sent the task back
     to waiting stays on the finished attempt, also when the task is then cancelled or blocked."""
     scheduler_state = (observation or {}).get("state")
+    if task_state == WAITING and scheduler_state in SLURM_TERMINAL:
+        return scheduler_state
     if task_state in (WAITING, CANCELLED, BLOCKED) and scheduler_state in SLURM_RETRYABLE:
         return scheduler_state
     return task_state

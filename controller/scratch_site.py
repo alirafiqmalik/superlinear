@@ -81,7 +81,8 @@ def check_contents(root, inventory):
                                 str(root / "source-cache" / inventory["campaigns"][child.name] / "source"),
                                 "unknown source link")
                     else:
-                        require(entry.name in ("jobs", "logs", "receipts", "outputs", "runtime"), "unknown campaign data")
+                        require(entry.name in ("jobs", "logs", "receipts", "outputs", "runtime", "pool"),
+                                "unknown campaign data")
                         owned(entry)
                         if entry.name == "outputs":
                             check_outputs(entry, inventory["outputs"][child.name])
@@ -98,7 +99,7 @@ def check_contents(root, inventory):
                                         owned(part)
                                         require(part.name in ("cache", "home", "tmp", "config", "data", "state",
                                                               "xdg-runtime"), "unknown runtime data")
-                        else:
+                        elif entry.name != "pool":  # a work pool is disposable, its answers are declared outputs
                             suffixes = {"jobs": [".sh"], "logs": [".out", ".err"], "receipts": ["", ".lock"]}
                             allowed_files = {job + suffix for job in inventory["jobs"][child.name]
                                              for suffix in suffixes[entry.name]}

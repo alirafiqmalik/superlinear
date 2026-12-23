@@ -38,6 +38,19 @@ def count_matches(request, devices):
     return len(devices) == request['gpu_count']
 
 
+def accepted(request, gpus):
+    """The request for the exact GPU model of this job. A request with gpu_options accepts several
+    models, but all devices of one job must be the same one: the model of the first device."""
+    options = request.get('gpu_options')
+    if not options:
+        return request
+    name = gpus[0]['name'] if gpus else None
+    memory = gpus[0]['memory_mb'] if gpus else 0
+    named = [option for option in options if option['expected_gpu_name'] == name] or options
+    nearest = min(named, key=lambda option: abs(option['expected_gpu_memory_mb'] - memory))
+    return dict(request, **nearest)
+
+
 def device_mismatch(request, gpu):
     """The first field in which one attested device differs from the declared
     Hardware class: 'name', 'memory', or 'uuid'. None when it matches.
@@ -56,6 +69,7 @@ def devices_mismatch(request, gpus):
     otherwise 'count', or the first device's mismatch."""
     if not count_matches(request, gpus):
         return 'count'
+    request = accepted(request, gpus)
     for gpu in gpus:
         reason = device_mismatch(request, gpu)
         if reason:
@@ -127,8 +141,10 @@ def verify(request, environ, gpus, query=None):
         rows = assigned(rows, environ)
     if not count_matches(request, rows):
         raise ValueError('visible GPU count differs from declared GPU count')
-    for x in rows:
-        gpu = {'uuid': x[1].strip(), 'name': x[2].strip(), 'memory_mb': int(float(x[3])), 'driver_version': x[4].strip()}
+    devices = [{'uuid': x[1].strip(), 'name': x[2].strip(), 'memory_mb': int(float(x[3])), 'driver_version': x[4].strip()}
+               for x in rows]
+    request = accepted(request, devices)
+    for gpu in devices:
         reason = device_mismatch(request, gpu)
         if reason == 'name':
             raise ValueError('GPU model mismatch: ' + gpu['name'])

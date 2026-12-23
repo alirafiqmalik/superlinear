@@ -44,7 +44,7 @@ The model covers these code paths. If your diff changes one of them, or changes 
 | `Submit` | `SlurmAdapter.submit` in `controller/campaign_slurm.py`, `lifecycle.uncertain_receipt` |
 | `RecordSubmission`, `RecordSubmissionFails` | `lifecycle.submitted`, `store.record_submission`, `active[placement["qos"]].update(requested)`, and `active = _active_totals()` after an admission exception in `campaigns.tick` |
 | `AdmitEnd`, `PassEnd` | `store.roll_up` after a campaign's admission; the end of `tick` |
-| `CancelBegin`, `CancelEnd` | `campaigns.cancel`: `lifecycle.cancel_campaign`, `store.record_cancel_request`, `adapter.cancel`, `lifecycle.cancel_request` |
+| `CancelBegin`, `CancelEnd` | `campaigns.cancel`: `lifecycle.cancel_campaign`, `store.record_cancel_request`, `adapter.cancel`, `lifecycle.cancel_request`. A finished work pool takes the same path: `store.roll_up` sets the campaign to `cancelling` when `lifecycle.pool_finished` holds |
 | `Crash` | the controller process ends; `campaigns.db` and Slurm stay |
 | `QosRule`, `AccountRule` (`MCCampaignWorker.cfg`) | `"own-default"` and `"all-active"`: which active tasks admission counts against a QOS job limit and against the account job limits |
 

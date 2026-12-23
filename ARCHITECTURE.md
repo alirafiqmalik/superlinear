@@ -45,6 +45,7 @@ The journal refuses a task state that the lifecycle does not name.
 Task states: `waiting`; the active states `submitting`, `uncertain`, `accepted`, `running`, `fetching`, `cancelling`; and the terminal states `completed`, `failed`, `rejected`, `cancelled`, `blocked`.
 Campaign states: `accepted`, `running`, `cancelling`, and the terminal states `completed`, `failed`, `cancelled`.
 An attempt records its task's state.
+A campaign with `work_pool` completes when one task completes: the journal sets it to `cancelling`, and the Worker cancels the tasks that have no work left. A pool task also returns to `waiting` after `TIMEOUT` and after exit code 75 ([ADR 0020](docs/adr/0020-gpu-options-and-work-pools.md)).
 When `NODE_FAIL`, `PREEMPTED`, or `BOOT_FAIL` sends a task back to `waiting`, the finished attempt keeps that scheduler state, also if the task is then cancelled or blocked.
 
 ## Worker pass

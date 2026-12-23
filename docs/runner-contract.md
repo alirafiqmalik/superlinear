@@ -16,14 +16,15 @@ This page is the contract between a project runner and the controller in [manage
 | `result_bytes` | Integer, more than 0. The sum of all retained attempt copies (outputs and checkpoints). |
 | `assets` | Optional list of unique asset names, pattern `[A-Z][A-Z0-9_]{0,63}`. Each name must exist in the operator catalog. |
 | `asset_sha256` | Required when `assets` is not empty: a map `{"NAME": "<64 lowercase hex digits>"}` with exactly one key for each name in `assets`. |
-| `max_concurrent`, `max_attempts` | Optional. Defaults 4 and 2. Maximum 128 and 10. |
+| `max_concurrent`, `max_attempts` | Optional. Defaults 4 and 2. Maximum 128 and 10. With `work_pool`, the maximum for `max_attempts` is 100. |
+| `work_pool` | Optional boolean. The tasks are interchangeable and share `HPC_POOL_DIR` ([work pools](backend-campaigns.md#share-one-work-list-between-jobs)). |
 | `tasks[].task_id` | Unique, same pattern as `campaign_id`. |
 | `tasks[].argv` | Nonempty list of strings. The controller replaces `{output_dir}` and `{task_id}` before launch. |
 | `tasks[].env` | Optional map of string values. The values are literal: the controller quotes them and does not expand variables in them. Names `HPC_*` are always rejected. The controller-owned names of section 4.3 are also rejected. |
 | `tasks[].outputs` | Required, nonempty list of relative file paths (section 5). |
 | `tasks[].checkpoints` | Optional list of relative file paths. |
 | `tasks[].container` | Optional. It must name a declared asset of kind `image`. |
-| `tasks[].resources` | `gpu_count` 0 for CPU. `cpus`, `memory_mb`, `walltime_seconds`, `partitions` and `qos` as in the [campaign contract](backend-campaigns.md#declare-a-campaign). |
+| `tasks[].resources` | `gpu_count` 0 for CPU. `gpu_options` [accepts several GPU models](backend-campaigns.md#accept-several-gpu-models). `cpus`, `memory_mb`, `walltime_seconds`, `partitions` and `qos` as in the [campaign contract](backend-campaigns.md#declare-a-campaign). |
 | `tasks[].depends_on` | Orders tasks in one campaign. It gives no access to the outputs of another task. To use the outputs of one campaign in a later campaign, retrieve and verify them, then copy them into the bundle of the later campaign. |
 
 The controller accepts unknown top-level keys and stores them with the declaration. They change the request identity (section 7).
@@ -88,6 +89,7 @@ A staging failure stops submission and appears as a campaign error beginning wit
 | `HPC_TASK_ID`, `HPC_ATTEMPT`, `HPC_CAMPAIGN_ID` | Identity of the attempt. |
 | `HPC_HARDWARE_PROFILE_ID` | `model_class`, or `cpu` for a CPU task. |
 | `HPC_ASSET_<NAME>` | Absolute path of the verified, read-only cache file of each declared asset. For a squashfs asset, the mounted directory `/hpc-assets/<NAME>`. |
+| `HPC_POOL_DIR` | With `work_pool`, one writable directory that all tasks and attempts of the campaign share. |
 | `HOME`, `TMPDIR`, `APPTAINER_TMPDIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR` | Directories in the per-attempt runtime directory on scratch. |
 | `XDG_CACHE_HOME`, `UV_CACHE_DIR`, `APPTAINER_CACHEDIR`, `VLLM_CACHE_ROOT`, `TRITON_CACHE_DIR`, `HF_HOME`, `HF_HUB_CACHE`, `HF_DATASETS_CACHE`, `TORCH_HOME` | `cache/<tool>` in the per-attempt runtime directory. |
 | `{output_dir}` in `argv` | The same string as `HPC_OUTPUT_DIR`. |

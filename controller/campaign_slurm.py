@@ -61,9 +61,13 @@ def script(settings, campaign, task, placement):
         # Some Unity devices appear in GRES but are absent from the submit
         # plugin's typed-name allowlist. The validated exact feature, catalog
         # GPU type, and in-job device attestation retain the hardware lock.
-        typed = "" if resources.get("gpu_request_by_constraint") else f"{resources['gpu_type']}:"
+        options = resources.get("gpu_options")
+        typed = "" if options or resources.get("gpu_request_by_constraint") else f"{resources['gpu_type']}:"
         headers["gres"] = f"gpu:{typed}{resources['gpu_count']}"
     headers.update({key: resources[key] for key in ("constraint", "nodelist") if resources.get(key)})
+    if resources["gpu_count"] and options:
+        models = "(" + "|".join(option["feature"] for option in options) + ")"
+        headers["constraint"] = "&".join(filter(None, [resources.get("constraint"), models]))
     backend = campaign.get("spec", {}).get("backend", {})
     guard = managed_storage.job_guard(backend, ((walltime + 59) // 60) * 60)
     managed = bool(guard)
@@ -75,6 +79,10 @@ def script(settings, campaign, task, placement):
     env = {**({} if managed else spec["env"]), "HPC_TASK_ID": task["task_id"], "HPC_OUTPUT_DIR": output, "HPC_ATTEMPT": str(task["attempt"]),
            "HPC_CAMPAIGN_ID": campaign["id"], "HPC_HARDWARE_PROFILE_ID": spec.get("model_class", "cpu"),
            "HPC_EXPECT_GPU_NAME": resources.get("expected_gpu_name", ""), "HPC_EXPECT_GPU_MEMORY_MB": str(resources.get("expected_gpu_memory_mb", ""))}
+    pool = base + "/pool" if campaign.get("spec", {}).get("work_pool") else None
+    if pool:
+        env["HPC_POOL_DIR"] = pool
+        lines.append(shlex.join(["mkdir", "-p", "--", pool]))
     if managed:
         assets = backend.get("assets", [])
         lines.extend(managed_assets.job_checks(assets))
@@ -107,7 +115,7 @@ def script(settings, campaign, task, placement):
             lines.append('if [[ -v CUDA_VISIBLE_DEVICES ]]; then export APPTAINERENV_CUDA_VISIBLE_DEVICES="$CUDA_VISIBLE_DEVICES"; fi')
             argv = managed_assets.container_argv(
                 argv, {**spec["env"], **env}, assets, settings["remote_root"],
-                base + "/source", output, runtime, spec["container"], resources["gpu_count"],
+                base + "/source", output, runtime, spec["container"], resources["gpu_count"], [pool] if pool else (),
             )
         elif spec["env"]:
             argv = ["env", "--", *(f"{key}={value}" for key, value in spec["env"].items()), *argv]

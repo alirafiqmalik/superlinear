@@ -339,7 +339,7 @@ def _collect(campaign, task, adapter, successful, archive=None):
     problem = hardware_class.attestation_problem(spec["resources"], task["task_id"], task["attempt"], hardware)
     if problem:
         raise contract.Conflict(problem)
-    if spec["resources"]["gpu_count"]:
+    if spec["resources"]["gpu_count"] and "gpu_options" not in spec["resources"]:
         store.bind_observed(spec["model_class"], hardware_class.observed(hardware["gpus"]))
     names = spec["outputs"]
     if archive:
@@ -398,6 +398,7 @@ def _resolved(campaign, step):
 def _reconcile(campaign, adapter, clock):
     backend = campaign["spec"]["backend"]
     cancelling = campaign["state"] == lifecycle.CANCELLING
+    pool = bool(campaign["spec"].get("work_pool"))
     active = [t for t in campaign["tasks"] if t["state"] in lifecycle.ACTIVE and t.get("job_name")]
     if active:
         # Once Slurm has ended a managed attempt, archive retries must outlive sacct history.
@@ -411,7 +412,7 @@ def _reconcile(campaign, adapter, clock):
             if raw:
                 task["job_id"] = raw["job_id"]
             decision = lifecycle.observed(task, raw, cancelling=cancelling,
-                                          max_attempts=campaign["spec"]["max_attempts"], now=clock.wall())
+                                          max_attempts=campaign["spec"]["max_attempts"], now=clock.wall(), pool=pool)
             if decision.effect == lifecycle.CANCEL_JOB:
                 adapter.cancel([task["job_id"]])
             if decision.step:
@@ -435,7 +436,7 @@ def _reconcile(campaign, adapter, clock):
                     pass
                 idle = any(receipt["path"] == gpu_idle.evidence(task["attempt"]) for receipt in diagnostics)
                 step = lifecycle.salvaged(task, observation, cancelling=cancelling, failure_reason=gpu_idle.REASON if idle else None,
-                                          retry_backoff_seconds=backend["retry_backoff_seconds"], now=clock.wall())
+                                          retry_backoff_seconds=backend["retry_backoff_seconds"], now=clock.wall(), pool=pool)
             else:
                 try:
                     _collect(campaign, task, adapter, lifecycle.scheduler_succeeded(observation), archive)
