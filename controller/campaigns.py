@@ -537,6 +537,8 @@ def tick(identity=None, adapter=None, clock=None):
                     requested = _demand(task["spec"]["resources"])
                     if overall["gres/gpu"] + requested["gres/gpu"] > controller_limits["max_active_gpus"]:
                         continue
+                    # A slow placement read must not defer the task it places, or every pass repeats that read.
+                    over_budget = clock.monotonic() - admission_started >= controller_limits["admission_budget_seconds"]
                     try:
                         if observed is planner.UNREAD:
                             observed = catalog.load()
@@ -556,8 +558,7 @@ def tick(identity=None, adapter=None, clock=None):
                     if (exceeds(placement["qos_limits"], ("max_submit_jobs", "max_jobs"), "max_tres_per_user", active[placement["qos"]])
                             or exceeds(placement["account_limits"], ("max_submit_jobs", "max_jobs", "grp_submit_jobs", "grp_jobs"), "grp_tres", overall)):
                         continue
-                    if (admission_attempts >= controller_limits["max_new_tasks_per_pass"]
-                            or clock.monotonic() - admission_started >= controller_limits["admission_budget_seconds"]):
+                    if admission_attempts >= controller_limits["max_new_tasks_per_pass"] or over_budget:
                         deferred_eligible = True
                         break
                     if not campaign["staged"]:

@@ -37,8 +37,9 @@ def test_rollup_output_matches_the_archive_written_before_the_module(tmp_data_di
         archive_golden.write_legacy_archive(db)
         rollup_at(NOW["legacy"])
         expected = GOLDEN["legacy"]
+    history = ["index", "task_run_history", "task_run", telemetry_archive.HISTORY_INDEX.replace("IF NOT EXISTS ", "")]
     expected = {
-        "schema": [row for row in expected["schema"] if row[2] != "task_profile"],
+        "schema": sorted([row for row in expected["schema"] if row[2] != "task_profile"] + [history], key=lambda row: row[:2]),
         "tables": {name: rows for name, rows in expected["tables"].items() if name != "task_profile"},
     }
     assert canonical(dump(db)) == canonical(expected)
@@ -62,6 +63,34 @@ def test_ensure_writes_nothing_on_a_current_archive(tmp_path):
     allowed = ("CREATE TABLE IF NOT EXISTS ", "CREATE INDEX IF NOT EXISTS ",
                "PRAGMA table_info(task_run)", "DROP TABLE IF EXISTS task_profile", "COMMIT")
     assert issued and all(s.strip().startswith(allowed) for s in issued), issued
+
+
+def test_completed_runs_reads_only_the_history_index(tmp_data_dir, monkeypatch):
+    con = sqlite3.connect(paths.summaries_db())
+    telemetry_archive.ensure(con)
+    today = date.today().isoformat()
+    rows = [("wanted", "a40", "gpu", "COMPLETED", today), ("old", "a40", "gpu", "COMPLETED", "2020-01-01"),
+            ("failed", "a40", "gpu", "FAILED", today), ("other-gpu", "a100", "gpu", "COMPLETED", today),
+            ("other-partition", "a40", "gpu-preempt", "COMPLETED", today)]
+    con.executemany("INSERT INTO task_run(job_id, hardware, partition, state, day_utc, wait_s, elapsed_s, max_rss_mb)"
+                    " VALUES(?,?,?,?,?,1,2,3)", rows)
+    con.commit()
+    con.close()
+    issued = []
+    connect = sqlite3.connect
+
+    def traced(*args, **kwargs):
+        con = connect(*args, **kwargs)
+        con.set_trace_callback(issued.append)
+        return con
+
+    with monkeypatch.context() as patch:
+        patch.setattr(telemetry_archive.sqlite3, "connect", traced)
+        assert telemetry_archive.completed_runs("gpu", "a40") == [(1, 2, 3)]
+    con = sqlite3.connect(paths.summaries_db())
+    plan = " ".join(row[3] for row in con.execute("EXPLAIN QUERY PLAN " + issued[-1]))
+    con.close()
+    assert "SEARCH task_run USING COVERING INDEX task_run_history" in plan, plan
 
 
 def test_retention_moves_every_dated_table_and_its_accounting(tmp_data_dir, tmp_path):

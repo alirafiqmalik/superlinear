@@ -5,11 +5,13 @@ import json
 import re
 import shlex
 import subprocess
+import tempfile
 from pathlib import Path
 from stat import S_ISREG
 
 from controller.campaign_contract import CampaignError, Conflict, Unavailable
 from controller import storage_placement, storage_scan
+from lib import paths
 
 
 _NAME = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
@@ -178,15 +180,16 @@ def signature(info):
 def valid_asset(info, size):
     return safe_file(info) and info.st_size == size and not info.st_mode & 0o222
 
-def stamp_matches(digest, size):
+def verified_stamp(digest, size):
     asset = os.stat(digest, dir_fd=cache, follow_symlinks=False)
     if not valid_asset(asset, size):
-        return False
+        return None
+    current = json.dumps(signature(asset))
     fd = os.open(digest + ".verified", read_flags, dir_fd=cache)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
-        return (safe_file(info) and info.st_size <= 512 and
-                stream.read(513) == json.dumps(signature(asset)).encode())
+        if safe_file(info) and info.st_size <= 512 and stream.read(513) == current.encode():
+            return current
 
 def write_stamp(digest, info):
     temporary = ".stamp-" + digest
@@ -244,6 +247,14 @@ def stage_asset(digest, size):
             if not safe_file(info):
                 raise PermissionError("unexpected asset temporary file")
             unlink_temporary(pending)
+        if operation == "reuse":
+            try:
+                current = verified_stamp(digest, size)
+            except OSError:
+                return
+            if current:
+                print(digest, current)
+            return
         try:
             info = verify(digest, digest, size)
         except FileNotFoundError:
@@ -257,12 +268,16 @@ def stage_asset(digest, size):
                     os.fchmod(stream.fileno(), 0o400)
                     stream.flush()
                     os.fsync(stream.fileno())
-                verify(temporary, digest, size)
+                verified = verify(temporary, digest, size)
                 os.rename(temporary, digest, src_dir_fd=cache, dst_dir_fd=cache)
                 info = os.stat(digest, dir_fd=cache, follow_symlinks=False)
+                if (not valid_asset(info, size) or not os.path.samestat(verified, info)
+                        or verified.st_mtime_ns != info.st_mtime_ns):
+                    raise ValueError("asset changed during publication")
             finally:
                 unlink_temporary(temporary)
         write_stamp(digest, info)
+        print("HPC_ASSET_VERIFIED", digest, json.dumps(signature(info)))
         print("HPC_ASSET_READY")
     finally:
         os.close(fd)
@@ -288,7 +303,7 @@ with ExitStack() as stack:
     elif operation == "admit":
         for digest, size in json.loads(requested).items():
             try:
-                if stamp_matches(digest, size):
+                if verified_stamp(digest, size):
                     print(digest)
             except OSError:
                 continue
@@ -343,18 +358,71 @@ def require_unity(command, assets):
         asset["cache_hit"] = True
 
 
-def stage(adapter, root, assets, guard, *, reserve_missing=None, restore=None):
-    """Verify and publish each asset under its cache lock."""
+def _save_verification(directory, digest, output):
+    """Keep the signature from the full hash independently of Unity's writable stamp."""
+    prefix = "HPC_ASSET_VERIFIED " + digest + " "
+    for line in output.splitlines():
+        if not line.startswith(prefix):
+            continue
+        try:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=directory) as temporary:
+                receipt = Path(temporary) / digest
+                receipt.write_bytes(line[len(prefix):].encode())
+                receipt.replace(directory / digest)
+        except OSError:
+            pass  # An unavailable local cache only costs a full check next time.
+        return
+
+
+def _reuse_scratch(adapter, root, assets, prefix, directory):
+    """Check matching local and remote records in one guarded request, under each digest lock."""
+    requested = {}
+    expected = {}
+    for asset in assets:
+        digest = asset["sha256"]
+        if "unity_root" in asset or digest in requested:
+            continue
+        try:
+            with (directory / digest).open("rb") as stream:
+                signature = stream.read(513)
+        except OSError:
+            continue
+        if 0 < len(signature) <= 512 and signature.isascii():
+            requested[digest] = asset["size_bytes"]
+            expected[digest + " " + signature.decode("ascii")] = digest
+    if not requested:
+        return set()
+    result = adapter.command(prefix + _cache_command(root, "reuse", requested), timeout=90)
+    if result.returncode:
+        if storage_placement.SQUOTA_TIMEOUT in (result.stderr or "").splitlines():
+            raise RuntimeError(storage_placement.SQUOTA_TIMEOUT)
+        return set()
+    return {expected[line] for line in result.stdout.splitlines() if line in expected}
+
+
+def stage(adapter, root, assets, guard, *, reserve_missing=None, restore=None, scratch_host=None):
+    """Verify and publish each asset under its cache lock. Return the number of reused scratch digests."""
     def run(operation, **kwargs):
         check = "" if "unity_root" in asset else prefix
         result = adapter.command(check + _cache_command(target, operation, requested), timeout=timeout, **kwargs)
         if result.returncode and storage_placement.SQUOTA_TIMEOUT in (result.stderr or "").splitlines():
             raise RuntimeError(storage_placement.SQUOTA_TIMEOUT)
+        if (directory is not None and "unity_root" not in asset and result.returncode == 0
+                and "HPC_ASSET_READY" in result.stdout.splitlines()):
+            _save_verification(directory, digest, result.stdout)
         return result
 
     required = {asset["sha256"] for asset in assets if asset.get("cache_hit") and "unity_root" not in asset}
     seen = set()
     prefix = "set -eu\numask 077\n" + guard + "\n"
+    directory = None
+    reused = set()
+    if scratch_host:
+        scope = hashlib.sha256(json.dumps([scratch_host, root]).encode()).hexdigest()
+        directory = paths.controller_dir() / "asset-verifications" / scope
+        reused = _reuse_scratch(adapter, root, assets, prefix, directory)
+        seen.update((root, digest) for digest in reused)
     for asset in assets:
         digest = asset["sha256"]
         target = asset.get("unity_root", root)
@@ -398,6 +466,7 @@ def stage(adapter, root, assets, guard, *, reserve_missing=None, restore=None):
             result = run("upload", input=stream)
         if result.returncode or "HPC_ASSET_READY" not in result.stdout.splitlines():
             raise RuntimeError(f"managed asset {asset['name']} publication failed")
+    return len(reused)
 
 
 def launch_environment(base, task, assets, root):

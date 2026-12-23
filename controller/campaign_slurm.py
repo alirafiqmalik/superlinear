@@ -166,8 +166,9 @@ class SlurmAdapter:
             assets = backend.get("assets", [])
             managed_assets.require_unity(self.command, assets)
             local = [asset for asset in assets if "unity_root" not in asset]
-            managed_assets.stage(self, self.settings["remote_root"], local, check_root,
-                                 reserve_missing=lambda asset: managed_storage.verify_asset_replacement(scratch, asset, self.command))
+            reused = managed_assets.stage(
+                self, self.settings["remote_root"], local, check_root, scratch_host=self.settings["ssh_host"],
+                reserve_missing=lambda asset: managed_storage.verify_asset_replacement(scratch, asset, self.command))
         quote = shlex.quote
         link, cached, source, marker = quote(base + "/source"), quote(cache), quote(cache_source), quote(cache + "/.controller-source-manifest-sha256")
         legacy_marker, manifest_word, legacy_word = quote(base + "/source/.bundle-sha256"), quote(manifest_sha), quote(legacy_sha)
@@ -232,6 +233,7 @@ class SlurmAdapter:
             raise RuntimeError("remote source cache readiness receipt missing")
         legacy = "HPC_SOURCE_LEGACY_READY" in lines
         return {"source_manifest_sha256": manifest_sha, "cache_hit": "HPC_SOURCE_CACHE_HIT" in lines,
+                **({"scratch_assets_reused": reused} if guard else {}),
                 "legacy_source": legacy, "cache_path": None if legacy else cache,
                 "source_path": base + "/source" if legacy else cache_source}
 

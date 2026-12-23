@@ -316,6 +316,8 @@ def test_two_campaign_pipeline_runs_once_with_pinned_assets_and_verified_receipt
         final = run(identity)
         task = final["tasks"][0]
         assert final["state"] == "completed" and task["artifacts"]["complete"], final.get("error")
+        staged, = [e["payload"] for e in store.results(identity)["events"] if e["kind"] == "source_staged"]
+        assert staged["scratch_assets_reused"] == (0 if name == "prepare" else 1)
         assert task["artifacts"]["missing"] == []
         assert [(a["task_id"], a["attempt"]) for a in final["attempts"]] == [(name, 1)]
         assert final["assets"] == accepted[name]["assets"]

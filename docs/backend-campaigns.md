@@ -580,6 +580,7 @@ Each scheduling pass observes accepted jobs and retrieves finished outputs befor
 New admissions use the current `max_new_tasks_per_pass` and `admission_budget_seconds` settings.
 Their defaults are four tasks and ten seconds.
 The worker checks the time budget between operations.
+The time that placement takes for a task does not count against that task.
 An individual SSH operation can exceed that budget.
 
 When a pass admits work and defers more eligible tasks, it starts another pass immediately.

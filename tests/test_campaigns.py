@@ -980,6 +980,27 @@ def test_admission_time_budget_finishes_inflight_submission_then_reconciles_befo
     assert calls == ["observe", "stage"] and len(fake.submissions) == 2
 
 
+def test_slow_placement_does_not_defer_its_own_submission(setup, monkeypatch):
+    spec, _ = setup
+    campaigns.create(spec)
+    another = copy.deepcopy(spec)
+    another["campaign_id"] = "another-study"
+    campaigns.create(another)
+    clock = FakeClock()
+    original = campaigns.planner.select
+
+    def slow_select(*args, **kwargs):
+        clock.elapsed += campaigns.settings()["admission_budget_seconds"] + 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(campaigns.planner, "select", slow_select)
+    fake = FakeSlurm()
+    report = campaigns.tick(adapter=fake, clock=clock)
+    assert len(fake.submissions) == 1 and report["continue_immediately"]
+    campaigns.tick(adapter=fake, clock=clock)
+    assert len(fake.submissions) == 2
+
+
 def test_full_capacity_and_no_progress_use_normal_polling(setup):
     spec, _ = setup
     spec["tasks"].append({**copy.deepcopy(spec["tasks"][0]), "task_id": "model-b"})

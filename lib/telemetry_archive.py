@@ -48,6 +48,10 @@ CREATE TABLE IF NOT EXISTS day_index(
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 """
 
+# Covers completed_runs, so a placement never scans task_run.
+HISTORY_INDEX = ("CREATE INDEX IF NOT EXISTS task_run_history"
+                 " ON task_run(partition, hardware, day_utc, wait_s, elapsed_s, max_rss_mb) WHERE state='COMPLETED'")
+
 
 # The dated tables and the column that holds each row's UTC day.
 DATED_TABLES = {
@@ -60,7 +64,7 @@ DATED_TABLES = {
 
 
 def ensure(conn) -> None:
-    """Create missing tables and add task_run columns an older rollup lacked.
+    """Create missing tables and indexes and add task_run columns an older rollup lacked.
 
     On a current archive this writes nothing.
     """
@@ -71,6 +75,7 @@ def ensure(conn) -> None:
         conn.execute("ALTER TABLE task_run ADD COLUMN partition TEXT")
     if "campaign" not in have:
         conn.execute("ALTER TABLE task_run ADD COLUMN campaign TEXT")
+    conn.execute(HISTORY_INDEX)  # after the columns it names exist
 
 
 def pctl(values: list[float], q: float) -> float | None:

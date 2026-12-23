@@ -58,7 +58,9 @@ A name such as `tokenizer.json` is not a credential name. Do not put credentials
 
 [Persistent Unity inputs](managed-campaign-storage.md#keep-inputs-on-unity) need no controller-host file. Planning checks the catalog offline. Acceptance checks the Unity verification stamp and can restore a missing object from its pinned Drive backup. An unavailable or changed source returns 503 before the controller reserves scratch. The Worker rechecks the stamp at staging. Each allocation verifies the file against its size and SHA-256 before running the task.
 
-Local inputs must be single-link regular files with the pinned size and no symbolic link in the path at plan and acceptance. A missing or wrong-size source returns 503. Staging rehashes a scratch hit, or hashes the local file and uploads it to a private temporary file. Publication verifies the upload and renames it under the digest lock.
+Local inputs must be single-link regular files with the pinned size and no symbolic link in the path at plan and acceptance. A missing or wrong-size source returns 503. On a scratch miss the controller hashes the local file, uploads it to a private temporary file, verifies the upload and renames it under the digest lock.
+
+For a scratch hit, staging can reuse a [previous SHA-256 check](adr/0018-scratch-asset-verification.md) when the current read-only file matches both the controller's record and the Unity stamp. Missing or stale evidence triggers full verification of that file. The `source_staged` event reports the number of distinct scratch digests that skipped the full read in `scratch_assets_reused`. Its `cache_hit` field describes the experiment bundle separately.
 
 A staging failure stops submission and appears as a campaign error beginning with `stage:`. The Worker retries staging on later passes. A failure inside an allocation ends that attempt before the project command runs.
 

@@ -83,12 +83,53 @@ def test_asset_staging_does_not_follow_cache_symlinks(tmp_path, pin, component):
     assert not list(outside.iterdir())
 
 
-def test_staging_rehashes_credited_asset_even_with_matching_stamp(tmp_path, pin):
+def test_scratch_reuses_unchanged_files_in_one_guarded_command(tmp_path, tmp_data_dir, pin, monkeypatch):
+    root = tmp_path / "scratch"
+    root.mkdir()
+    second = tmp_path / "model"
+    second.write_bytes(b"model")
+    pin["MODEL"] = {"kind": "model", "path": str(second), "size_bytes": 5,
+                    "sha256": hashlib.sha256(b"model").hexdigest()}
+    assets = managed_assets.resolve(pin, {"assets": ["IMAGE", "MODEL"]})
+    assert managed_assets.stage(LocalAdapter(), str(root), assets, "", scratch_host="site") == 0
+    second.unlink()
+    (tmp_path / "image.sif").unlink()
+    guard = tmp_path / "guard"
+    program = managed_assets._CACHE_PROGRAM.replace("actual = hashlib.sha256()", "raise AssertionError('rehash')")
+    monkeypatch.setattr(managed_assets, "_CACHE_PROGRAM", program)
+    assert managed_assets.stage(LocalAdapter(), str(root), assets + assets, f'echo check >> "{guard}"',
+                                scratch_host="site") == 2
+    assert guard.read_text().splitlines() == ["check"]
+
+
+def test_scratch_rechecks_missing_stamps_and_changed_metadata(tmp_path, tmp_data_dir, pin):
+    root = tmp_path / "scratch"
+    root.mkdir()
+    asset, = managed_assets.resolve(pin, {"assets": ["IMAGE"]})
+    def stage(host="site"):
+        return managed_assets.stage(LocalAdapter(), str(root), [asset], "", scratch_host=host)
+
+    assert stage() == 0
+    assert stage() == 1
+    assert stage("other-site") == 0
+    target = root / "asset-cache" / asset["sha256"]
+    target.with_suffix(".verified").unlink()
+    assert stage() == 0
+    assert stage() == 1
+    os.utime(target, ns=(0, 0))
+    assert stage() == 0
+    assert stage() == 1
+    target.chmod(0o600)
+    with pytest.raises(RuntimeError, match="cache verification failed"):
+        stage()
+
+
+def test_staging_rehashes_credited_asset_even_with_matching_stamp(tmp_path, tmp_data_dir, pin):
     root = tmp_path / "scratch"
     root.mkdir()
     asset, = managed_assets.resolve(pin, {"assets": ["IMAGE"]})
     adapter = LocalAdapter()
-    managed_assets.stage(adapter, str(root), [asset], "")
+    managed_assets.stage(adapter, str(root), [asset], "", scratch_host="site")
     target = root / "asset-cache" / asset["sha256"]
     target.chmod(0o600)
     target.write_bytes(b"bad image!")
@@ -98,7 +139,7 @@ def test_staging_rehashes_credited_asset_even_with_matching_stamp(tmp_path, pin)
     target.with_suffix(".verified").write_text(json.dumps(signature))
     assert managed_assets.verified_cache(adapter.command, str(root), [asset]) == {asset["sha256"]}
     with pytest.raises(RuntimeError, match="cache hit is missing or changed"):
-        managed_assets.stage(adapter, str(root), [{**asset, "cache_hit": True}], "")
+        managed_assets.stage(adapter, str(root), [{**asset, "cache_hit": True}], "", scratch_host="site")
     assert target.read_bytes() == b"bad image!"
 
 
@@ -152,20 +193,22 @@ def test_managed_job_script(tmp_path, pin, container):
     assert not (runtime.parent / "2").exists()
 
 
-def test_credited_eviction_checks_for_space_before_replacement(tmp_path, pin):
+def test_credited_eviction_checks_for_space_before_replacement(tmp_path, tmp_data_dir, pin):
     asset, = managed_assets.resolve(pin, {"assets": ["IMAGE"]})
     asset["cache_hit"] = True
     root = tmp_path / "scratch"
     root.mkdir()
     adapter = LocalAdapter()
     target = root / "asset-cache" / asset["sha256"]
+    managed_assets.stage(adapter, str(root), [asset], "", scratch_host="site", reserve_missing=lambda _: None)
+    target.unlink()
     def refuse(_):
         raise RuntimeError("capacity refused")
     with pytest.raises(RuntimeError, match="capacity refused"):
-        managed_assets.stage(adapter, str(root), [asset], "", reserve_missing=refuse)
+        managed_assets.stage(adapter, str(root), [asset], "", reserve_missing=refuse, scratch_host="site")
     assert not target.exists()
     checked = []
-    managed_assets.stage(adapter, str(root), [asset], "", reserve_missing=checked.append)
+    managed_assets.stage(adapter, str(root), [asset], "", reserve_missing=checked.append, scratch_host="site")
     assert checked == [asset] and target.read_bytes() == b"test image"
 
 
