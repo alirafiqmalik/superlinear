@@ -52,12 +52,12 @@ The model covers these code paths. If your diff changes one of them, or changes 
 
 One model step is one journal transaction or one Slurm call in the code. If your change splits a transaction in two, or moves a Slurm call before a journal write, the model must split or move the step too.
 
-**Sync commit:** `165138080f8b4dce71492b24e933d07088df55e7`. At this commit the model, the walks, and the code agree, and both checks end as expected.
+**Sync commit:** `7d7a5110c405128d0078c1cddd4d6abd05f34987`. At this commit the model, the walks, and the code agree, and both checks end as expected.
 
 To see whether covered code changed since then:
 
 ```sh
-git log --oneline 165138080f8b4dce71492b24e933d07088df55e7..HEAD -- controller/campaigns.py controller/campaign_lifecycle.py controller/campaign_store.py controller/campaign_slurm.py controller/staging.py
+git log --oneline 7d7a5110c405128d0078c1cddd4d6abd05f34987..HEAD -- controller/campaigns.py controller/campaign_lifecycle.py controller/campaign_store.py controller/campaign_slurm.py controller/staging.py
 ```
 
 Move the sync commit forward only after you read the covered code at the new commit, confirm that each row above still describes it, and both checks end as expected.
