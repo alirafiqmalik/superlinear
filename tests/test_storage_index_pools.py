@@ -3,7 +3,6 @@
 Everything runs offline on fixtures through the local-shell transport. No test reads a secret: the
 credential files below hold placeholder bytes and exist to prove that the scanner leaves them out."""
 
-import gzip
 import json
 import os
 import sqlite3
@@ -51,7 +50,7 @@ def pooled(tmp_path, tmp_data_dir, monkeypatch):
     (home_remote / "campaigns" / "mine-1" / "outputs" / "r.json").write_bytes(b"p" * 3000)
     _cache(pi_remote, SHA[:3], 20000)
     _cache(home_remote, SHA[3:5], 7000)
-    (base / "home" / "u" / "stray.bin").write_bytes(b"s" * 90000)  # in the home quota, outside the indexed root
+    (base / "home" / "u" / "stray.bin").write_bytes(b"s" * 90000)
     backend = {"ssh_host": "unity", "remote_root": str(pi_remote)}
     cfg = storage.parse(_pools_setting(base))
     monkeypatch.setattr(storage, "_config", lambda: (backend, cfg))
@@ -76,8 +75,6 @@ def _scan(fx):
     return _wait(storage.poll_scan)
 
 
-# ---------------------------------------------------------------- settings
-
 def test_legacy_roots_form_one_pi_pool_with_the_backend_remote_root(tmp_data_dir):
     cfg = storage.parse({"roots": ["/work/lab/ali", "/work/lab/ahm"], "quota_path": "/work/lab", "headroom_bytes": 7})
     pools = storage._pools({"remote_root": "/work/lab/ali/ctl/"}, cfg)
@@ -99,9 +96,9 @@ def test_pool_settings_resolve_defaults_and_adopt_the_backend_root(tmp_path, tmp
 
 
 @pytest.mark.parametrize("bad", [
-    {"roots": ["/home/someone"]},                                           # a whole home folder
-    {"roots": ["/work/lab"]},                                               # a whole allocation
-    {"roots": ["/home/someone/.secrets"]},                                  # credential folder
+    {"roots": ["/home/someone"]},
+    {"roots": ["/work/lab"]},
+    {"roots": ["/home/someone/.secrets"]},
     {"roots": ["/home/someone/work/.secrets/clouds"]},
     {"roots": ["/home/someone/work/../.ssh"]},
     {"pools": {"p": {"roots": ["/home/someone"]}}},
@@ -110,13 +107,13 @@ def test_pool_settings_resolve_defaults_and_adopt_the_backend_root(tmp_path, tmp
     {"pools": {"p": {"roots": ["/work/lab/me"], "surprise": 1}}},
     {"pools": {"bad name": {"roots": ["/work/lab/me"]}}},
     {"pools": {"p": {"roots": ["/work/lab/me"], "kind": "other"}}},
-    {"pools": {"p": {"roots": ["/work/lab/me"], "quota_path": "/work/other"}}},      # quota not above the roots
+    {"pools": {"p": {"roots": ["/work/lab/me"], "quota_path": "/work/other"}}},
     {"pools": {"p": {"roots": ["/work/lab/me"], "remote_root": "/work/lab/you/ctl"}}},
     {"pools": {"p": {"roots": ["/work/lab/me"], "remote_root": "/home/someone/.secrets/ctl"}}},
     {"pools": {"p": {"roots": ["/work/lab/me", "/work/lab/me"]}}},
-    {"pools": {"p": {"roots": ["/work/lab/me"]}, "q": {"roots": ["/work/lab/me/sub"]}}},   # overlap
+    {"pools": {"p": {"roots": ["/work/lab/me"]}, "q": {"roots": ["/work/lab/me/sub"]}}},
     {"pools": {"p": {"roots": ["/work/lab/me"], "quota_path": "/work/lab"}, "q": {"roots": ["/work/lab/you"], "quota_path": "/work/lab"}}},
-    {"pools": {"p": {"roots": ["/work/lab/me"]}}, "roots": ["/work/lab/old"]},        # both forms
+    {"pools": {"p": {"roots": ["/work/lab/me"]}}, "roots": ["/work/lab/old"]},
     {"pools": {"p": {"roots": ["/work/lab/me"]}}, "quota_path": "/work/lab"},
     {"pools": ["p"]},
     {"managed_storage": True, "auto_reclaim": True},
@@ -136,8 +133,6 @@ def test_pool_settings_are_accepted_through_the_backend_setting(tmp_data_dir):
         campaigns.configure({"storage_index": {"pools": {"home": {"roots": ["/home/u"]}}}})
 
 
-# ---------------------------------------------------------------- scanner
-
 def test_scanner_rejects_unsafe_roots_and_leaves_credentials_out(tmp_path, monkeypatch):
     monkeypatch.setattr(storage_scan, "LARGE_FILE", 1000)
     root = tmp_path / "space" / "project"
@@ -150,7 +145,7 @@ def test_scanner_rejects_unsafe_roots_and_leaves_credentials_out(tmp_path, monke
     outside = tmp_path / "elsewhere" / "private"
     outside.mkdir(parents=True)
     (outside / "big.bin").write_bytes(b"o" * 50000)
-    (root / "escape").symlink_to(outside)                      # a link out of the root
+    (root / "escape").symlink_to(outside)
     (root / "data" / "alias.bin").symlink_to(root / "data" / "keep.bin")
     link_root = tmp_path / "space" / "link-root"
     link_root.symlink_to(root)
@@ -185,14 +180,10 @@ def test_credential_names_and_denied_paths():
     assert not storage_scan.denied_path("/w/x/tokenizer.json")
 
 
-# ---------------------------------------------------------------- collection, history, status
-
 def test_scan_and_status_keep_every_pool_apart(pooled):
     quotas = storage.read_quotas()
     assert set(quotas) == {"pi", "personal"} and quotas["pi"]["pool"] == "pi"
-    assert storage.read_quota("personal")["path"].endswith("/home/u")
-    with pytest.raises(ValueError):
-        storage.read_quota()
+    assert quotas["personal"]["path"].endswith("/home/u")
     first = storage.start_scan("test")
     assert first["started"] is True and storage.start_scan("test")["started"] is False
     done = _wait(storage.poll_scan)
@@ -210,7 +201,6 @@ def test_scan_and_status_keep_every_pool_apart(pooled):
     assert mine["quota"]["path"].endswith("/home/u") and pi["quota"]["path"].endswith("/work/pi")
     classes = {i["path"]: i["class"] for i in pi["items"] + mine["items"]}
     assert classes[str(pooled["pi_remote"])] == "controller" and classes[str(pooled["home_remote"])] == "controller"
-    # No figure adds quotas or owned bytes across pools at the top level; lists merge with a pool tag.
     assert not {"quota", "owned", "other_users", "outside_roots", "removable"} & report.keys()
     assert {i["pool"] for i in report["items"]} == {"pi", "personal"}
     assert {c["pool"] for c in report["classes"]} == {"pi", "personal"}
@@ -225,6 +215,16 @@ def test_scan_and_status_keep_every_pool_apart(pooled):
         storage.status(pool="nope")
     row = storage._db().execute("SELECT pools, index_dir FROM scans").fetchone()
     assert set(json.loads(row[0])) == {"pi", "personal"} and row[1].endswith("controller-root/storage-index")
+
+
+def test_managed_storage_roots_are_the_controllers_own(pooled):
+    managed = pooled["home"] / "managed"
+    (managed / "asset-cache").mkdir(parents=True)
+    (managed / "asset-cache" / "weights.sqsh").write_bytes(b"w" * 60000)
+    pooled["backend"]["managed_storage"] = {role: {"path": str(managed)} for role in ("home", "pi", "scratch")}
+    _scan(pooled)
+    items = {i["path"]: i["class"] for i in storage.status(pool="personal")["items"]}
+    assert items[str(managed)] == "controller"
 
 
 def test_scan_never_indexes_credentials_or_unapproved_places(pooled):
@@ -359,8 +359,6 @@ def test_database_from_before_pools_is_kept_as_the_pi_pool(tmp_path, tmp_data_di
     assert report["summary"][0].startswith("PI work quota")
 
 
-# ---------------------------------------------------------------- reclamation
-
 def test_reclaim_plans_and_removes_each_pool_only_in_its_own_cache(pooled):
     plan = storage.reclaim()
     assert plan["pool"] is None and plan["count"] == 4 and plan["applied"] is False and "cache" not in plan
@@ -403,7 +401,7 @@ def test_reclaim_refuses_a_cache_outside_the_approved_roots(pooled, monkeypatch)
     legacy = storage.parse({"roots": [str(pooled["base"] / "work" / "pi" / "b")], "headroom_bytes": 1})
     monkeypatch.setattr(storage, "_config", lambda: (pooled["backend"], legacy))
     with pytest.raises(ValueError, match="outside the approved roots of pool pi"):
-        storage.reclaim()  # the legacy backend root lies outside the one approved root
+        storage.reclaim()
     bare = storage.parse({"roots": [str(pooled["base"] / "work" / "pi" / "b")], "headroom_bytes": 1})
     monkeypatch.setattr(storage, "_config", lambda: ({"ssh_host": "unity"}, bare))
     with pytest.raises(ValueError, match="remote_root inside a configured pool"):
@@ -478,8 +476,6 @@ def test_reclaim_removes_no_result_even_when_every_campaign_is_finished(pooled, 
     assert (pooled["home_remote"] / "campaigns" / "mine-1" / "outputs" / "r.json").read_bytes() == b"p" * 3000
     assert not [p for p in (pooled["pi_remote"] / "source-cache").iterdir() if p.name != "locks"]
 
-
-# ---------------------------------------------------------------- command line
 
 class _Recorder:
     def __init__(self, answers):

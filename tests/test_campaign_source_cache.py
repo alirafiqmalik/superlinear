@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import legacy_archive
 from controller import campaign_contract as contract, campaign_store as store
 from controller.cluster_access import LocalShell
 from controller.campaign_slurm import SlurmAdapter, remote_root
@@ -47,9 +48,8 @@ def bundles(tmp_data_dir, tmp_path):
     for identity in ("first", "second"):
         archive = store.root(identity) / "bundle.tar.gz"
         archive.parent.mkdir(parents=True)
-        contract.snapshot(declaration, inventory, archive)
+        legacy_archive.snapshot(declaration, inventory, archive)
         campaigns.append({"id": identity, "spec": {"bundle_manifest": inventory}})
-    # Different gzip header timestamps preserve the same locked file inventory.
     archive = store.root("second") / "bundle.tar.gz"
     content = bytearray(archive.read_bytes())
     content[4:8] = (123456).to_bytes(4, "little")
@@ -171,7 +171,6 @@ def test_nfs_unlink_must_finish_before_snapshot_publication(bundles, tmp_path, d
     campaigns, remote = bundles
     tools = tmp_path / "bin"
     tools.mkdir()
-    # An NFS server may rename an open, unlinked archive until its last handle closes.
     remove = tools / "rm"
     remove.write_text("""#!/bin/sh
 if [ "$1" = -- ] && [ "${2##*/}" = bundle.tar.gz ]; then
@@ -202,7 +201,6 @@ def test_failed_staging_reports_its_cause_when_nfs_cleanup_needs_a_second_try(bu
     tools.mkdir()
     broken = tools / "tar"
     broken.write_text("#!/bin/sh\necho 'the real cause' >&2\nexit 1\n")
-    # NFS reports a directory as not empty for a moment after its files are gone.
     remove = tools / "rm"
     remove.write_text(f"""#!/bin/sh
 if [ "$1" = -rf ] && ! [ -e {tmp_path}/tried ]; then
@@ -228,7 +226,7 @@ def test_the_upload_command_holds_its_lock_before_the_quota_check(bundles, tmp_p
     remote.mkdir(parents=True, exist_ok=True)
     tools = tmp_path / "bin"
     tools.mkdir()
-    probe = tools / "timeout"  # the quota check runs under timeout
+    probe = tools / "timeout"
     digest = campaigns[0]["spec"]["bundle_manifest"]["sha256"]
     lock = remote / "source-cache" / "locks" / f"{digest}.lock"
     probe.write_text(f"#!/bin/sh\nif flock -n {lock} true; then echo free; else echo held; fi >> {tmp_path}/seen\n")

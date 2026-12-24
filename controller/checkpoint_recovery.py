@@ -30,7 +30,6 @@ def _discard_transfer(parent, name):
         pass
 
 
-# These helpers use the same descriptor-based paths on the controller and login node.
 _REMOTE_PROGRAM = (
     Path(result_snapshot.__file__).read_text() + "\n"
     + inspect.getsource(_stamp)

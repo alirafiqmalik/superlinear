@@ -59,13 +59,11 @@ _POOL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}")
 _SCANNER = Path(__file__).with_name("storage_scan.py")
 
 _lock = threading.RLock()
+RECLAIM_SECONDS = 5 * 3600  # past the `timeout 4h` of the remote removal, which then runs on no login node
 _stop = threading.Event()
 _thread: threading.Thread | None = None
-#: Tests replace this with a factory that returns a LocalShell transport.
 transport_factory = None
 
-
-# ---------------------------------------------------------------- settings
 
 def _absolute(value, label):
     if not isinstance(value, str) or not re.fullmatch(r"(?:/[A-Za-z0-9_.-]+)+", value) or ".." in value.split("/"):
@@ -203,7 +201,7 @@ def _pools(backend, cfg) -> dict:
         for name, entry in cfg["pools"].items():
             remote = entry["remote_root"]
             if not remote and backend_root and backend_root not in claimed and any(_within(backend_root, r) for r in entry["roots"]):
-                remote = backend_root  # the controller's own root belongs to the pool that holds it
+                remote = backend_root
                 claimed.add(backend_root)
             out[name] = build(name, entry, remote)
         if backend.get("automatic_scratch"):
@@ -273,8 +271,6 @@ def _transport(backend):
     return Ssh(backend["ssh_host"], backend.get("ssh_identity", ""))
 
 
-# ---------------------------------------------------------------- local index
-
 _NEW_COLUMNS = (("scans", "pools", "TEXT"), ("scans", "index_dir", "TEXT"), ("scans", "excluded", "INTEGER"),
                 ("items", "pool", f"TEXT DEFAULT '{LEGACY_POOL}'"), ("largest", "pool", f"TEXT DEFAULT '{LEGACY_POOL}'"),
                 ("reclaims", "pool", f"TEXT DEFAULT '{LEGACY_POOL}'"))
@@ -297,7 +293,7 @@ def _db() -> sqlite3.Connection:
             count INTEGER, bytes INTEGER, removed INTEGER, error TEXT);
     """)
     with _lock:  # two threads must not both add a column
-        for table, column, ddl in _NEW_COLUMNS:  # a database from before pools gains the columns; its rows belong to `pi`
+        for table, column, ddl in _NEW_COLUMNS:
             if column not in {row[1] for row in con.execute(f"PRAGMA table_info({table})")}:
                 con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
         if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quota'").fetchone():
@@ -390,8 +386,6 @@ def _finished(con, before=None):
     return dict(zip(_SCAN_KEYS, row)) if row else None
 
 
-# ---------------------------------------------------------------- cluster operations
-
 def _read_one_quota(backend, pool) -> dict:
     path = pool["quota_path"]
     if re.match(r"^/scratch[0-9]*/", path):
@@ -429,21 +423,6 @@ def read_quotas(names=None) -> dict:
     return readings
 
 
-def read_quota(pool=None) -> dict | None:
-    """One pool's quota reading. Without a name, the only configured pool; several pools need a name."""
-    backend, cfg = _config()
-    pools = _pools(backend, cfg)
-    if pool is None:
-        if len(pools) > 1:
-            raise ValueError("name a pool: " + ", ".join(pools))
-        pool = next(iter(pools), None)
-    if pool is None or pool not in pools:
-        if pool is not None:
-            raise ValueError(f"unknown storage pool {pool!r}; configured: " + ", ".join(pools))
-        return None
-    return _read_one_quota(backend, pools[pool]) if pools[pool]["quota_path"] else None
-
-
 def _running_scan(con):
     row = con.execute("SELECT id, started_at, index_dir FROM scans WHERE status='running' ORDER BY started_at DESC LIMIT 1").fetchone()
     return {"id": row[0], "started_at": row[1], "index_dir": row[2]} if row else None
@@ -471,7 +450,7 @@ def _start_scan(reason) -> dict:
         if running:
             return {"started": False, "running": {k: running[k] for k in ("id", "started_at")}}
         roots = list(dict.fromkeys(root for pool in pools.values() for root in pool["roots"]))
-        for root in roots:  # the cluster side checks again; refuse here before anything is sent
+        for root in roots:
             problem = storage_scan.root_problem(root)
             if problem:
                 raise ValueError(f"root {root} is {problem}")
@@ -521,7 +500,7 @@ def poll_scan() -> dict | None:
         result = transport.run(
             f"I={q(index)}; ID={q(running['id'])}; if test -f {q(out)}; then echo HPC_SCAN_DONE; "
             'elif test "$(cat "$I/scan.id" 2>/dev/null)" = "$ID" && kill -0 "$(cat "$I/scan.pid" 2>/dev/null)" 2>/dev/null; '
-            'then echo HPC_SCAN_RUNNING; else echo HPC_SCAN_GONE; tail -c 1500 "$I/scan-$ID.log" 2>/dev/null; fi', timeout=60)
+            f'then echo HPC_SCAN_RUNNING; elif test -f {q(out)}; then echo HPC_SCAN_DONE; else echo HPC_SCAN_GONE; tail -c 1500 "$I/scan-$ID.log" 2>/dev/null; fi', timeout=60)
         state = result.stdout.split("\n", 1)[0].strip()
         if state == "HPC_SCAN_RUNNING" or result.returncode:
             return None
@@ -542,8 +521,6 @@ def poll_scan() -> dict | None:
                                       f"{row['files']} files, {row['seconds']:.0f} s")
         return {**row, "status": "finished"}
 
-
-# ---------------------------------------------------------------- reclamation
 
 def _references():
     from controller import campaign_store
@@ -577,7 +554,6 @@ def _plan_pool(name, pool, transport, pinned, cfg, managed) -> dict:
         f"-regex './[a-f0-9]{{64}}' -uid \"$(id -u)\" {age_filter}-printf '%f %i:%T@\\n'", timeout=300)
     if listing.returncode:
         raise RuntimeError(f"snapshot listing failed for pool {name}: " + listing.stderr[-500:])
-    # Staging touches the snapshot on reuse, including after our last check of the journal.
     versions = {}
     for line in listing.stdout.splitlines():
         digest, _, version = line.partition(" ")
@@ -634,7 +610,7 @@ def _reclaim(apply, pool) -> dict:
         result = _merge_plans(plans, pinned, cfg, pool, managed)
         if not apply or not any(p["count"] for p in plans.values()):
             return _public(result)
-        _states, pinned = _references()  # the journal again, right before removal: a campaign accepted meanwhile pins its snapshot
+        _states, pinned = _references()
         started = {}
         for name, plan in plans.items():
             names = sorted(d for d in plan["_versions"] if d not in pinned)
@@ -703,7 +679,7 @@ def _start_reclaim(name, pool, plan, names, transport, managed) -> dict:
         "cat > \"$I/reclaim-$ID.list\" <<'HPC_LIST_EOF'", *entries, "HPC_LIST_EOF",
         "cat > \"$I/reclaim-$ID.sh\" <<'HPC_WORKER_EOF'", _WORKER, "HPC_WORKER_EOF",
         f"export C={q(cache)} M={int(managed)}",
-        "nohup setsid nice -n 10 bash -c 'xargs -a \"$1\" -P 8 -n 2 bash \"$2\"; echo HPC_RECLAIM_DONE' _ "
+        "nohup setsid nice -n 10 timeout 4h bash -c 'xargs -a \"$1\" -P 8 -n 2 bash \"$2\"; echo HPC_RECLAIM_DONE' _ "
         '"$I/reclaim-$ID.list" "$I/reclaim-$ID.sh" > "$I/reclaim-$ID.log" 2>&1 < /dev/null &',
         'echo "HPC_RECLAIM_STARTED $ID"',
     ])
@@ -719,24 +695,33 @@ def _start_reclaim(name, pool, plan, names, transport, managed) -> dict:
     return {"id": reclaim_id, "count": len(names), "bytes": size}
 
 
+def _reclaimed(pool, reclaim_id, backend):
+    """How many snapshots a finished removal took away, or None while its end is not proved."""
+    if not pool:
+        return None
+    log = shlex.quote(f"{_index_dir(pool)}/reclaim-{reclaim_id}.log")
+    result = _transport(backend).run(f"tail -n 1 {log}; grep -c '^removed ' {log}", timeout=60)
+    lines = result.stdout.split("\n")
+    if result.returncode not in (0, 1) or len(lines) < 2 or lines[0].strip() != "HPC_RECLAIM_DONE":
+        return None
+    return int(lines[1]) if lines[1].strip().isdigit() else 0
+
+
 def poll_reclaim() -> dict | None:
     backend, cfg = _config()
     pools = _pools(backend, cfg)
     done = []
     with _lock:
         with _db() as con:
-            running = con.execute("SELECT id, pool FROM reclaims WHERE status='running' ORDER BY started_at").fetchall()
-        for reclaim_id, name in running:
-            pool = pools.get(name)
-            if not pool:
+            running = con.execute("SELECT id, pool, started_at FROM reclaims WHERE status='running' ORDER BY started_at").fetchall()
+        for reclaim_id, name, started_at in running:
+            removed = _reclaimed(pools.get(name), reclaim_id, backend)
+            if removed is None:
+                if time.time() - started_at > RECLAIM_SECONDS:
+                    with _db() as con:
+                        con.execute("UPDATE reclaims SET status='failed', finished_at=? WHERE id=?", (time.time(), reclaim_id))
+                    events.record("storage-reclaim", f"removal in pool {name} stopped without a result", ok=False)
                 continue
-            log = shlex.quote(f"{_index_dir(pool)}/reclaim-{reclaim_id}.log")
-            # Read the end marker first: only then is the count final.
-            result = _transport(backend).run(f"tail -n 1 {log}; grep -c '^removed ' {log}", timeout=60)
-            lines = result.stdout.split("\n")
-            if result.returncode not in (0, 1) or len(lines) < 2 or lines[0].strip() != "HPC_RECLAIM_DONE":
-                continue
-            removed = int(lines[1]) if lines[1].strip().isdigit() else 0
             with _db() as con:
                 con.execute("UPDATE reclaims SET status='finished', finished_at=?, removed=? WHERE id=?", (time.time(), removed, reclaim_id))
             events.record("storage-reclaim", f"removed {removed} unused source snapshots in pool {name}")
@@ -763,13 +748,13 @@ def _snapshot_sizes(cache, pool=None) -> dict:
         return sizes
 
 
-# ---------------------------------------------------------------- status
-
 def classify(path: str, backend: dict, cfg: dict) -> str:
     remotes = [p["remote_root"] for p in _pools(backend, cfg).values() if p["remote_root"]]
     legacy = (backend.get("remote_root") or "").rstrip("/")
     if legacy and not cfg.get("pools"):
         remotes.append(legacy)
+    managed = backend.get("managed_storage") or {}
+    remotes += [managed[role]["path"] for role in ("home", "pi", "scratch") if role in managed]
     if any(_within(path, remote) and not _within(path, remote + "/projects") for remote in remotes):
         return "controller"
     if path.rstrip("/").endswith("/.storage-index"):
@@ -856,14 +841,14 @@ def _pool_report(pool, *, backend, cfg, latest, previous, rows, old, quota, warn
         if previous:
             bucket["growth"] += change["growth"]
     removed = []
-    for item, v in _removed(items, before):  # gone since the previous scan: its class shrank by all of it
+    for item, v in _removed(items, before):
         kind = classify(item, backend, cfg)
         removed.append({"path": item, "class": kind, "allocated": v[0]})
         bucket = classes.setdefault(kind, {"class": kind, "allocated": 0, "growth": 0, "items": 0})
         bucket["growth"] -= v[0]
     remote = pool["remote_root"]
     snapshots = _snapshot_sizes(remote + "/source-cache", name) if remote else {}
-    unused = {d: s for d, s in snapshots.items() if d not in pinned}  # reclaim also applies the grace period
+    unused = {d: s for d, s in snapshots.items() if d not in pinned}
     campaign_rows = _subtree(rows, pool["roots"], remote + "/campaigns") if remote else {}
     terminal = {p: v for p, v in campaign_rows.items() if states.get(p.rsplit("/", 1)[1]) in ("completed", "failed", "cancelled")}
     out.update({
@@ -947,12 +932,12 @@ def status(path: str | None = None, pool: str | None = None) -> dict:
                                      warnings=sig["pools"][name]["warnings"], states=states, pinned=pinned, managed=managed, now=now)
     report["pools"] = reports
     scanned_reports = [r for r in reports.values() if r["scanned"]]
-    if len(reports) == 1:  # one pool: its report is also the top-level answer
+    if len(reports) == 1:
         only = next(iter(reports.values()))
         for key in ("quota", "owned", "other_users", "outside_roots", "classes", "items", "removed", "growth_since", "removable", "largest_growth"):
             if key in only:
                 report[key] = only[key]
-    else:  # several pools: lists merge with a pool tag, and no figure adds up quotas or owned bytes across pools
+    else:
         def merged(key, order=None):
             rows_ = [{**row, "pool": r["pool"]} for r in scanned_reports for row in r[key]]
             return sorted(rows_, key=order) if order else rows_
@@ -1071,8 +1056,6 @@ def signal() -> dict:
             "index_age_hours": latest and round((time.time() - latest["finished_at"]) / 3600, 1)}
 
 
-# ---------------------------------------------------------------- schedule
-
 def tick(now=None) -> None:
     """One scheduler step: quota readings, scan completion, a due scan, reclaim completion.
 
@@ -1092,7 +1075,7 @@ def tick(now=None) -> None:
     if due:
         try:
             read_quotas(due)
-        except RuntimeError as exc:  # a failing pool must not stop the scan or the other pools
+        except RuntimeError as exc:
             failure = exc
     if running:
         finished = poll_scan()
@@ -1114,7 +1097,7 @@ def _loop():
         try:
             tick()
             last_error = None
-        except Exception as exc:  # a cluster or settings fault must not end the thread
+        except Exception as exc:
             message = str(exc)[:500]
             if message != last_error:
                 events.record("storage-error", message, ok=False)

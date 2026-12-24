@@ -97,8 +97,6 @@ def _ready():
                 if column.split()[0] not in columns:
                     connection.execute("ALTER TABLE campaigns ADD COLUMN " + column)
             if version and version[0] == "1":
-                # Only the latest task observation is recoverable. Do not invent
-                # scheduler history for earlier attempts after a retry.
                 for row in connection.execute("SELECT * FROM tasks WHERE attempt>0"):
                     task = _decode(row)
                     observation = task.get("observation")
@@ -197,7 +195,6 @@ def read(identity, *, include_files=False):
             if bundle is not None:
                 spec["bundle_manifest"]["files"] = json.loads(bundle["files"])
         else:
-            # Before import, legacy declarations still carry the inventory inline.
             spec.get("bundle_manifest", {}).pop("files", None)
         value["result_cursor"] = con.execute("SELECT COALESCE(MAX(cursor),0) FROM events WHERE campaign_id=?", (identity,)).fetchone()[0]
         return value
@@ -253,22 +250,14 @@ def result_source(identity, task_id, attempt):
         return task, policy, _archive(record) if record else None
 
 
-def downloadable(identity, task_id):
-    """The paths a client may download from one task: its declared outputs and its
-    retrieved controller diagnostics. None when the campaign has no such task."""
-    task, _, _ = result_source(identity, task_id, None)
-    if not task:
-        return None
-    return {*task["spec"]["outputs"], *(receipt["path"] for receipt in (task.get("artifacts") or {}).get("controller_files", []))}
-
-
 def worker_read(identity, *, attempt_identities=False):
     """The campaign and task records that one Worker step decides from, in one snapshot, without the
-    Result cursor. With attempt_identities, also each attempt's task_id, attempt, and job_name, which
-    reconciliation uses to name diagnostics from earlier attempts; never receipts or observations."""
+    Result cursor. With attempt_identities, also each attempt's task_id, attempt, job_name, job_id, and
+    state, which reconciliation uses to name diagnostics from earlier attempts and to count the
+    withdrawn ones; never receipts or observations."""
     safe_id(identity, "campaign_id")
     with _read() as con:
-        return _campaign(con, identity, "task_id,attempt,job_name" if attempt_identities else None)
+        return _campaign(con, identity, "task_id,attempt,job_name,job_id,state" if attempt_identities else None)
 
 
 def listing(*, limit=50, after=None, state=None, task_state=None):
@@ -487,8 +476,6 @@ def storage_reservations():
     for row in _storage_claims():
         reserved[row["pool"]] += row["budget"]
         if row["retained_pool"]:
-            # Terminal attempts cannot release the campaign until staging completes.
-            # Staged bytes already appear in the destination quota measurement.
             reserved[row["retained_pool"]] += max(0, row["retained"] - row["consumed"])
             for asset in _new_assets(row):
                 key = row["root"], asset["sha256"]
@@ -551,7 +538,6 @@ def _check(state, updates):
 
 
 def _transition(con, identity, task_id, state, updates):
-    # Read only what this transition compares or carries to the attempt row, never the frozen declaration.
     columns = ",".join(dict.fromkeys(("state", "attempt", "job_id", "observation", *updates)))
     row = con.execute(f"SELECT {columns} FROM tasks WHERE campaign_id=? AND task_id=?", (identity, task_id)).fetchone()
     if row is None:
@@ -569,8 +555,6 @@ def _transition(con, identity, task_id, state, updates):
         if key in data:
             data[key] = json.dumps(data[key], sort_keys=True)
     con.execute(f"UPDATE tasks SET {','.join(k+'=?' for k in data)} WHERE campaign_id=? AND task_id=?", (*data.values(), identity, task_id))
-    # Persist every measurement and observation timestamp. The event stream
-    # carries transitions and actionable queue changes, not routine polls.
     if publish:
         _event(con, identity, task_id, state, updates)
     current = {**previous, "state": state, **updates}
@@ -711,17 +695,31 @@ def record_intent(identity, task_id, step):
     fields = step.fields
     attempt, name = fields["attempt"], fields["job_name"]
     with _write() as con:
-        con.execute("INSERT INTO attempts(campaign_id,task_id,attempt,job_name,state,created_at) VALUES(?,?,?,?,?,?)", (identity, task_id, attempt, name, lifecycle.attempt_outcome(step.state, None), now()))
+        recorded = con.execute("""
+            INSERT INTO attempts(campaign_id,task_id,attempt,job_name,state,created_at) VALUES(?,?,?,?,?,?)
+                ON CONFLICT(campaign_id,task_id,attempt) DO UPDATE SET state=excluded.state,created_at=excluded.created_at,receipt=NULL
+             WHERE state=? AND job_id IS NULL AND job_name=excluded.job_name
+        """, (identity, task_id, attempt, name, lifecycle.attempt_outcome(step.state, None), now(), lifecycle.REJECTED))
+        if not recorded.rowcount:
+            raise Conflict("the attempt already has a submission intent")
         con.execute("UPDATE tasks SET attempt=?,job_name=?,job_id=?,state=?,error=?,observation=?,eligible_at=? WHERE campaign_id=? AND task_id=?", (attempt, name, fields["job_id"], step.state, fields["error"], fields["observation"], fields["eligible_at"], identity, task_id))
         _event(con, identity, task_id, step.state, {"attempt": attempt, "job_name": name})
 
 
 def record_submission(identity, task_id, attempt, receipt, step):
+    """A step back to waiting restores the task as it was before the intent, because no job used the attempt.
+    The next intent replaces the refused attempt row, so a full Slurm limit never uses up max_attempts."""
     _check(step.state, step.fields)
     with _write() as con:
         _transition(con, identity, task_id, step.state, step.fields)
         con.execute("UPDATE attempts SET receipt=? WHERE campaign_id=? AND task_id=? AND attempt=?",
                     (json.dumps(receipt), identity, task_id, attempt))
+        if step.state == lifecycle.WAITING:
+            con.execute("UPDATE attempts SET state=? WHERE campaign_id=? AND task_id=? AND attempt=?",
+                        (lifecycle.REJECTED, identity, task_id, attempt))
+            con.execute("UPDATE tasks SET attempt=attempt-1,(job_name,job_id,observation)=(SELECT job_name,job_id,observation FROM attempts "
+                        "WHERE campaign_id=tasks.campaign_id AND task_id=tasks.task_id AND attempt=tasks.attempt-1) WHERE campaign_id=? AND task_id=?",
+                        (identity, task_id))
 
 
 def record_diagnostics(identity, task_id, diagnostics):
@@ -746,7 +744,7 @@ def roll_up(identity):
         states = [task[0] for task in con.execute("SELECT state FROM tasks WHERE campaign_id=? ORDER BY rowid", (identity,))]
         state = lifecycle.campaign_state(row[0], states, pool=bool(row[1]))
         if row[1] and row[0] != lifecycle.CANCELLING and lifecycle.pool_finished(states):
-            state = lifecycle.CANCELLING  # the Worker cancels the tasks that no longer have work
+            state = lifecycle.CANCELLING
         if state is not None:
             con.execute("UPDATE campaigns SET state=? WHERE id=?", (state, identity))
             _event(con, identity, None, state)
@@ -755,12 +753,11 @@ def roll_up(identity):
 
 def record_cancel_request(identity, state):
     with _write() as con:
-        # A cancelled campaign stages nothing more, so its staging backoff ends here.
         con.execute("UPDATE campaigns SET state=?,stage_failures=0,stage_retry_at=0 WHERE id=?", (state, identity))
         _event(con, identity, None, state)
 
 
-ERROR_STEPS = ("reconcile", "placement", "stage", "admission")
+ERROR_STEPS = ("reconcile", "placement", "stage", "scratch_lease", "admission")
 
 
 def error_step(error):
@@ -792,8 +789,7 @@ def clear_campaign_error(identity, error):
         con.execute("UPDATE campaigns SET error=NULL WHERE id=? AND error=?", (identity, error))
 
 
-ABANDONED = -1  # the slot of a staging claim that no Stager owns, see abandon_staging
-# A campaign can upload while it is open. A cancel, or a finished campaign, ends that.
+ABANDONED = -1
 _OPEN = tuple(sorted(lifecycle.CAMPAIGN_TERMINAL | {lifecycle.CANCELLING}))
 _IS_OPEN = f"state NOT IN ({','.join('?' for _ in _OPEN)})"
 

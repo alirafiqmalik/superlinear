@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import threading
 import time
@@ -56,7 +57,6 @@ esac
         argv = shlex.split(command)
         action = argv[-1]
         self.actions.append(action)
-        # Substitute the site mount only. Run the shipped login-node code and fake site CLIs.
         argv[-2] = argv[-2].replace('parent = Path(request["parent"])', 'parent = Path(os.environ["SITE"])').replace(
             're.fullmatch(r"/scratch[0-9]*/workspace", str(parent))', 'parent == Path(os.environ["SITE"])')
         env = dict(os.environ, SITE=str(self.root), PATH=str(self.root) + ":" + os.environ["PATH"],
@@ -273,6 +273,7 @@ def test_cache_grace_uses_exact_configured_hours(setup):
     campaigns.cancel("first")
     lease.maintain()
     assert lease.status()["reason"] == "source cache grace"
+    assert lease.status()["phase"] == "active"
     assert site.calls() == ["allocate"]
     two_hours_ago = time.time() - 7200
     os.utime(cache, (two_hours_ago, two_hours_ago))
@@ -293,12 +294,21 @@ def test_live_idle_setting_can_clear_a_wait(setup):
     assert site.calls() == ["allocate", "release"]
 
 
+def test_a_lease_near_expiry_releases_without_idle_grace(setup):
+    site, raw = setup
+    site.expiry = int(time.time()) + lease.DAY + 36000
+    campaigns.configure({"scratch_idle_seconds": 600})
+    campaigns.create(raw)
+    campaigns.cancel("first")
+    lease.maintain()
+    assert site.calls() == ["allocate", "release"]
+
+
 @pytest.mark.parametrize("late_write", [False, True])
 def test_release_on_first_verified_pass_after_retry_with_zero_delays(setup, late_write):
     site, raw = setup
     assert campaigns.settings()["managed_storage"]["drive"]["retention_seconds"] == 0
     cache, work = stage_source(site, campaigns.create(dict(raw, max_attempts=2)))
-    # Zero grace must also work when the filesystem clock is ahead.
     future = time.time() + 120
     os.utime(cache, (future, future))
     store.record_intent("first", "run", lifecycle.intent(1, "batch1"))
@@ -453,8 +463,217 @@ def test_local_scratch_release_checks_controller_copy(setup):
     assert path.read_bytes() == b"done"
 
 
+def finished_local(site, raw, identity="first", recovery=False):
+    """A finished campaign with a local result and one verified controller copy."""
+    _, work = stage_source(site, campaigns.create(dict(raw, campaign_id=identity, project_id="thesis", result_storage="local")))
+    store.record_intent(identity, "run", lifecycle.intent(1, "batch1"))
+    output = work / "outputs/run/out"
+    output.parent.mkdir(parents=True)
+    output.write_bytes(b"done")
+    record = store.request_archive(identity, "run", 1)
+    receipt = dict(path="out", sha256=hashlib.sha256(b"done").hexdigest(), size_bytes=4)
+    record["manifest"] = [dict(receipt, recovery=True) if recovery else receipt]
+    store.update_archive(record, "local_verified")
+    store.record_transition(identity, "run", "completed")
+    store.roll_up(identity)
+    path = result_archive._local(record) / "out"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"done")
+    return work
+
+
+def test_a_local_result_without_a_staged_copy_does_not_hold_the_lease(setup):
+    site, raw = setup
+    finished_local(site, raw, recovery=True)
+    lease.maintain()
+    assert lease.status() == {"phase": "idle", "reason": "released"}
+    assert site.calls() == ["allocate", "release"]
+
+
+def test_local_results_are_hashed_only_when_nothing_else_holds_the_lease(setup, monkeypatch):
+    site, raw = setup
+    finished_local(site, raw)
+    hashed = []
+    verify = result_archive._verify
+    monkeypatch.setattr(result_archive, "_verify", lambda *a, **k: (hashed.append(a[0].name), verify(*a, **k)))
+    campaigns.configure({"scratch_idle_seconds": 3600})
+    lease.maintain()
+    assert lease.status()["reason"] == "idle grace" and hashed == []
+    campaigns.configure({"scratch_idle_seconds": 0})
+    lease.maintain()
+    assert lease.status()["phase"] == "idle" and hashed == ["out"]
+
+
+def test_a_lost_release_reply_does_not_hold_when_a_local_copy_changed_later(setup):
+    site, raw = setup
+    finished_local(site, raw)
+    site.lose = "release"
+    with pytest.raises(contract.Unavailable):
+        lease.maintain()
+    assert lease.status()["phase"] == "releasing"
+    (path,) = result_archive.store.root("first").glob("archives/run/a1/out")
+    path.write_bytes(b"late")
+    lease.maintain()
+    assert lease.status()["phase"] == "idle" and site.calls() == ["allocate", "release"]
+
+
+def test_the_temporary_receipt_of_a_refused_submission_does_not_hold_the_lease(setup):
+    site, raw = setup
+    work = finished_local(site, raw)
+    (work / "receipts").mkdir()
+    (work / "receipts/batch1.tmp").write_text("")
+    lease.maintain()
+    assert lease.status()["phase"] == "idle"
+
+
+@pytest.mark.parametrize("target, phase", [("started", "idle"), ("withdrawn", "idle"), ("/etc/passwd", "active")])
+def test_only_a_known_start_marker_lets_the_lease_go(setup, target, phase):
+    site, raw = setup
+    work = finished_local(site, raw)
+    (work / "receipts").mkdir()
+    (work / "receipts/batch1.start").symlink_to(target)
+    try:
+        lease.maintain()
+    except Exception as exc:
+        assert "unknown start marker" in str(exc)
+    assert lease.status()["phase"] == phase
+
+
+@pytest.mark.parametrize("cancelling", [False, True])
+def test_a_withdrawn_attempt_does_not_hold_the_lease(setup, cancelling):
+    site, raw = setup
+    finished_local(site, raw)
+    campaigns.create(dict(raw, campaign_id="second"))
+    store.record_intent("second", "run", lifecycle.intent(1, "batch2"))
+    step = lifecycle.withdrawn({"outcome": "withdrawn"}, cancelling=cancelling, now=0)
+    store.record_transition("second", "run", step.state, **step.fields)
+    store.record_transition("second", "run", "cancelled")
+    store.roll_up("second")
+    lease.maintain()
+    assert lease.status()["phase"] == "idle"
+
+
+def site_removes_the_workspace(site):
+    """The lease expired and the site took the directory away."""
+    workspace, = (p for p in site.root.iterdir() if "unityctl" in p.name and not p.name.endswith(".released"))
+    shutil.rmtree(workspace)
+    path = campaigns.paths.controller_dir() / "backend.json"
+    value = json.loads(path.read_text())
+    value["managed_storage"]["scratch"]["expires_at"] = int(time.time()) - 10
+    campaigns.paths.write_json(path, value)
+
+
+def test_a_held_lease_that_the_site_removed_does_not_stop_new_campaigns(setup):
+    site, raw = setup
+    old = campaigns.create(raw)["spec"]["backend"]["remote_root"]
+    site_removes_the_workspace(site)
+    new = campaigns.create(dict(raw, campaign_id="second"))["spec"]["backend"]
+    assert new["remote_root"] != old and site.calls() == ["allocate", "allocate"]
+    assert lease.retired(store.read("first")["spec"]["backend"]["managed_storage"]["scratch"])
+    assert campaigns.settings()["storage_index"]["pools"]["scratch"]["roots"] == [new["remote_root"]]
+
+
+def test_a_task_whose_result_was_lost_with_the_workspace_ends(setup):
+    """Its slot and its storage reservation must not stay held forever."""
+    site, raw = setup
+    campaigns.create(dict(raw, project_id="thesis", result_storage="local"))
+    store.record_intent("first", "run", lifecycle.intent(1, "batch1"))
+    store.record_submission("first", "run", 1, {}, lifecycle.submitted({"job_id": "21", "outcome": "accepted"}, now=0, retry_backoff_seconds=1))
+    ended = {"state": "COMPLETED", "job_id": "21", "exit_code": "0:0", "fetch_attempts": 0}
+    store.record_transition("first", "run", "fetching", observation=ended, job_id="21")
+    store.request_archive("first", "run", 1)
+    site_removes_the_workspace(site)
+    result_archive.process(lambda _: site)
+    assert store.read("first")["result_archives"][0]["state"] == "pending", "without the end of the lease, nothing proves the loss"
+    campaigns.create(dict(raw, campaign_id="second"))
+    result_archive.process(lambda _: site)
+    record, = store.read("first")["result_archives"]
+    assert record["state"] == "empty" and "removed the scratch workspace" in record["error"]
+    site.observe = lambda *_: {}
+    campaigns.tick("first", adapter=site)
+    campaign = store.read("first")
+    assert campaign["state"] == "failed" and "attestation" in campaign["tasks"][0]["error"]
+    assert store.storage_reservations() == {"scratch": 30, "home": 5}
+
+
+def test_an_unheld_lease_that_the_site_removed_ends_in_a_worker_pass(setup):
+    site, raw = setup
+    campaigns.create(raw)
+    campaigns.cancel("first")
+    site_removes_the_workspace(site)
+    lease.maintain()
+    assert lease.status() == {"phase": "idle", "reason": "the site removed the expired workspace"}
+    assert "scratch" not in campaigns.settings()["storage_index"]["pools"]
+    assert site.calls() == ["allocate"]
+
+
+def test_an_unreadable_workspace_is_not_absent(setup):
+    """A stale mount hides the folder, but the files can still be there."""
+    from controller import scratch_site
+    site, raw = setup
+    folder = site.root / "closed"
+    folder.mkdir()
+    folder.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            scratch_site.missing(folder / "workspace")
+    finally:
+        folder.chmod(0o700)
+    assert scratch_site.missing(folder / "workspace") and not scratch_site.missing(folder)
+
+
+def test_acceptance_with_a_valid_lease_does_not_wait_for_the_storage_index(setup):
+    site, raw = setup
+    campaigns.create(raw)
+    held, release = threading.Event(), threading.Event()
+
+    def scan():
+        with lease.storage_index._lock:
+            held.set()
+            release.wait(20)
+
+    thread = threading.Thread(target=scan)
+    thread.start()
+    held.wait()
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            campaign = pool.submit(campaigns.create, dict(raw, campaign_id="second")).result(timeout=15)
+            assert campaign["state"] == "accepted"
+    finally:
+        release.set()
+        thread.join()
+
+
+def test_an_expired_lease_ends_only_with_proof_of_absence(setup):
+    """An operator can extend the workspace by hand. The controller then reads the new expiry."""
+    site, raw = setup
+    old = campaigns.create(raw)["spec"]["backend"]["remote_root"]
+    path = campaigns.paths.controller_dir() / "backend.json"
+    value = json.loads(path.read_text())
+    value["managed_storage"]["scratch"]["expires_at"] = int(time.time()) - 10
+    campaigns.paths.write_json(path, value)
+    assert campaigns.create(dict(raw, campaign_id="second"))["spec"]["backend"]["remote_root"] == old
+    assert campaigns.settings()["managed_storage"]["scratch"]["expires_at"] > time.time() + lease.DAY
+    assert site.calls() == ["allocate"]
+
+
+def test_a_repeated_lease_failure_is_reported_once(setup, monkeypatch):
+    site, raw = setup
+    campaigns.create(raw)
+    campaigns.cancel("first")
+    failure = ["ssh: connection timed out"]
+    monkeypatch.setattr(site, "command", lambda *a, **k: subprocess.CompletedProcess([], 255, "", failure[0]))
+    with pytest.raises(contract.Unavailable, match="timed out"):
+        lease.maintain()
+    lease.maintain()
+    assert "timed out" in lease.status()["reason"]
+    failure[0] = "workspace missing"
+    with pytest.raises(contract.Unavailable, match="workspace missing"):
+        lease.maintain()
+
+
 def test_an_upload_claim_holds_the_scratch_of_a_cancelled_campaign(setup):
-    """Review finding 1: a cancel ends the campaign, but its upload still writes to scratch."""
+    """A cancel ends the campaign, but its upload still writes to scratch."""
     site, raw = setup
     campaigns.create(raw)
     assert store.claim_staging("first", 0, 1.0)
@@ -465,7 +684,7 @@ def test_an_upload_claim_holds_the_scratch_of_a_cancelled_campaign(setup):
 
 
 def test_manual_handover_waits_for_every_upload_claim_on_the_root(setup, monkeypatch):
-    """Second review, item F: a claim of a campaign outside the handover list still writes to the root."""
+    """A claim of a campaign outside the handover list still writes to the root."""
     import pwd
     site, raw = setup
     live = campaigns.settings()
@@ -481,7 +700,7 @@ def test_manual_handover_waits_for_every_upload_claim_on_the_root(setup, monkeyp
     campaigns.configure(live)
     campaigns.create(raw)
     campaigns.create({**raw, "campaign_id": "other"})
-    assert store.claim_staging("other", 0, 1.0)  # its upload still writes to this scratch root
+    assert store.claim_staging("other", 0, 1.0)
     campaigns.cancel("other")
     inode = directory.stat().st_ino
     campaign = campaigns.cancel("first")

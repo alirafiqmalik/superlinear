@@ -18,9 +18,6 @@ DOC_DIRS = ("skills", "docs")
 ROOT_DOCS = ("README.md", "ARCHITECTURE.md", "CONTEXT.md")
 BANNED = ("pi_taqi_umass_edu", "ahmalik", "autoresearch")
 
-# Guard tests legitimately name the banned tokens in their own assertions, so
-# they are excluded — a guard cannot scan another guard's token list without
-# false-positiving on it.
 EXCLUDED = {Path(__file__).name}
 SKIP_PARTS = {"__pycache__", ".git"}
 
@@ -59,7 +56,7 @@ def test_no_author_identifiers_in_shipped_code():
                 offenders.append(f"{path.relative_to(PLUGIN_ROOT)}: {token}")
     assert not offenders, (
         "author identifiers leaked into shipped code — use neutral "
-        f"placeholders (e.g. pi_yourlab_umass_edu):\n  " + "\n  ".join(offenders)
+        "placeholders (e.g. pi_yourlab_umass_edu):\n  " + "\n  ".join(offenders)
     )
 
 
@@ -104,8 +101,6 @@ def test_noninteractive_ssh_paths_are_bounded():
     for path in candidates:
         if not path.is_file():
             continue
-        # Auth setup only runs local `ssh -G` under a subprocess timeout, and
-        # never opens a cluster connection.
         if path.name in {"release-check", "hpc-ssh-auth-setup"}:
             continue
         for lineno, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
@@ -113,7 +108,7 @@ def test_noninteractive_ssh_paths_are_bounded():
             if not stripped or stripped.startswith("#") or "ssh" not in stripped:
                 continue
             if "RSYNC_RSH" in stripped:
-                continue  # rsync transport setting, not an SSH invocation
+                continue
             if "timeout" not in stripped and "SSH=(" not in stripped:
                 offenders.append(f"{path.relative_to(PLUGIN_ROOT)}:{lineno}")
     assert not offenders, f"unbounded noninteractive SSH calls: {offenders}"

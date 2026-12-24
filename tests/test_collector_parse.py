@@ -22,13 +22,13 @@ def test_parse_partitions_extracts_cpu_and_gpu_types():
 def test_parse_partitions_skips_malformed_row_keeps_good_ones():
     text = (
         "gpu|up|145|1676/1612/0/3288|gpu:a100:4\n"
-        "broken|row\n"  # too few fields
-        "cpu|up|not_a_number|5000/15000/0/20000|(null)\n"  # non-numeric nodes
+        "broken|row\n"
+        "cpu|up|not_a_number|5000/15000/0/20000|(null)\n"
     )
     parts = cp.parse_partitions(text)
     assert set(parts) == {"gpu", "cpu"}
     assert parts["gpu"]["cpus_total"] == 3288
-    assert parts["cpu"]["nodes_total"] == 0  # degrades to 0, doesn't raise
+    assert parts["cpu"]["nodes_total"] == 0
     assert parts["cpu"]["cpus_total"] == 20000
 
 
@@ -68,26 +68,24 @@ def test_parse_nodes_extracts_idle_cpus_and_widened_fields():
 def test_parse_nodes_skips_malformed_row_keeps_good_ones():
     text = (
         "gpu|gpu013|mix|48/16/0/64|515000|120000|gpu:a100:4|gpu:a100:3\n"
-        "gpu|gpu014|idle\n"  # too few fields
-        "cpu|cpu001|idle|0/64/0/64|not_a_number|32000|(null)|(null)\n"  # non-numeric mem
+        "gpu|gpu014|idle\n"
+        "cpu|cpu001|idle|0/64/0/64|not_a_number|32000|(null)|(null)\n"
     )
     nodes = cp.parse_nodes(text)
     by_id = {n["resource_id"]: n for n in nodes}
     assert set(by_id) == {"gpu013", "cpu001"}
     assert by_id["gpu013"]["cpus_idle"] == 16
-    assert by_id["cpu001"]["mem_mb_total"] == 0  # degrades to 0, doesn't raise
+    assert by_id["cpu001"]["mem_mb_total"] == 0
     assert by_id["cpu001"]["mem_mb_free"] == 32000
 
 
 def test_parse_nodes_honest_none_for_missing_freemem_and_gresused():
-    # collector.sh emits an empty field (not the total) when sinfo's
-    # FreeMem is "N/A" or GresUsed is unparseable — honesty guard (§8).
     text = "gpu|gpu013|mix|48/16/0/64|515000||gpu:a100:4|\n"
     nodes = cp.parse_nodes(text)
     n = nodes[0]
     assert n["mem_mb_free"] is None
     assert n["gpus_idle"] is None
-    assert n["mem_mb_total"] == 515000  # total is still known/real
+    assert n["mem_mb_total"] == 515000
     assert n["gpus_total"] == 4
 
 
@@ -95,13 +93,11 @@ def test_build_resource_state_excludes_unknown_gpu_alloc_from_partition_total():
     partitions_text = "gpu|up|2|1676/1612/0/3288|gpu:a100:4\n"
     nodes_text = (
         "gpu|gpu013|mix|48/16/0/64|515000|120000|gpu:a100:4|gpu:a100:3\n"
-        "gpu|gpu014|alloc|64/0/0/64|515000||gpu:a100:4|\n"  # unknown mem/gres
+        "gpu|gpu014|alloc|64/0/0/64|515000||gpu:a100:4|\n"
     )
     recs = cp.build_resource_state(TS, partitions_text, "", "", nodes_text)
     part = next(r for r in recs if r["kind"] == "partition")
     assert part["gpus_total"] == 8
-    # only gpu013 (idle=1, alloc=3) contributes; gpu014 is unknown, excluded
-    # rather than counted as 0 alloc.
     assert part["gpus_alloc"] == 3
     node_recs = {r["resource_id"]: r for r in recs if r["kind"] == "node"}
     assert node_recs["gpu014"]["mem_mb_free"] is None
@@ -185,10 +181,6 @@ def test_parse_task_runs_ignores_missing_or_conflicting_provenance(tmp_path):
 
 
 def test_parse_task_runs_normalizes_uid_suffixed_cancelled_state():
-    # sacct emits `CANCELLED by <uid>` (the cancelling user's uid). Collapse
-    # it to a bare `CANCELLED` so state aggregation is not fragmented into
-    # hundreds of distinct per-uid states; the uid is another user's and is
-    # dropped (privacy-correct). All other states pass through unchanged.
     text = (
         "111|acct|gpu|CANCELLED by 2974|2026-07-22T10:00:00|2026-07-22T10:05:00|"
         "2026-07-22T10:10:00|00:05:00|cpu=8|0:15|300M|01:00:00\n"
@@ -206,8 +198,8 @@ def test_parse_task_runs_skips_truncated_line_keeps_good_ones():
         "62009039|pi_yourlab_umass_edu|gpu|COMPLETED|2026-07-22T10:00:00|"
         "2026-07-22T10:05:00|2026-07-22T10:45:50|00:40:50|"
         "cpu=8,mem=16384M,gres/gpu:a100=1|0:0|1002M|01:00:00\n"
-        "62009040|pi_yourlab_umass_edu|gpu|RUNNING|2026-07-22T11:00:00\n"  # truncated
-        "62009039.batch|pi_yourlab_umass_edu|gpu|COMPLETED|x|x|x|x|x|x|x|x\n"  # sub-step
+        "62009040|pi_yourlab_umass_edu|gpu|RUNNING|2026-07-22T11:00:00\n"
+        "62009039.batch|pi_yourlab_umass_edu|gpu|COMPLETED|x|x|x|x|x|x|x|x\n"
     )
     runs = cp.parse_task_runs(text)
     assert len(runs) == 1
@@ -239,8 +231,8 @@ def test_build_resource_state_emits_node_state_tally_and_gpu_totals():
     recs = cp.build_resource_state(TS, partitions_text, "", "", nodes_text)
     part = next(r for r in recs if r["kind"] == "partition" and r["resource_id"] == "gpu")
     assert part["node_states"] == {"mix": 1, "alloc": 1, "idle": 1, "drain": 1}
-    assert part["gpus_total"] == 12  # 4 + 4 + 4 + 0
-    assert part["gpus_alloc"] == 7  # 3 + 4 + 0 + 0
+    assert part["gpus_total"] == 12
+    assert part["gpus_alloc"] == 7
 
     node_recs = {r["resource_id"]: r for r in recs if r["kind"] == "node"}
     assert node_recs["gpu013"]["gpus_total"] == 4
@@ -251,16 +243,8 @@ def test_build_resource_state_emits_node_state_tally_and_gpu_totals():
     assert node_recs["gpu016"]["gpus_idle"] == 0
 
 
-# --- real unity-slurm-gpu-usage layout + node-GRES fallback -------------------
-
-# Verbatim shape of the deployed wrapper's stdout, captured live: ONE entry
-# per line `type [bar]? alloc/total pending vram cc`, the `[####...]` bar
-# OPTIONAL, plus pseudo-rows (`any`, `unknown`, the latter with no bar and a
-# bare pending count instead of alloc/total), a header, a ruler, and a
-# trailing prose line — see tests/fixtures/gpu_usage_wrapper.txt.
 REAL_GPU_TEXT = (Path(__file__).resolve().parent / "fixtures" / "gpu_usage_wrapper.txt").read_text()
 
-# 8-field per-node rows exactly as collector.sh's awk emits them.
 REAL_NODES_TEXT = (
     "gpu|gpu001|mix|48/16/0/64|515000|120000|gpu:a100:4|gpu:a100:3\n"
     "gpu|gpu002|idle|0/64/0/64|515000|500000|gpu:a100:4|gpu:a100:0\n"
@@ -287,8 +271,6 @@ def test_parse_gpu_types_reads_bar_prefixed_alloc_total_pending_vram_cc():
 
 
 def test_parse_gpu_types_treats_zero_vram_and_cc_as_no_data():
-    # A wrapper row with no real VRAM/CC reading prints bare 0s there; §8
-    # honesty forbids recording that as a fabricated 0 GB / 0.0 CC.
     text = " widget       [##                ] 1/4          0         0         0       \n"
     by_id = {r["resource_id"]: r for r in cp.parse_gpu_types(text)}
     assert by_id["widget"]["alloc"] == 1 and by_id["widget"]["total"] == 4
@@ -297,15 +279,13 @@ def test_parse_gpu_types_treats_zero_vram_and_cc_as_no_data():
 
 
 def test_parse_gpu_types_merges_repeated_type_rows_without_fabricating():
-    # Same type listed twice (Unity lists a100 at 40GB and 80GB): counts sum,
-    # and the disagreeing vram column is OMITTED rather than guessed.
     text = (" a100         [####              ] 40/57         2         40        8.0     \n"
             " a100         [##########        ] 108/100       1         80        8.0     \n")
     by_id = {r["resource_id"]: r for r in cp.parse_gpu_types(text)}
     assert by_id["a100"]["alloc"] == 148 and by_id["a100"]["total"] == 157
     assert by_id["a100"]["pending"] == 3
     assert "vram_gb" not in by_id["a100"]
-    assert by_id["a100"]["compute_capability"] == 8.0  # agrees, so kept
+    assert by_id["a100"]["compute_capability"] == 8.0
 
 
 def test_parse_gpu_types_folds_aliases_and_preserves_the_source_name():
@@ -323,7 +303,7 @@ def test_the_two_canonicalisers_agree():
     cluster with no access to the plugin's lib/. Two copies can drift, and a
     drift here splits one GPU type into two rows in the shared profile."""
     sys.path.insert(0, str(REPO_ROOT))
-    from lib.cluster_config import canonical_gpu_type as shared
+    from lib.gpu_types import canonical_gpu_type as shared
 
     names = ["1080_ti", "2080_ti", "2080-ti", "rtx_8000", "RTX-8000", "titan_x",
              "titan x", "a100", "l40s", "h100", " v100 ", "gpu:unspecified",
@@ -369,9 +349,6 @@ def test_gpu_types_from_nodes_aggregates_measured_gres():
 
 
 def test_gpu_types_from_nodes_excludes_nodes_with_unmeasured_gres_alloc():
-    # Node gpu002 has an EMPTY gres_alloc (collector.sh's honesty guard for an
-    # unreadable GresUsed). It must contribute to neither alloc nor total,
-    # rather than being counted as 0-allocated.
     text = ("gpu|gpu001|mix|48/16/0/64|515000|120000|gpu:a100:4|gpu:a100:3\n"
             "gpu|gpu002|mix|48/16/0/64|515000|120000|gpu:a100:4|\n")
     by_id = {r["resource_id"]: r for r in cp.gpu_types_from_nodes(text)}
@@ -387,9 +364,6 @@ def test_build_resource_state_emits_gpu_type_records_from_the_wrapper():
 
 
 def test_build_resource_state_falls_back_to_node_gres_when_wrapper_is_silent():
-    # The deployed failure mode: unity-slurm-gpu-usage yielded nothing, so the
-    # day's resource_state.jsonl had ZERO gpu_type records even though 813 node
-    # records carried fully measured per-type GRES.
     recs = cp.build_resource_state(TS, "", "", "", REAL_NODES_TEXT)
     gpus = {r["resource_id"]: r for r in recs if r["kind"] == "gpu_type"}
     assert gpus, "node GRES must back-fill gpu_type when the wrapper is silent"
@@ -402,8 +376,6 @@ def test_build_resource_state_emits_no_gpu_types_when_no_source_yields_any():
     recs = cp.build_resource_state(TS, "", "", "", "cpu|cpu001|idle|0/64/0/64|515000|500000|(null)|(null)\n")
     assert not [r for r in recs if r["kind"] == "gpu_type"]
 
-
-# ─── hardware is a device, never a queue ─────────────────────────────────────
 
 def test_a_known_gpu_type_is_the_hardware():
     from collector_parse import derive_hardware
@@ -431,7 +403,6 @@ def test_hardware_never_takes_a_partition_name():
     from collector_parse import derive_hardware
     for part in ("gpu", "gpu-preempt", "gpu,gpu-preempt", "cpu-preempt",
                  "superpod-a100", "uri-gpu"):
-        # the partition is not even an argument any more — it cannot leak in
         assert derive_hardware(None, {"gpus": 1}) != part
         assert derive_hardware(None, {}) != part or part == "cpu"
 

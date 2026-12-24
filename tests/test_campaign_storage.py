@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import threading
 import urllib.request
@@ -9,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+import legacy_archive
 from controller import bundle_storage, campaign_contract as contract, campaign_lifecycle as lifecycle
 from controller import campaign_store as store, campaigns, storage_cli, serve, telemetry
 from controller.campaign_slurm import SlurmAdapter
@@ -27,7 +29,7 @@ def seed_legacy(raw):
     inventory = contract.inventory(spec["bundle"])
     request_hash = contract.digest({"spec": spec, "source_sha256": inventory["sha256"]})
     archive, recorded = storage_cli.legacy_paths(identity)
-    contract.snapshot(spec["bundle"], inventory, archive)
+    legacy_archive.snapshot(spec["bundle"], inventory, archive)
     spec.update(bundle_manifest=inventory, backend=campaigns.settings())
     recorded.write_text(json.dumps(spec))
     store.accept(identity, spec, request_hash, [], {"source_sha256": inventory["sha256"], "task_count": 1})
@@ -37,7 +39,7 @@ def seed_legacy(raw):
 def complete_legacy(identity):
     store.record_intent(identity, "evaluate", lifecycle.intent(1, "legacy-job"))
     submission = {"outcome": "accepted", "job_id": "17"}
-    store.record_submission(identity, "evaluate", 1, submission, lifecycle.submitted(submission))
+    store.record_submission(identity, "evaluate", 1, submission, lifecycle.submitted(submission, now=0, retry_backoff_seconds=1))
     artifact = store.root(identity) / "results" / "evaluate" / "result.json"
     artifact.parent.mkdir(parents=True)
     contents = b'{"verified":true}\n'
@@ -255,7 +257,7 @@ def test_storage_operator_journey(tmp_data_dir, tmp_path, monkeypatch):
 
 
 def test_retirement_waits_for_an_upload_claim(tmp_data_dir, tmp_path):
-    """Review finding 1: an upload can still read the legacy archive after its campaign ended."""
+    """An upload can still read the legacy archive after its campaign ended."""
     source = tmp_path / "source"
     source.mkdir()
     (source / "test").write_text("scientific input")
@@ -269,3 +271,20 @@ def test_retirement_waits_for_an_upload_claim(tmp_data_dir, tmp_path):
     assert archive.is_file()
     store.release_staging("past")
     assert storage_cli.retire_campaign("past")["outcome"] == "retired"
+
+
+def test_a_retirement_preview_does_not_migrate_the_journal(tmp_data_dir, tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "test").write_text("scientific input")
+    seed_legacy(declaration(source, "past"))
+    journal = tmp_data_dir / "controller" / "campaigns.db"
+    with sqlite3.connect(journal) as con:
+        con.execute("DROP TABLE campaign_bundles")
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "hpc-campaign-storage"
+    preview = subprocess.run([str(script), "--data-dir", str(tmp_data_dir), "retire", "past"],
+                             capture_output=True, text=True, timeout=20)
+    assert json.loads(preview.stdout)["campaigns"][0]["outcome"] == "held"
+    with sqlite3.connect(journal) as con:
+        assert not con.execute("SELECT 1 FROM sqlite_master WHERE name='campaign_bundles'").fetchone()

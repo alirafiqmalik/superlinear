@@ -12,19 +12,21 @@ def task(state, attempt=1, eligible_at=0, observation=None, depends_on=()):
     return {"task_id": "t", "state": state, "attempt": attempt, "eligible_at": eligible_at,
             "observation": observation, "spec": {"depends_on": list(depends_on)}}
 
-def seen(state, **extra):                      # as observe() returns it
+def seen(state, **extra):
     return {"job_id": "123", "state": state, **extra}
 
-def kept(state, fetch_attempts=0, **extra):    # as the lifecycle records it
+def kept(state, fetch_attempts=0, **extra):
     return {"job_id": "123", "state": state, **extra, "fetch_attempts": fetch_attempts}
 
-def step(state, fields):                       # a Step: the next state and the fields to record
+def step(state, fields):
     return (state, fields)
 
 OBS = {"cancelling": False, "max_attempts": 2, "now": 50}
 SAL = {"cancelling": False, "retry_backoff_seconds": 60, "now": 1000}
 UND = {"conflict": False, "max_fetch_attempts": 5, "retry_backoff_seconds": 60, "now": 1000}
 ADM = {"cancelling": False, "now": 50}
+SUB = {"now": 1000, "retry_backoff_seconds": 60}
+WITHDRAWN = "the submission gave no job; the controller withdrew the attempt"
 M = {"files": [], "controller_files": [], "missing": [], "hardware": {}, "attempt": 1, "job_id": "123"}
 
 
@@ -35,18 +37,25 @@ def J(observation):
 ROWS = [
     ("L01", "intent", (2, 'job-2'), {}, ("submitting", {"attempt": 2, "job_name": "job-2", "job_id": None, "error": None, "observation": None, "eligible_at": 0})),
     ("L02", "uncertain_receipt", ('ssh reset',), {}, {"outcome": "uncertain", "error": "ssh reset"}),
-    ("L03", "submitted", ({'outcome': 'accepted', 'job_id': '123'},), {}, step("accepted", {"job_id": "123", "error": None})),
-    ("L04", "submitted", ({'outcome': 'accepted', 'job_id': '12a'},), {}, step("uncertain", {"job_id": "12a", "error": None})),
-    ("L05", "submitted", ({'outcome': 'accepted'},), {}, step("uncertain", {"job_id": None, "error": None})),
-    ("L06", "submitted", ({'outcome': 'rejected', 'error': 'job script staging failed: disk full'},), {}, step("rejected", {"job_id": None, "error": "job script staging failed: disk full"})),
-    ("L07", "submitted", ({'outcome': 'uncertain', 'error': 'submission receipt missing'},), {}, step("uncertain", {"job_id": None, "error": "submission receipt missing"})),
-    ("L08", "submitted", ({},), {}, step("uncertain", {"job_id": None, "error": None})),
-    ("L09", "observed", (task('submitting'), None), {**OBS}, (step("uncertain", {"error": "interrupted submission; reconcile by unique job name before any retry"}), None)),
-    ("L10", "observed", (task('submitting'), {}), {**OBS}, (step("uncertain", {"error": "interrupted submission; reconcile by unique job name before any retry"}), None)),
-    ("L11", "observed", (task('uncertain'), None), {**OBS}, (None, None)),
+    ("L03", "submitted", ({'outcome': 'accepted', 'job_id': '123'},), {**SUB}, step("accepted", {"job_id": "123", "error": None})),
+    ("L04", "submitted", ({'outcome': 'accepted', 'job_id': '12a'},), {**SUB}, step("uncertain", {"job_id": "12a", "error": None, "eligible_at": 1600})),
+    ("L05", "submitted", ({'outcome': 'accepted'},), {**SUB}, step("uncertain", {"job_id": None, "error": None, "eligible_at": 1600})),
+    ("L06", "submitted", ({'outcome': 'rejected', 'error': 'job script staging failed: disk full'},), {**SUB}, step("rejected", {"job_id": None, "error": "job script staging failed: disk full"})),
+    ("L07", "submitted", ({'outcome': 'uncertain', 'error': 'submission receipt missing'},), {**SUB}, step("uncertain", {"job_id": None, "error": "submission receipt missing", "eligible_at": 1600})),
+    ("L07b", "submitted", ({'outcome': 'waiting', 'error': 'QOSMaxSubmitJobPerUserLimit'},), {**SUB}, step("waiting", {"job_id": None, "error": "QOSMaxSubmitJobPerUserLimit", "eligible_at": 1060})),
+    ("L08", "submitted", ({},), {**SUB}, step("uncertain", {"job_id": None, "error": None, "eligible_at": 1600})),
+    ("L09", "observed", (task('submitting'), None), {**OBS}, (step("uncertain", {"error": "interrupted submission; reconcile by unique job name before any retry", "eligible_at": 650}), None)),
+    ("L10", "observed", (task('submitting'), {}), {**OBS}, (step("uncertain", {"error": "interrupted submission; reconcile by unique job name before any retry", "eligible_at": 650}), None)),
+    ("L11", "observed", (task('uncertain', eligible_at=51), None), {**OBS}, (None, None)),
+    ("L11b", "observed", (task('uncertain', eligible_at=50), None), {**OBS}, (None, "withdraw")),
+    ("L11c", "observed", (task('accepted'), None), {**OBS}, (None, None)),
+    ("L11d", "withdrawn", ({'outcome': 'withdrawn'},), {"cancelling": False, "now": 1000}, step("waiting", {"error": WITHDRAWN, "eligible_at": 1000})),
+    ("L11e", "withdrawn", ({'outcome': 'withdrawn'},), {"cancelling": True, "now": 1000}, step("cancelled", {"error": WITHDRAWN, "eligible_at": 1000})),
+    ("L11f", "withdrawn", ({'outcome': 'accepted', 'job_id': '123'},), {"cancelling": False, "now": 1000}, step("accepted", {"job_id": "123", "error": None, "eligible_at": 0})),
+    ("L11g", "withdrawn", ({'outcome': 'uncertain', 'error': 'busy'},), {"cancelling": True, "now": 1000}, step("uncertain", {"error": "busy", "eligible_at": 1600})),
     ("L12", "observed", (task('fetching'), None), {**OBS}, (None, None)),
     ("L13", "observed", (task('submitting'), seen('PENDING')), {**OBS}, (step("accepted", {**J(kept("PENDING")), "error": None}), None)),
-    ("L14", "observed", (task('uncertain'), seen('RUNNING')), {**OBS}, (step("running", {**J(kept("RUNNING")), "error": None}), None)),
+    ("L14", "observed", (task('uncertain'), seen('RUNNING')), {**OBS}, (step("running", {**J(kept("RUNNING")), "eligible_at": 0, "error": None}), None)),
     ("L15", "observed", (task('accepted'), seen('COMPLETING')), {**OBS}, (step("running", {**J(kept("COMPLETING")), "error": None}), None)),
     ("L16", "observed", (task('running'), seen('SUSPENDED')), {**OBS}, (step("accepted", {**J(kept("SUSPENDED")), "error": None}), None)),
     ("L17", "observed", (task('running', observation={'fetch_attempts': 2}), seen('RUNNING')), {**OBS}, (step("running", {**J(kept("RUNNING", 2)), "error": None}), None)),
@@ -120,7 +129,7 @@ ROWS = [
     ("L85", "attempt_outcome", ('waiting', {'state': 'PREEMPTED'}), {}, "PREEMPTED"),
     ("L86", "attempt_outcome", ('cancelled', {'state': 'NODE_FAIL'}), {}, "NODE_FAIL"),
     ("L87", "attempt_outcome", ('blocked', {'state': 'BOOT_FAIL'}), {}, "BOOT_FAIL"),
-    ("L88", "attempt_outcome", ('waiting', None), {}, "waiting"),
+    ("L88", "attempt_outcome", ('waiting', None), {}, "cancelled"),
     ("L89", "attempt_outcome", ('cancelled', {'state': 'CANCELLED'}), {}, "cancelled"),
     ("L90", "attempt_outcome", ('failed', {'state': 'NODE_FAIL'}), {}, "failed"),
     ("L91", "attempt_outcome", ('fetching', {'state': 'PREEMPTED'}), {}, "fetching"),
@@ -137,6 +146,7 @@ def test_state_names_and_sets():
     assert lc.TASK_STATES == {"waiting", "submitting", "uncertain", "accepted", "running", "fetching", "cancelling",
                               "completed", "failed", "rejected", "cancelled", "blocked"}
     assert lc.ACTIVE == {"submitting", "uncertain", "accepted", "running", "fetching", "cancelling"}
+    assert lc.ACTIVE - lc.IN_SLURM == {"fetching"}
     assert lc.TERMINAL == {"completed", "failed", "rejected", "cancelled", "blocked"}
     assert lc.CAMPAIGN_TERMINAL == {"completed", "failed", "cancelled"}
     assert lc.SLURM_TERMINAL == {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "NODE_FAIL", "PREEMPTED",

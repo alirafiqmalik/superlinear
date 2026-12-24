@@ -36,8 +36,10 @@ def _copy(source, target_dir):
 def test_schema_one_journal_migrates_as_before(tmp_data_dir, tmp_path, monkeypatch):
     _one_campaign()
     store.record_intent("study", "a", lifecycle.intent(1, "job-1"))
+    store.record_transition("study", "a", "waiting", observation={"state": "PREEMPTED"})
+    store.record_intent("study", "a", lifecycle.intent(2, "job-2"))
     receipt = {"outcome": "accepted", "job_id": "123"}
-    store.record_submission("study", "a", 1, receipt, lifecycle.submitted(receipt))
+    store.record_submission("study", "a", 2, receipt, lifecycle.submitted(receipt, now=0, retry_backoff_seconds=1))
     store.record_transition("study", "a", "fetching", job_id="123", observation={
         "job_id": "123", "state": "COMPLETED", "exit_code": "0:0", "fetch_attempts": 0,
     })
@@ -47,16 +49,18 @@ def test_schema_one_journal_migrates_as_before(tmp_data_dir, tmp_path, monkeypat
     connection = sqlite3.connect(copied)
     try:
         with connection:
-            connection.execute("UPDATE attempts SET state='fetching'")
+            connection.execute("UPDATE attempts SET state='fetching' WHERE attempt=2")
             connection.execute("ALTER TABLE attempts DROP COLUMN observation")
             connection.execute("UPDATE meta SET value='1' WHERE key='schema_version'")
     finally:
         connection.close()
     monkeypatch.setenv("UNITY_HPC_DATA", str(legacy))
     migrated = store.read("study")
-    assert migrated["attempts"][0]["state"] == "completed"
-    assert migrated["attempts"][0]["observation"] == migrated["tasks"][0]["observation"]
-    assert migrated["attempts"][0]["receipt"] == receipt
+    earlier, latest = migrated["attempts"]
+    assert earlier["attempt"] == 1 and earlier["observation"] is None
+    assert latest["state"] == "completed"
+    assert latest["observation"] == migrated["tasks"][0]["observation"]
+    assert latest["receipt"] == receipt
     assert migrated["tasks"][0]["artifacts"]["complete"]
     connection = sqlite3.connect(copied)
     try:
@@ -161,19 +165,20 @@ def test_download_read_returns_one_tasks_paths_from_a_snapshot(tmp_data_dir):
         connection.execute("DELETE FROM campaigns")
 
         def reads():
-            return store.downloadable("study", "a"), store.downloadable("study", "b"), store.downloadable("study", "c")
+            return [store.result_source("study", task_id, None)[0] for task_id in "abc"]
 
         a, b, missing_task = _joined(_start(reads))
     finally:
         connection.execute("ROLLBACK")
         connection.close()
-    assert a == {"summary.json", "results.jsonl", ".controller/hardware-1.json"}
-    assert b == {"other.json"}
+    assert a["spec"]["outputs"] == ["summary.json", "results.jsonl"]
+    assert a["artifacts"]["controller_files"] == [{"path": ".controller/hardware-1.json"}]
+    assert b["spec"]["outputs"] == ["other.json"]
     assert missing_task is None
     with pytest.raises(FileNotFoundError, match="^unknown campaign: missing$"):
-        store.downloadable("missing", "a")
+        store.result_source("missing", "a", None)
     with pytest.raises(campaign_contract.CampaignError, match="campaign_id"):
-        store.downloadable("../study", "a")
+        store.result_source("../study", "a", None)
 
 
 def test_concurrent_listings_do_not_decode_declarations(tmp_data_dir, monkeypatch):
@@ -279,7 +284,7 @@ def test_submission_outcome_and_receipt_commit_together(tmp_data_dir):
     store.record_intent("study", "a", lifecycle.intent(1, "job-1"))
     cursor = store.results("study")["next_cursor"]
     receipt = {"outcome": "accepted", "job_id": "7"}
-    step = lifecycle.submitted(receipt)
+    step = lifecycle.submitted(receipt, now=0, retry_backoff_seconds=1)
     with pytest.raises(TypeError):
         store.record_submission("study", "a", 1, {**receipt, "bad": object()}, step)
     campaign = store.read("study")
@@ -326,7 +331,7 @@ def test_replayed_observations_publish_only_state_and_queue_changes(tmp_data_dir
     _one_campaign()
     store.record_intent("study", "a", lifecycle.intent(1, "job-1"))
     receipt = {"outcome": "accepted", "job_id": "123"}
-    store.record_submission("study", "a", 1, receipt, lifecycle.submitted(receipt))
+    store.record_submission("study", "a", 1, receipt, lifecycle.submitted(receipt, now=0, retry_backoff_seconds=1))
     polls = [("PENDING", "Priority"), ("PENDING", "Priority"), ("PENDING", "Resources"), ("PENDING", "Resources"),
              ("PENDING", "Priority"), ("RUNNING", None), ("RUNNING", None)]
     published = []
@@ -470,7 +475,7 @@ def test_worker_read_shares_one_snapshot_without_cursor_or_attempt_records(tmp_d
     _one_campaign()
     store.record_intent("study", "a", lifecycle.intent(1, "job-1"))
     receipt = {"outcome": "accepted", "job_id": "7"}
-    store.record_submission("study", "a", 1, receipt, lifecycle.submitted(receipt))
+    store.record_submission("study", "a", 1, receipt, lifecycle.submitted(receipt, now=0, retry_backoff_seconds=1))
     full = store.read("study")
     assert full["attempts"][0]["receipt"] == receipt and full["result_cursor"] > 0
     statements = _traced(monkeypatch)
@@ -478,10 +483,10 @@ def test_worker_read_shares_one_snapshot_without_cursor_or_attempt_records(tmp_d
     reconcile = store.worker_read("study", attempt_identities=True)
     common = {key: value for key, value in full.items() if key not in ("attempts", "result_cursor")}
     assert admission == common
-    assert reconcile == {**common, "attempts": [{"task_id": "a", "attempt": 1, "job_name": "job-1"}]}
-    assert statements.count("BEGIN") == 2  # one snapshot per call
+    assert reconcile == {**common, "attempts": [{"task_id": "a", "attempt": 1, "job_name": "job-1", "job_id": "7", "state": "accepted"}]}
+    assert statements.count("BEGIN") == 2
     assert not [s for s in statements if "MAX(cursor)" in s]
     assert [s for s in statements if "FROM attempts" in s] == [
-        "SELECT task_id,attempt,job_name FROM attempts WHERE campaign_id='study' ORDER BY task_id,attempt"]
+        "SELECT task_id,attempt,job_name,job_id,state FROM attempts WHERE campaign_id='study' ORDER BY task_id,attempt"]
     with pytest.raises(FileNotFoundError):
         store.worker_read("missing")

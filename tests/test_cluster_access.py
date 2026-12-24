@@ -21,6 +21,22 @@ def test_ssh_argv_is_the_config_alias_with_no_extra_options():
     assert cluster_access.ssh_command("unity") == "ssh unity"
 
 
+def test_a_stuck_key_agent_does_not_hold_the_health_route(tmp_path, monkeypatch):
+    key = tmp_path / "key"
+    key.write_text("private")
+    monkeypatch.setattr(cluster_access, "_ssh_config", lambda host: (str(key), None))
+    asked = []
+    def run(argv, *, timeout, **kwargs):
+        asked.append(argv[0])
+        if argv[0] == "ssh-keygen" or len(asked) == 1:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return subprocess.CompletedProcess(argv, 0, "256 SHA256:abc key (ED25519)\n", "")
+    monkeypatch.setattr(cluster_access.subprocess, "run", run)
+    assert cluster_access.identity_status("unity")["needs_passphrase"] is True
+    status = cluster_access.identity_status("unity")
+    assert asked == ["ssh-add", "ssh-add", "ssh-keygen"] and status["unlocked"] is False
+
+
 def test_ssh_argv_can_pin_an_identity_file():
     assert cluster_access.ssh_argv("unity", "~/.ssh/cluster") == [
         "ssh", "-i", "~/.ssh/cluster", "unity",
@@ -97,7 +113,6 @@ def test_unlock_adds_the_key_and_never_returns_the_passphrase(ssh_tools, key, tm
     assert report["remembered"] is True
     assert "secret-pass" not in str(report)
     calls = ssh_tools.calls()
-    # The whole environment of every tool call, not only the recorded keys.
     assert calls and all(call["env_leaks"] == [] for call in calls)
     added = next(c for c in calls if c["argv"] == ["ssh-add", str(key)])
     assert added["askpass"] == "secret-pass"

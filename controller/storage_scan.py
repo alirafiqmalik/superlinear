@@ -32,9 +32,7 @@ import time
 
 LARGE_FILE = 256 * 1024 * 1024
 MIN_ROOT_DEPTH = 3
-#: A folder with one of these names is never entered, indexed, or reclaimed.
 DENIED_PARTS = frozenset({".secrets", ".ssh", ".gnupg", ".aws", ".kube", ".docker"})
-#: A file matching one of these patterns is never counted or listed.
 CREDENTIAL_PATTERNS = ("client_secret*.json", "token.json", "token_*.json", "token-*.json", "service-account*.json", "credentials*.json",
                        "*.pem", "*.key", "*.p12", "*.pfx", "*.kdbx", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*",
                        ".netrc", ".pgpass", ".git-credentials", ".npmrc", ".pypirc", ".env", ".env.*")
@@ -143,7 +141,7 @@ def scan(roots, depth, threads):
                                     work.put((device, full, child, full if child <= depth else key))
                                 continue
                             if not stat.S_ISREG(info.st_mode):
-                                continue  # symlinks, sockets, and devices hold no data of their own
+                                continue
                             if is_credential_name(name):
                                 excluded += 1
                                 continue

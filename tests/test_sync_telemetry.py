@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,7 +29,6 @@ def _good_slots(day, n=96, rid="a100"):
 
 
 def _bad_slots(day, n=96):
-    # slots counted (all_slots) but no computable util -> rows_emitted=0 -> not fully
     return [{"ts": f"{day}T{i // 4:02d}:{(i % 4) * 15:02d}:00Z", "kind": "mystery",
              "resource_id": "x"} for i in range(n)]
 
@@ -127,9 +127,7 @@ def test_incomplete_remote_day_stays_until_summarised(tmp_path):
 
 
 def test_broken_source_aborts_without_wiping_archive(tmp_path):
-    # A dry-run rsync that itself FAILS (bad/unreachable source) must abort
-    # before the real pull, leaving the existing local archive untouched.
-    src = tmp_path / "does-not-exist"  # never created: rsync exits non-zero
+    src = tmp_path / "does-not-exist"
     data = tmp_path / "data"
     _make_day(data / "telemetry", "2026-07-20", _good_slots("2026-07-20"))
     archive_file = data / "telemetry" / "2026-07-20" / "resource_state.jsonl"
@@ -179,8 +177,6 @@ def _scan_files():
 
 
 def test_only_sync_script_mutates_the_local_telemetry_archive():
-    # (a) No Python file writes to paths.telemetry_dir() (reads/globs are fine).
-    #     telemetry_imported_dir() is a DISTINCT name and does not match "telemetry_dir(".
     for p in _scan_files():
         if p.suffix != ".py":
             continue
@@ -188,10 +184,29 @@ def test_only_sync_script_mutates_the_local_telemetry_archive():
             if "telemetry_dir(" in line and any(v in line for v in _WRITE_VERBS):
                 raise AssertionError(f"{p.name} mutates the telemetry archive: {line.strip()}")
 
-    # (b) Only sync-telemetry.sh may rsync into a /telemetry/ destination.
     for p in _scan_files():
         if p.suffix != ".sh":
             continue
         text = p.read_text()
         if "rsync" in text and re.search(r"/telemetry/", text) and p.name != "sync-telemetry.sh":
             raise AssertionError(f"{p.name} rsyncs into telemetry/ but is not the sync driver")
+
+
+def test_a_failed_remote_prune_does_not_fail_the_sync_and_the_next_run_retries(tmp_path):
+    src = tmp_path / "cluster"
+    data = tmp_path / "data"
+    _make_day(src, "2026-05-01", _good_slots("2026-05-01"))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    python = bin_dir / "python3"
+    python.write_text('#!/bin/sh\ncase "$1" in *hpc-remote-prune) exit 1;; esac\n'
+                      f'exec {sys.executable} "$@"\n')
+    python.chmod(0o755)
+
+    result = _run(src, data, PATH=f"{bin_dir}:{os.environ['PATH']}")
+    assert result.returncode == 0, result.stderr
+    assert "remote prune failed" in result.stderr
+    assert (data / "summaries.db").exists()
+
+    assert _run(src, data).returncode == 0
+    assert not (src / "2026-05-01").exists()

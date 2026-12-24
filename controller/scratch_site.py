@@ -64,6 +64,15 @@ def check_outputs(folder, outputs):
                     require(digest == files[name], "output changed since archival")
 
 
+def missing(path):
+    """Only ENOENT proves absence. A stale mount or a refused lookup raises."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
 def check_contents(root, inventory):
     allowed = {"campaigns", "source-cache", "asset-cache"}
     grace = inventory["grace"]
@@ -99,11 +108,15 @@ def check_contents(root, inventory):
                                         owned(part)
                                         require(part.name in ("cache", "home", "tmp", "config", "data", "state",
                                                               "xdg-runtime"), "unknown runtime data")
-                        elif entry.name != "pool":  # a work pool is disposable, its answers are declared outputs
-                            suffixes = {"jobs": [".sh"], "logs": [".out", ".err"], "receipts": ["", ".lock"]}
+                        elif entry.name != "pool":
+                            suffixes = {"jobs": [".sh", ".sh.tmp"], "logs": [".out", ".err"], "receipts": ["", ".lock", ".tmp"]}
                             allowed_files = {job + suffix for job in inventory["jobs"][child.name]
                                              for suffix in suffixes[entry.name]}
+                            markers = {job + ".start" for job in inventory["jobs"][child.name]} if entry.name == "receipts" else ()
                             for path in entry.iterdir():
+                                if path.name in markers and path.is_symlink():
+                                    require(os.readlink(path) in ("started", "withdrawn"), "unknown start marker")
+                                    continue
                                 owned(path, False)
                                 require(path.name in allowed_files, "unknown campaign file")
             continue
@@ -139,7 +152,8 @@ def run(action, request):
         require(anchor.name.startswith(prefix), "manual workspace owner mismatch")
         name = anchor.name[len(prefix):]
         require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", name), "invalid manual name")
-        return {"absent": not lookup(name) and not os.path.lexists(anchor)}
+        require(anchor.parent.is_dir(), "scratch filesystem unavailable")
+        return {"absent": not lookup(name) and missing(anchor)}
     name = request["name"]
     require(re.fullmatch(r"unityctl-[a-z0-9-]+", name), "invalid workspace name")
     user = pwd.getpwuid(os.getuid()).pw_name
@@ -151,7 +165,7 @@ def run(action, request):
     found = lookup(name)
     created = False
     if not found:
-        require(not os.path.lexists(anchor), "unlisted workspace")
+        require(parent.is_dir() and missing(anchor), "unlisted workspace")
         if action == "release":
             return {"released": True}
         require(action == "allocate", "workspace missing")
@@ -191,7 +205,7 @@ def run(action, request):
         if action == "check":
             return {"ready": True}
         site("ws_release", "-F", "workspace", name)
-        require(not lookup(name) and not os.path.lexists(anchor), "release unconfirmed")
+        require(not lookup(name) and missing(anchor), "release unconfirmed")
         return {"released": True}
     return {"proof": proof, "expires_at": found[1]}
 

@@ -72,11 +72,13 @@ def main(argv=None):
             if args.command == "watch":
                 cursor = args.after
                 while True:
+                    campaign = request(args.url, base + "/state")["campaign"]
                     events = request(args.url, base + "/results?after=" + str(cursor))
                     for event in events["events"]:
                         print(json.dumps(event, sort_keys=True), flush=True)
                     cursor = events["next_cursor"]
-                    campaign = request(args.url, base + "/state")["campaign"]
+                    if events["events"]:
+                        continue
                     if campaign["state"] in ("completed", "failed", "cancelled"):
                         return 0 if campaign["state"] == "completed" else 1
                     time.sleep(max(15, args.interval))

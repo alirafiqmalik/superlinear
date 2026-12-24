@@ -28,7 +28,7 @@ def campaign(tmp_data_dir, tmp_path):
     source.mkdir()
     (source / "run.py").write_text("print('task')\n")
     campaigns.configure({"account": "pi_test", "remote_root": "/work/pi_test/controller"})
-    campaigns._write_json(tmp_data_dir / "controller/backend-catalog.json", {
+    campaigns.paths.write_json(tmp_data_dir / "controller/backend-catalog.json", {
         "observed_at": store.now(),
         "nodes": [{"name": "cpu001", "cpus": 8, "memory_mb": 32768,
                    "features": [], "partitions": ["cpu"], "gpus": {}}],

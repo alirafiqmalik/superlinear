@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Storage index of the owned roots. HTTP only: the controller reaches the cluster.
 set -euo pipefail
 PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PYTHONPATH="${PLUGIN_DIR}${PYTHONPATH:+:$PYTHONPATH}"

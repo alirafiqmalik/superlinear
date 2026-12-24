@@ -32,7 +32,6 @@ def backend(tmp_data_dir):
 
 def test_policy_cli_changes_live_placement_and_preserves_unrelated_settings(backend, tmp_path):
     def quotas(command, *, timeout):
-        # A large home pool distinguishes a fixed 30 GB floor from a 10% floor.
         values = {"home": (500, 400, 100), "pi": (1000, 700, 300), "scratch": (1000, 0, 1000)}
         line = " ".join(str(n * GB) for n in values[shlex.split(command)[-1]])
         return subprocess.CompletedProcess(command, 0, line, "")

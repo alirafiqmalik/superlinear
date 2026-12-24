@@ -1,4 +1,4 @@
-"""Immutable bundle bytes. Callers hold the campaign lock while publishing or reading objects."""
+"""Immutable bundle bytes. A publisher holds the campaign lock. A reader holds it, or a staging claim."""
 from __future__ import annotations
 
 import hashlib

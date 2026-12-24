@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from controller import mcp_tools
+from controller import mcp_tools, storage_index
 from controller.http import DEFAULT_PORT, Request, handle
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -174,7 +174,7 @@ def test_campaign_replies_stay_small_with_many_source_files(tmp_data_dir, tmp_pa
     from controller import campaigns, campaign_store as store, catalog
 
     campaigns.configure({"account": "pi_test", "remote_root": "/work/pi_test/controller"})
-    campaigns._write_json(catalog.path(), {"nodes": [{"name": "cpu001", "partitions": ["cpu"],
+    campaigns.paths.write_json(catalog.path(), {"nodes": [{"name": "cpu001", "partitions": ["cpu"],
                                                        "cpus": 16, "memory_mb": 65536}]})
     source = tmp_path / "source"
     source.mkdir()
@@ -241,3 +241,22 @@ def test_backend_tool_summarizes_the_catalog(tmp_data_dir, monkeypatch, action):
     assert report["catalog"]["node_count"] == 2000
     assert report["catalog"]["partition_count"] == 1
     assert json.loads(handle(Request("GET", "/api/v1/backend")).body)["catalog"] == observed
+
+
+def test_a_tool_error_repeats_the_http_status_in_its_text(tmp_data_dir):
+    is_error, result = call("unity_campaign_status", {"campaign_id": "missing"})
+    assert is_error and result["status"] == 404
+
+
+def test_a_crashing_tool_answers_with_an_error_and_leaves_the_other_requests_answered(tmp_data_dir, monkeypatch):
+    def crash():
+        raise OSError("index is unreadable")
+
+    monkeypatch.setattr(storage_index, "signal", crash)
+    body = [{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "unity_doctor"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"}]
+    response = handle(Request("POST", "/mcp", body=json.dumps(body).encode()))
+    assert response.status == 200
+    failed, ping = json.loads(response.body)
+    assert failed["id"] == 1 and "index is unreadable" in failed["error"]["message"]
+    assert ping == {"jsonrpc": "2.0", "id": 2, "result": {}}

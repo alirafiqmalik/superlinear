@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs
 
 from controller import events, telemetry, campaigns, campaign_lifecycle, campaign_store, catalog, mcp_tools, staging, storage_index, unity_usage_email, usage
 from controller.campaign_contract import CampaignError, safe_id
@@ -23,9 +23,7 @@ class Request:
     path: str
     query: dict[str, list[str]] = field(default_factory=dict)
     body: bytes = b""
-    #: Lower-case header names. The MCP endpoint checks Origin and proxy headers.
     headers: dict[str, str] = field(default_factory=dict)
-    #: The peer address; None for in-process calls.
     client: str | None = None
 
 
@@ -44,7 +42,6 @@ def _json(status: int, payload: Any) -> Response:
 
 
 def _error(status: int, message: str) -> Response:
-    # MCP clients see only the body text, so the body repeats the status they branch on.
     return _json(status, {"ok": False, "error": message, "status": status})
 
 
@@ -92,7 +89,7 @@ def handle(req: Request) -> Response:
         return _json(400, {"ok": False, "error": str(exc), "errors": getattr(exc, "errors", []), "status": 400})
     except FileNotFoundError as exc:
         return _error(404, str(exc))
-    except Exception as exc:  # never crash the server on one bad request
+    except Exception as exc:
         return _error(500, f"controller error: {exc}")
 
 
@@ -254,8 +251,6 @@ def _route(method: str, path: str, req: Request) -> Response:
     if path == "/api/v1/telemetry/sync" and method == "POST":
         body = _read_json(req)
         result = telemetry.start_sync(reason=body.get("reason") or "manual")
-        # 202: the retrieval runs in its own thread, so this answer is only the
-        # decision to start. Clients poll /api/v1/telemetry for the outcome.
         return _json(202 if result.get("started") else 200, result)
 
     if path == "/api/v1/telemetry/settings" and method == "PATCH":
@@ -303,11 +298,7 @@ def _route(method: str, path: str, req: Request) -> Response:
     return _error(404, f"no route {method} {path}")
 
 
-def parse_raw(method: str, url: str, body: bytes = b"") -> Request:
-    parsed = urlparse(url)
-    return Request(
-        method=method,
-        path=parsed.path,
-        query=parse_qs(parsed.query),
-        body=body,
-    )
+def parse_raw(method: str, url: str, body: bytes = b"", headers: dict[str, str] | None = None,
+              client: str | None = None) -> Request:
+    path, _, query = url.partition("?")
+    return Request(method, path, parse_qs(query), body, headers or {}, client)

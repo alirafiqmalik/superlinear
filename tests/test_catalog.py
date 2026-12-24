@@ -11,6 +11,7 @@ import pytest
 from controller import campaigns, catalog
 from controller.campaign_slurm import SlurmAdapter
 from controller.http import Request, handle
+from lib import paths
 
 
 SURVEY = (
@@ -72,7 +73,6 @@ EXPECTED = {
     "fairshare": {"factor": 0.512345, "effective_usage": 0.0123},
 }
 SURVEY_COMMAND = "export PAGER=NONE TZ=UTC LC_ALL=C; set -e; export PATH=/modules/user-resources/bin:$PATH; printf 'NODES\\n'; timeout 25 scontrol show node -o; printf 'PARTITIONS\\n'; timeout 20 scontrol show partition -o; printf 'QOS\\n'; timeout 20 sacctmgr -n -P show qos format=Name,MaxWall,MaxJobsPerUser,MaxSubmitJobsPerUser,MaxTRESPerUser; printf 'ASSOCIATIONS\\n'; timeout 20 sacctmgr -n -P show assoc where user=$(whoami) format=Account,QOS,MaxJobs,MaxSubmitJobs,GrpTRES,MaxWallDurationPerJob; printf 'ACCOUNT_LIMITS\\n'; timeout 20 sacctmgr -n -P show assoc where account=pi_test format=Account,User,GrpTRES,GrpJobs,GrpSubmitJobs; printf 'GROUPS\\n'; id -Gn; printf 'FAIRSHARE\\n'; timeout 15 sshare -U -n -P -o Account,User,FairShare,EffectvUsage"
-# sha256 of SURVEY_COMMAND (the string value): e714a20759a1d5a07262aaddf8395936dc0ec89f398b336da1b5e45cd90ccbae
 T0 = datetime(2026, 11, 12, tzinfo=timezone.utc).timestamp()
 
 
@@ -142,7 +142,7 @@ def test_unreadable_file_reads_as_absent(tmp_data_dir, kind):
 
 def test_stored_file_is_read_without_rewrite(tmp_data_dir):
     value = {**EXPECTED, "observed_at": "2026-11-12T00:00:00+00:00"}
-    campaigns._write_json(tmp_data_dir / "controller/backend-catalog.json", value)
+    campaigns.paths.write_json(tmp_data_dir / "controller/backend-catalog.json", value)
     before, mtime = catalog.path().read_bytes(), catalog.path().stat().st_mtime_ns
     assert catalog.load() == value
     assert catalog.is_fresh(catalog.load(), 3600, T0 + 10)
@@ -165,7 +165,7 @@ def test_refresh_runs_the_unchanged_survey_and_stores_atomically(tmp_data_dir):
 
 def test_failed_survey_keeps_the_stored_catalog(tmp_data_dir):
     value = {**EXPECTED, "observed_at": "2026-11-12T00:00:00+00:00"}
-    campaigns._write_json(tmp_data_dir / "controller/backend-catalog.json", value)
+    campaigns.paths.write_json(tmp_data_dir / "controller/backend-catalog.json", value)
     before = catalog.path().read_bytes()
     adapter = SlurmAdapter({"ssh_host": "alias-x", "account": "pi_test"}, transport=Recorder("", returncode=1))
     with pytest.raises(RuntimeError, match="backend probe failed"):
@@ -191,7 +191,7 @@ def test_backend_route_answers_settings_and_stored_catalog(tmp_data_dir):
     assert set(body) == {"settings", "catalog"}
     assert body["catalog"] == {}
     value = {**EXPECTED, "observed_at": "2026-11-12T00:00:00+00:00"}
-    campaigns._write_json(tmp_data_dir / "controller/backend-catalog.json", value)
+    campaigns.paths.write_json(tmp_data_dir / "controller/backend-catalog.json", value)
     response = handle(Request("GET", "/api/v1/backend"))
     assert response.status == 200
     assert json.loads(response.body)["catalog"] == value
@@ -209,19 +209,16 @@ def test_probe_route_answers_the_refreshed_catalog(tmp_data_dir, monkeypatch):
     assert catalog.load() == body["catalog"]
 
 
-@pytest.mark.parametrize("failing", ["replace", "write"])
+@pytest.mark.parametrize("failing", ["replace", "fsync"])
 def test_failed_save_leaves_no_temporary_file(tmp_data_dir, monkeypatch, failing):
-    catalog._save({"observed_at": "2026-01-01T00:00:00+00:00"})
+    paths.write_json(catalog.path(), {"observed_at": "2026-01-01T00:00:00+00:00"})
     before = catalog.path().read_bytes()
 
     def fail(*_args, **_kwargs):
         raise OSError("disk fault")
 
-    if failing == "replace":
-        monkeypatch.setattr(catalog.os, "replace", fail)
-    else:
-        monkeypatch.setattr(type(catalog.path()), "chmod", fail)
+    monkeypatch.setattr(paths.os, failing, fail)
     with pytest.raises(OSError):
-        catalog._save({"observed_at": "2027-01-01T00:00:00+00:00"})
+        paths.write_json(catalog.path(), {"observed_at": "2027-01-01T00:00:00+00:00"})
     assert catalog.path().read_bytes() == before
     assert [entry.name for entry in catalog.path().parent.iterdir()] == [catalog.path().name]

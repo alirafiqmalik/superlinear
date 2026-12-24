@@ -38,7 +38,6 @@ HERE = Path(__file__).resolve().parent / "campaign_storage"
 RULES = ("ReferenceProtected", "SourceKept", "LegacyKeptWhileActive", "ReadsComplete")
 SHOWN = ("files", "cached", "bundle", "legacy", "terminal", "lock", "doomed", "rdTodo", "readFailed")
 
-# name, why, extra invariants, spec edits (old, new), invariants it must break
 CHECKS = [
     ("model", "the chosen protocol", (), [], ()),
     ("good", "both campaigns publish, a reader materializes from objects, both legacy archives retire",
@@ -56,14 +55,14 @@ CHECKS = [
            "lock = \"free\" /\\ clPc = \"scanned\" /\\ cleans < MaxCleans\n    /\\ lock' = \"clean\" /\\ clPc' = \"selected\"")],
      RULES),
     ("retire-without-replacement", "legacy retires with no committed, verified bundle",
-     (), [("RetireReady(c) == terminal[c] /\\ bundle[c] /\\ Need[c] \\subseteq files", "RetireReady(c) == terminal[c]")],
+     (), [("RetireReady(c) == terminal[c] /\\ rdC # c /\\ bundle[c] /\\ Need[c] \\subseteq files",
+          "RetireReady(c) == terminal[c] /\\ rdC # c")],
      ("SourceKept",)),
     ("retire-active", "legacy retires before the journal records a terminal state",
-     (), [("RetireReady(c) == terminal[c] /\\ bundle[c]", "RetireReady(c) == bundle[c]")],
+     (), [("RetireReady(c) == terminal[c] /\\ ", "RetireReady(c) == ")],
      ("LegacyKeptWhileActive",)),
-    ("reader-without-lock", "the materializing reader runs without campaigns.lock",
-     (), [("    /\\ lock' = \"read\"\n", "    /\\ UNCHANGED lock\n"),
-          ("    /\\ lock' = \"free\"\n    /\\ rdC' = None", "    /\\ UNCHANGED lock\n    /\\ rdC' = None")],
+    ("reader-without-claim", "retirement ignores the staging claim of the reader, which runs without campaigns.lock",
+     (), [("terminal[c] /\\ rdC # c", "terminal[c]")],
      ("ReadsComplete",)),
 ]
 

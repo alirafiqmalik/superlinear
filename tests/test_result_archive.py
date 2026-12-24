@@ -1,6 +1,8 @@
 """Managed attempts through terminal observation, staged files, local retrieval and archive."""
 
+import hashlib
 import json
+import subprocess
 import sys
 import time
 import types
@@ -43,7 +45,7 @@ def attempt(tmp_data_dir, tmp_path, monkeypatch):
         spec["backend"] = backend
         store.accept("study", spec, "request", [], {})
         store.record_intent("study", "prepare", lifecycle.intent(1, "example"))
-        store.record_submission("study", "prepare", 1, {}, lifecycle.submitted({"job_id": "21", "outcome": "accepted"}))
+        store.record_submission("study", "prepare", 1, {}, lifecycle.submitted({"job_id": "21", "outcome": "accepted"}, now=0, retry_backoff_seconds=1))
         base = Path(scratch["path"]) / "campaigns/study"
         (base / "logs").mkdir(parents=True)
         (base / "logs/example.out").write_text("local diagnostic")
@@ -199,7 +201,7 @@ def test_retry_keeps_previous_receipt_and_reserves_only_increment(attempt, desti
     assert store.read("study")["tasks"][0]["state"] == "waiting"
     assert store.storage_reservations()["home"] == 2
     store.record_intent("study", "prepare", lifecycle.intent(2, "again"))
-    store.record_submission("study", "prepare", 2, {}, lifecycle.submitted({"job_id": "22", "outcome": "accepted"}))
+    store.record_submission("study", "prepare", 2, {}, lifecycle.submitted({"job_id": "22", "outcome": "accepted"}, now=0, retry_backoff_seconds=1))
     (output / "nested/result").write_text("second")
     (output / ".controller/hardware-2.json").write_text(
         json.dumps({"verified": True, "task_id": "prepare", "attempt": 2, "gpus": []}))
@@ -508,18 +510,84 @@ def test_drive_read_after_transfer_and_restart(attempt, monkeypatch):
         assert source.read() == b"value"
 
 
-def test_protected_copy_survives_missing_scratch(attempt):
-    adapter, output, _, live = attempt(destination="local", result_bytes=4)
+def test_protected_drive_copy_survives_missing_scratch(attempt):
+    adapter, output, _, _ = attempt(result_bytes=4)
     archive.process(lambda _: adapter)
     (output / "nested/result").unlink()
     archive.process(lambda _: adapter)
     record, = store.read("study")["result_archives"]
     assert record["state"] == "protected" and record["manifest"][0]["recovery"]
+    assert "no longer matches" in record["error"]
     archive.use_recovery(record)
+    assert record["state"] == "local"
+
+
+def test_a_local_result_that_cannot_be_staged_still_ends_its_task(attempt):
+    """The verified controller copy is the final result of result_storage local, so staging on home or PI is optional."""
+    adapter, output, target, live = attempt(destination="local", result_bytes=4)
+    archive.process(lambda _: adapter)
+    record, = store.read("study")["result_archives"]
+    assert record["state"] == "local_verified" and record["staged_bytes"] == 0 and not target.exists()
+    causes = [e["payload"]["error"] for e in store.results("study")["events"] if e["payload"].get("state") == "protected"]
+    assert len(causes) == 1 and "5 bytes, more than the 4 left of result_bytes" in causes[0]
     worker_pass.tick("study", adapter=adapter)
+    assert store.read("study")["state"] == "completed"
+    archive.reclaim(store.read("study"), "prepare", 1, adapter=adapter, live=live, apply=True)
+    assert not (output / "nested/result").exists() and (output / "ignored").exists()
+    assert store.read("study")["result_archives"][0]["state"] == "reclaimed"
     assert campaigns.artifact("study", "prepare", "nested/result").read_bytes() == b"value"
-    with pytest.raises(contract.CampaignError, match="manual review"):
-        archive.reclaim(store.read("study"), "prepare", 1, adapter=adapter, live=live, apply=True)
+
+
+def test_a_removal_needs_proof_that_a_folder_never_existed(tmp_path):
+    """An unmounted or unreadable result root must not look like a finished removal."""
+    from controller import result_snapshot
+    anchor = tmp_path / "home"
+    request = {"action": "remove", "anchor": str(anchor), "source": str(anchor / "owned/a1"), "names": ["out"], "expected": []}
+    with pytest.raises(FileNotFoundError):
+        result_snapshot.run(request)
+    (anchor / "owned").mkdir(parents=True)
+    assert result_snapshot.run(request) == []
+    with pytest.raises(FileNotFoundError):
+        result_snapshot.run({key: value for key, value in request.items() if key != "anchor"})
+    (anchor / "owned").chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            result_snapshot.run(request)
+    finally:
+        (anchor / "owned").chmod(0o700)
+
+
+def test_a_protected_local_result_of_an_older_controller_is_published(attempt):
+    adapter, output, _, _ = attempt(destination="local")
+    record, = store.read("study")["result_archives"]
+    path = archive._local(record) / "nested/result"
+    path.parent.mkdir(parents=True)
+    path.write_text("value")
+    receipt = {"path": "nested/result", "size_bytes": 5, "sha256": hashlib.sha256(b"value").hexdigest(), "recovery": True}
+    record["manifest"] = [receipt]
+    store.update_archive(record, "protected", error="staging blocked")
+    (output / "nested/result").unlink()
+    path.write_text("other")
+    archive.process(lambda _: adapter)
+    record, = store.read("study")["result_archives"]
+    assert record["state"] == "protected" and "a copy differs" in record["error"]
+    path.write_text("value")
+    archive.process(lambda _: adapter)
+    assert store.read("study")["result_archives"][0]["state"] == "local_verified"
+
+
+def test_the_archive_error_gives_the_cause_without_a_path(attempt, monkeypatch):
+    adapter, output, _, _ = attempt()
+    monkeypatch.setattr(archive.managed_storage, "_quota", lambda *_: None)
+    archive.process(lambda _: adapter)
+    record, = store.read("study")["result_archives"]
+    assert record["state"] == "protected" and "home writable directory quota could not be verified" in record["error"]
+    def lost(*args, **kwargs):
+        raise subprocess.TimeoutExpired("ssh /private/path", 1)
+    monkeypatch.setattr(adapter, "command", lost)
+    archive.process(lambda _: adapter)
+    error = store.read("study")["result_archives"][0]["error"]
+    assert "a remote command or a transfer failed" in error and "/private" not in error
 
 
 def test_local_reclamation_requires_intact_destination(attempt):

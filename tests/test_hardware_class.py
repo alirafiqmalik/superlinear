@@ -132,6 +132,7 @@ GPU_EXPECTED = r"""#!/usr/bin/env bash
 #SBATCH --constraint=a100-80g&sapphirerapids
 set -euo pipefail
 umask 077
+ln -sT started /work/pi_test/controller/campaigns/study/receipts/study-model-a-0123456789abcdef0123.start 2>/dev/null || test "$(readlink /work/pi_test/controller/campaigns/study/receipts/study-model-a-0123456789abcdef0123.start)" = started || { echo 'The controller withdrew this attempt, or its start marker cannot be read.' >&2; exit 1; }
 export PYTHONPATH=src
 export HPC_TASK_ID=model-a
 export HPC_OUTPUT_DIR=/work/pi_test/controller/campaigns/study/outputs/model-a
@@ -169,6 +170,7 @@ CPU_EXPECTED = r"""#!/usr/bin/env bash
 #SBATCH --mail-type=END,FAIL,TIME_LIMIT,REQUEUE
 set -euo pipefail
 umask 077
+ln -sT started /work/pi_test/controller/campaigns/study/receipts/study-prep-x.start 2>/dev/null || test "$(readlink /work/pi_test/controller/campaigns/study/receipts/study-prep-x.start)" = started || { echo 'The controller withdrew this attempt, or its start marker cannot be read.' >&2; exit 1; }
 export HPC_TASK_ID=prep
 export HPC_OUTPUT_DIR=/work/pi_test/controller/campaigns/study/outputs/prep
 export HPC_ATTEMPT=2
@@ -200,6 +202,7 @@ def test_job_script_is_unchanged_outside_the_embedded_program(settings, task, pl
 def run_job(tmp_path, device_row):
     remote = tmp_path / "remote"
     (remote / "campaigns/study/source").mkdir(parents=True)
+    (remote / "campaigns/study/receipts").mkdir()
     binaries = tmp_path / "bin"
     binaries.mkdir()
     smi = binaries / "nvidia-smi"

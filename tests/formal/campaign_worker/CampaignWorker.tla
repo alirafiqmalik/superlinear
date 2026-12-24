@@ -36,12 +36,16 @@ Campaigns == {Order[i] : i \in 1..Len(Order)}
 (* Task states (controller/campaign_lifecycle.py).  "live" stands for     *)
 (* accepted and running; "done" for every terminal state.                 *)
 Active == {"submitting", "uncertain", "live", "fetching", "cancelling"}
+
+(* lifecycle.IN_SLURM: a job that ended frees its slot, although the      *)
+(* controller still copies its results ("fetching").                      *)
+InSlurm == Active \ {"fetching"}
 TaskStates == Active \cup {"waiting", "done"}
 
 VARIABLES
     task,        \* journal tasks row: [state, attempt, jobKnown (job_id recorded)]
     campaign,    \* journal campaigns.state: "open" | "cancelling" | "done"
-    jobs,        \* Slurm jobs: [task, attempt, status: "live" | "ok" | "infra" | "cancelled"]
+    jobs,        \* Slurm jobs: [task, attempt, status: "live" | "ended" | "infra"], until their task is resolved
     inflight,    \* <<task, attempt>> of sbatch calls whose reply was lost and that can still create a job
     lock,        \* campaigns.lock(): "free" | "worker" | "cancel"
     pc,          \* Worker: "idle" | "reconcile" | "admit" | "intent" | "submitted"
@@ -50,9 +54,9 @@ VARIABLES
     cur,         \* campaign under reconcile or admission, or None
     snap,        \* campaign state from the admission re-read of cur
     cand,        \* task between its intent and its recorded outcome, or None
-    counted,     \* pass-local active totals: the tasks they count
-    running,     \* pass-local active task count of cur
-    reply,       \* the submit reply: None | "accepted" | "lost" | "rejected"
+    counted,     \* pass-local totals: the tasks they count
+    running,     \* pass-local slot count of cur
+    reply,       \* the submit reply: None | "accepted" | "lost" | "rejected" | "waiting"
     cancelOf,    \* campaign whose HTTP cancel holds the lock, or None
     looks,       \* the Slurm answers of this pass: task -> [row, job], each an empty or one-element set
     staged,      \* journal campaigns.staged
@@ -69,14 +73,15 @@ RECURSIVE SumOf(_, _)
 SumOf(f, S) == IF S = {} THEN 0 ELSE LET x == CHOOSE x \in S : TRUE IN f[x] + SumOf(f, S \ {x})
 
 ActiveTasks == {t \in Tasks : task[t].state \in Active}
+SlotTasks == {t \in Tasks : task[t].state \in InSlurm}
 TasksOf(c) == {t \in Tasks : CampaignOf[t] = c}
 
 (* The QOS a job runs under: planner.select uses resources.qos, else the  *)
 (* frozen backend qos of the task's own campaign.                         *)
 EffectiveQos(t) == IF DeclaredQos[t] = NoQos THEN DefaultQos[CampaignOf[t]] ELSE DeclaredQos[t]
 
-(* campaigns.tick admission: the QOS under which active task t counts     *)
-(* while a task of candidate campaign c is admitted.                      *)
+(* campaigns.tick admission: the QOS under which task t, which holds a    *)
+(* slot, counts while a task of candidate campaign c is admitted.         *)
 (*   "candidate-default": resources.qos, else the CANDIDATE campaign's    *)
 (*                        backend qos (the code at ad4db80)               *)
 (*   "own-default":       EffectiveQos(t), the QOS the job runs under     *)
@@ -84,9 +89,9 @@ CountedQos(t, c) ==
     IF QosRule = "candidate-default" /\ DeclaredQos[t] = NoQos THEN DefaultQos[c] ELSE EffectiveQos(t)
 SameQos(c, q) == {t \in counted : CountedQos(t, c) = q}
 
-(* The active tasks counted against the account job limits:               *)
+(* The slots counted against the account job limits:                      *)
 (*   "same-qos":   the same-QOS tasks only (the code at ad4db80)          *)
-(*   "all-active": every active task                                      *)
+(*   "all-active": every task that holds a slot                           *)
 AccountCount(c, q) == IF AccountRule = "same-qos" THEN Cardinality(SameQos(c, q)) ELSE Cardinality(counted)
 
 CurrentJob(t) == {j \in jobs : j.task = t /\ j.attempt = task[t].attempt}
@@ -160,6 +165,7 @@ ReconcileBegin ==
 (* _reconcile: lifecycle.observed for one active task whose record is     *)
 (* still the one that the query was for.  A live job of a cancelling      *)
 (* campaign is scancelled (CANCEL_JOB) and the task records cancelling.   *)
+(* The job can live on for a while after scancel.                         *)
 (* The job can have moved on since the query.                             *)
 Observe(t) ==
     /\ pc = "reconcile" /\ cur = CampaignOf[t]
@@ -175,23 +181,46 @@ Observe(t) ==
                   seen == IF ~live THEN "fetching"
                           ELSE IF campaign[cur] = "cancelling" THEN "cancelling" ELSE "live"
               IN /\ task' = [task EXCEPT ![t].state = seen, ![t].jobKnown = TRUE]
-                 /\ jobs' = IF live /\ campaign[cur] = "cancelling" /\ j \in jobs
-                              THEN (jobs \ {j}) \cup {[j EXCEPT !.status = "cancelled"]}
-                              ELSE jobs
+                 /\ \/ UNCHANGED jobs
+                    \/ /\ live /\ campaign[cur] = "cancelling" /\ j \in jobs
+                       /\ jobs' = (jobs \ {j}) \cup {[j EXCEPT !.status = "ended"]}
     /\ UNCHANGED <<campaign, inflight, lock, pc, todo, reconciled, cur, snap, cand, counted, running, reply, cancelOf, staging>>
+
+(* _reconcile, WITHDRAW: SlurmAdapter.withdraw for an uncertain attempt   *)
+(* that Slurm does not show.  Under the receipt lock, one new symbolic    *)
+(* link on Unity decides between the attempt's job ("started") and the    *)
+(* controller ("withdrawn").  A job that did not start before the link    *)
+(* then does no work, also a job that sbatch creates later, so it leaves  *)
+(* jobs and inflight here.  A receipt gives the job id.  Any other answer *)
+(* changes nothing.  The journal write after the link can fail.           *)
+Withdraw(t) ==
+    /\ pc = "reconcile" /\ cur = CampaignOf[t]
+    /\ task[t].state = "uncertain" /\ task[t] \in looks[t].row /\ looks[t].job = {}
+    /\ task[t].attempt < MaxAttempts \/ campaign[cur] = "cancelling"
+    /\ looks' = [looks EXCEPT ![t] = NoLook]
+    /\ LET mine == CurrentJob(t)
+           given == [task EXCEPT ![t].state = IF campaign[cur] = "cancelling" THEN "done" ELSE "waiting"]
+       IN \/ /\ \A j \in mine : j.status = "live"
+             /\ jobs' = jobs \ mine
+             /\ inflight' = inflight \ {<<t, task[t].attempt>>}
+             /\ task' \in {given, task}
+          \/ /\ mine # {}
+             /\ task' = [task EXCEPT ![t].state = "live", ![t].jobKnown = TRUE]
+             /\ UNCHANGED <<jobs, inflight>>
+    /\ UNCHANGED <<campaign, lock, pc, todo, reconciled, cur, snap, cand, counted, running, reply, cancelOf, staging>>
 
 (* _reconcile after a terminal observation: SALVAGE records cancelled or  *)
 (* a bounded infrastructure retry (lifecycle.salvaged); RETRIEVE records  *)
-(* delivered() or undelivered().  A transfer retry keeps fetching.        *)
+(* delivered() or undelivered().  A transfer retry keeps fetching.  No     *)
+(* step reads the ended job again, so it leaves jobs here.                *)
 Resolve(t) ==
     /\ pc = "reconcile" /\ cur = CampaignOf[t]
     /\ task[t].state = "fetching"
     /\ LET j == TheJob(t) IN
        task' = [task EXCEPT ![t].state =
-                  IF j.status = "cancelled" \/ campaign[cur] = "cancelling" THEN "done"
-                  ELSE IF j.status = "infra" /\ task[t].attempt < MaxAttempts THEN "waiting"
-                  ELSE "done"]
-    /\ UNCHANGED <<campaign, jobs, inflight, memory>>
+                  IF j.status = "infra" /\ campaign[cur] # "cancelling" THEN "waiting" ELSE "done"]
+    /\ jobs' = jobs \ {TheJob(t)}
+    /\ UNCHANGED <<campaign, inflight, memory>>
 
 (* _reconcile end (cancel_request for a cancelling campaign), roll_up,    *)
 (* _resolved: the campaign joins the admission list.                      *)
@@ -207,25 +236,28 @@ ReconcileEnd ==
     /\ UNCHANGED <<jobs, inflight, lock, pc, snap, cand, counted, running, reply, cancelOf, staging>>
 
 (* An exception in _reconcile: _campaign_failed, and the campaign is left *)
-(* out of admission.  Writes made before it stay.                         *)
+(* out of admission.  Writes made before it stay.  A failure for one task *)
+(* or a failed scancel ends here too, after its siblings advanced and a   *)
+(* cancelling campaign fenced its waiting tasks.                          *)
 ReconcileFails ==
     /\ pc = "reconcile" /\ cur # None
+    /\ task' \in {task, IF campaign[cur] = "cancelling" THEN Fenced(cur) ELSE task}
     /\ todo' = Tail(todo)
     /\ cur' = None
     /\ looks' = Used(cur)
-    /\ UNCHANGED <<task, campaign, jobs, inflight, lock, pc, reconciled, snap, cand, counted, running, reply, cancelOf, staging>>
+    /\ UNCHANGED <<campaign, jobs, inflight, lock, pc, reconciled, snap, cand, counted, running, reply, cancelOf, staging>>
 
-(* Admission starts after every reconcile: store.tasks_in_states(ACTIVE)  *)
+(* Admission starts after every reconcile: store.tasks_in_states(IN_SLURM) *)
 (* gives the pass-local totals once.                                      *)
 AdmitStart ==
     /\ pc = "reconcile" /\ cur = None /\ todo = <<>>
     /\ pc' = "admit"
     /\ todo' = reconciled
-    /\ counted' = ActiveTasks
+    /\ counted' = SlotTasks
     /\ UNCHANGED <<task, campaign, jobs, inflight, lock, reconciled, cur, snap, cand, running, reply, cancelOf, looks, staging>>
 
 (* Admission re-reads the next campaign: it skips a terminal one, else it *)
-(* counts the campaign's active tasks (running) and reads its state.      *)
+(* counts the campaign's slots (running) and reads its state.             *)
 AdmitBegin ==
     /\ pc = "admit" /\ cur = None /\ todo # <<>>
     /\ LET c == Head(todo) IN
@@ -234,7 +266,7 @@ AdmitBegin ==
               /\ UNCHANGED <<cur, snap, running>>
          ELSE /\ cur' = c
               /\ snap' = campaign[c]
-              /\ running' = Cardinality(ActiveTasks \cap TasksOf(c))
+              /\ running' = Cardinality(SlotTasks \cap TasksOf(c))
               /\ UNCHANGED todo
     /\ UNCHANGED <<task, campaign, jobs, inflight, lock, pc, reconciled, cand, counted, reply, cancelOf, looks, staging>>
 
@@ -272,24 +304,29 @@ NewJob(t) == [task |-> t, attempt |-> task[t].attempt, status |-> "live"]
 (* SlurmAdapter.submit: one remote command writes the script and runs     *)
 (* sbatch under the receipt flock.  A raised call or a missing receipt    *)
 (* gives uncertain_receipt, and the remote sbatch can still create the    *)
-(* job later.  Only an explicit refusal proves rejection.                 *)
+(* job later.  Only an explicit refusal proves rejection.  A full submit  *)
+(* limit, or a job script that did not arrive, proves that no job exists  *)
+(* and that a later try can succeed ("waiting").                          *)
 Submit ==
     /\ pc = "intent"
     /\ \/ /\ jobs' = jobs \cup {NewJob(cand)} /\ reply' = "accepted" /\ UNCHANGED inflight
        \/ /\ jobs' = jobs \cup {NewJob(cand)} /\ reply' = "lost" /\ UNCHANGED inflight
        \/ /\ inflight' = inflight \cup {<<cand, task[cand].attempt>>} /\ reply' = "lost" /\ UNCHANGED jobs
-       \/ /\ reply' = "rejected" /\ UNCHANGED <<jobs, inflight>>
+       \/ /\ reply' \in {"rejected", "waiting"} /\ UNCHANGED <<jobs, inflight>>
     /\ pc' = "submitted"
     /\ UNCHANGED <<task, campaign, lock, todo, reconciled, cur, snap, cand, counted, running, cancelOf, looks, staging>>
 
 (* lifecycle.submitted + store.record_submission; an active outcome joins *)
-(* the pass-local totals and the campaign's running count.                *)
+(* the pass-local totals and the campaign's running count.  A waiting     *)
+(* outcome takes the attempt number back.                                 *)
 RecordSubmission ==
     /\ pc = "submitted"
     /\ LET next == CASE reply = "accepted" -> "live"
                      [] reply = "lost" -> "uncertain"
                      [] reply = "rejected" -> "done"
-       IN /\ task' = [task EXCEPT ![cand].state = next, ![cand].jobKnown = (reply = "accepted")]
+                     [] reply = "waiting" -> "waiting"
+       IN /\ task' = [task EXCEPT ![cand].state = next, ![cand].jobKnown = (reply = "accepted"),
+                                  ![cand].attempt = IF next = "waiting" THEN @ - 1 ELSE @]
           /\ counted' = IF next \in Active THEN counted \cup {cand} ELSE counted
           /\ running' = IF next \in Active THEN running + 1 ELSE running
     /\ pc' = "admit"
@@ -302,7 +339,7 @@ RecordSubmission ==
 (* the journal.                                                           *)
 RecordSubmissionFails ==
     /\ pc = "submitted"
-    /\ counted' = ActiveTasks
+    /\ counted' = SlotTasks
     /\ todo' = Tail(todo)
     /\ cur' = None
     /\ cand' = None
@@ -331,8 +368,9 @@ PassEnd ==
 
 -----------------------------------------------------------------------------
 (* campaigns.cancel holds campaigns.lock(): record cancelling, scancel    *)
-(* the recorded job ids of active tasks, record waiting tasks cancelled,  *)
-(* then store.roll_up.                                                    *)
+(* the recorded job ids of the active tasks whose job has not ended,      *)
+(* record waiting tasks cancelled, then store.roll_up.  A scancel that    *)
+(* fails is recorded, and Observe sends it again.                         *)
 CancelBegin(c) ==
     /\ lock = "free"
     /\ campaign[c] # "done"
@@ -343,10 +381,11 @@ CancelBegin(c) ==
 
 CancelEnd ==
     /\ lock = "cancel"
-    /\ LET known == {t \in TasksOf(cancelOf) : task[t].state \in Active /\ task[t].jobKnown}
+    /\ LET known == {t \in TasksOf(cancelOf) : task[t].state \in Active \ {"fetching"} /\ task[t].jobKnown}
            hit == {j \in jobs : j.status = "live" /\ j.task \in known /\ j.attempt = task[j.task].attempt}
            next == Fenced(cancelOf)
-       IN /\ jobs' = (jobs \ hit) \cup {[j EXCEPT !.status = "cancelled"] : j \in hit}
+       IN /\ \E sent \in {hit, {}} :
+                jobs' = (jobs \ sent) \cup {[j EXCEPT !.status = "ended"] : j \in sent}
           /\ task' = next
           /\ campaign' = [campaign EXCEPT ![cancelOf] = RolledUp(cancelOf, next)]
     /\ lock' = "free"
@@ -416,10 +455,11 @@ Recover(c) ==
 
 -----------------------------------------------------------------------------
 (* Slurm: a job ends by itself; a lost sbatch reply can still create the  *)
-(* job later, or never.                                                   *)
+(* job later, or never.  "infra" is an end that lets the task retry, so   *)
+(* the last attempt has only "ended", which also stands for cancelled.    *)
 JobEnds(j) ==
     /\ j.status = "live"
-    /\ \E end \in {"ok", "infra"} : jobs' = (jobs \ {j}) \cup {[j EXCEPT !.status = end]}
+    /\ \E end \in {"ended"} \cup (IF j.attempt < MaxAttempts THEN {"infra"} ELSE {}) : jobs' = (jobs \ {j}) \cup {[j EXCEPT !.status = end]}
     /\ UNCHANGED <<task, campaign, inflight, memory>>
 
 LateSbatch(p) ==
@@ -433,6 +473,7 @@ Next ==
     \/ PassStart
     \/ ReconcileBegin
     \/ \E t \in Tasks : Observe(t)
+    \/ \E t \in Tasks : Withdraw(t)
     \/ \E t \in Tasks : Resolve(t)
     \/ ReconcileEnd
     \/ ReconcileFails
@@ -473,27 +514,27 @@ IntentBeforeSlurm ==
     /\ \A j \in jobs : j.attempt <= task[j.task].attempt
     /\ \A p \in inflight : p[2] <= task[p[1]].attempt
 
-(* A live Slurm job, or an sbatch that can still create one, is the       *)
-(* current attempt of a task that the journal counts as active: no task   *)
-(* runs twice, and no Slurm work escapes the totals.                      *)
+(* A live Slurm job, or an sbatch that can still create one that works,   *)
+(* is the current attempt of a task that holds a slot: no task runs       *)
+(* twice, and no Slurm work escapes the totals.                           *)
 SlurmWorkCounted ==
-    /\ \A j \in jobs : j.status = "live" => task[j.task].state \in Active /\ task[j.task].attempt = j.attempt
-    /\ \A p \in inflight : task[p[1]].state \in Active /\ task[p[1]].attempt = p[2]
+    /\ \A j \in jobs : j.status = "live" => task[j.task].state \in InSlurm /\ task[j.task].attempt = j.attempt
+    /\ \A p \in inflight : task[p[1]].state \in InSlurm /\ task[p[1]].attempt = p[2]
 
-(* The journal's active tasks stay within the controller ceilings and     *)
-(* each campaign's max_concurrent.                                        *)
+(* The slots stay within the controller ceilings and each campaign's      *)
+(* max_concurrent.                                                        *)
 CapacityHeld ==
-    /\ Cardinality(ActiveTasks) <= MaxActive
-    /\ SumOf(Gpus, ActiveTasks) <= MaxGpus
-    /\ \A c \in Campaigns : Cardinality(ActiveTasks \cap TasksOf(c)) <= MaxConcurrent[c]
+    /\ Cardinality(SlotTasks) <= MaxActive
+    /\ SumOf(Gpus, SlotTasks) <= MaxGpus
+    /\ \A c \in Campaigns : Cardinality(SlotTasks \cap TasksOf(c)) <= MaxConcurrent[c]
 
 (* ... within each QOS job limit, counted by the QOS each job runs under, *)
 QosLimitHeld ==
-    \A q \in QosNames : Cardinality({t \in ActiveTasks : EffectiveQos(t) = q}) <= QosJobLimit[q]
+    \A q \in QosNames : Cardinality({t \in SlotTasks : EffectiveQos(t) = q}) <= QosJobLimit[q]
 
 (* ... and within the account job limit, which covers every QOS.          *)
 AccountLimitHeld ==
-    Cardinality(ActiveTasks) <= AccountJobLimit
+    Cardinality(SlotTasks) <= AccountJobLimit
 
 (* After a cancel request is recorded, no task of that campaign records a *)
 (* new submission intent.                                                 *)

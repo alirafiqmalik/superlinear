@@ -21,7 +21,7 @@ from lib import paths
 from controller import campaign_contract as contract, campaign_store, campaigns, events
 from controller import drive_catalog, drive_layout, managed_assets, managed_storage, result_archive
 
-ROLES = ("home", "pi")  # the placement order of the storage policy
+ROLES = ("home", "pi")
 _LOCK = "asset-import.lock"
 _ERRORS = (ValueError, OSError, RuntimeError, subprocess.SubprocessError)
 _DESCRIBE = """\
@@ -118,7 +118,7 @@ def _placed(config, asset, adapter):
             reasons.append(reason)
         else:
             raise contract.Unavailable("no persistent location fits the asset: " + ", ".join(reasons))
-        campaigns._write_json(_claim_path(), claim)
+        paths.write_json(_claim_path(), claim)
     try:
         yield role
     finally:
@@ -195,7 +195,7 @@ def restore(names, pins):
             recorded = config[entry.get("location", "pi")]
             if (recorded["eligible"] and "retired_at" not in entry
                     and managed_assets.present(adapter, recorded["path"], asset)):
-                continue  # only the stamp was lost
+                continue
             role, _ = _store(config, asset, adapter, download)
             _activate(settings, {asset["name"]: _entry(entry, role)}, {asset["name"]: entry})
 
@@ -355,7 +355,6 @@ def _retire(settings, now):
         try:
             known = next((entry["backup"] for entry in entries.values() if "backup" in entry), None)
             backup = _back_up(config, asset, campaign_store.asset_project(digest) or "unity-assets", adapter, backup=known)
-            # Record the backup before the removal: a crash then leaves an extra copy, never a lost file.
             saved = {name: {**entry, "backup": backup} for name, entry in entries.items()}
             _activate(settings, saved, entries)
             with _exclusive(_LOCK), campaigns.lock():

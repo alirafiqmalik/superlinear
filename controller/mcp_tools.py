@@ -23,9 +23,6 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 SERVER_NAME = "unity-hpc"
-#: The newest protocol revision this endpoint names when a client asks for an
-#: unknown or pre-HTTP one. The endpoint uses only tools, which every
-#: Streamable HTTP revision defines the same way.
 LATEST_PROTOCOL = "2025-11-25"
 _FIRST_HTTP_PROTOCOL = "2025-03-26"
 _LOOPBACK = ("127.0.0.1", "::1", "localhost")
@@ -100,10 +97,8 @@ def version() -> str | None:
         return None
 
 
-# ---------------------------------------------------------------- tools
-
 def _route(method: str, path: str, query: dict | None = None, payload: Any = None) -> tuple[int, str]:
-    from controller import http  # http routes /mcp here; import late to avoid a cycle
+    from controller import http
     body = json.dumps(payload).encode() if payload is not None else b""
     response = http.handle(http.Request(method=method, path=path,
                                         query={k: [str(v)] for k, v in (query or {}).items()}, body=body))
@@ -197,8 +192,6 @@ def call(name: str, args: dict) -> tuple[int, str]:
     raise KeyError(name)
 
 
-# ---------------------------------------------------------------- JSON-RPC
-
 def _error(ident, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": ident, "error": {"code": code, "message": message}}
 
@@ -213,7 +206,7 @@ def _one(message: Any) -> dict | None:
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
         return _error(None, -32600, "invalid JSON-RPC 2.0 message")
     if "method" not in message:
-        return None  # a client response to a server request; this server sends none
+        return None
     method, ident, params = message["method"], message.get("id"), message.get("params") or {}
     notification = "id" not in message
     try:
@@ -239,10 +232,10 @@ def _one(message: Any) -> dict | None:
                 status, text = 400, json.dumps({"ok": False, "error": str(exc), "status": 400})
             result = {"content": [{"type": "text", "text": text}], "isError": status >= 400}
         elif notification:
-            return None  # notifications/initialized, notifications/cancelled, and others need no reply
+            return None
         else:
             return _error(ident, -32601, f"method not found: {method}")
-    except Exception as exc:  # one failed tool must not break the endpoint
+    except Exception as exc:
         return None if notification else _error(ident, -32603, f"controller error: {exc}")
     return None if notification else {"jsonrpc": "2.0", "id": ident, "result": result}
 

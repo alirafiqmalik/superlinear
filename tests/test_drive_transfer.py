@@ -23,9 +23,6 @@ FOLDER = "folder-AAAAAAAAAA"
 SECRET_VALUES = ("SECRET-REFRESH", "SECRET-CLIENT", "SECRET-ACCESS", "SECRET-KEY")
 
 
-# --- fake Google libraries ----------------------------------------------------------------
-
-
 class FakeHttpError(Exception):
     def __init__(self, status, reason=""):
         super().__init__("raw library text with SECRET-ACCESS and /fake/path")
@@ -51,12 +48,12 @@ class DriveState:
         self.commits = 0
         self.chunk_sizes = []
         self.provide_sha = True
-        self.fail_during_upload_after = None   # raise a network error after this many chunks, nothing stored
-        self.lose_response = False             # store the file, then fail as if the reply never arrived
-        self.preexisting_on_create = None      # create this object just before the commit, to force a 409
-        self.on_create = None                  # hook run before the commit
+        self.fail_during_upload_after = None
+        self.lose_response = False
+        self.preexisting_on_create = None
+        self.on_create = None
         self.next_id = 0
-        self.fail_with = None                  # raise this on the next metadata read
+        self.fail_with = None
         self.can_add = True
 
     def meta(self, file_id, fields):
@@ -207,9 +204,6 @@ def state(monkeypatch):
     return value
 
 
-# --- credentials and source fixtures ------------------------------------------------------
-
-
 def write_private(path, content, mode=0o600):
     path.write_text(json.dumps(content))
     path.chmod(mode)
@@ -278,9 +272,6 @@ class ScriptedAdapter:
         if self.error:
             raise self.error
         return subprocess.CompletedProcess(command, self.returncode, self.stdout, "SECRET-ACCESS /home/x/.secrets")
-
-
-# --- credential directory checks ----------------------------------------------------------
 
 
 def test_valid_oauth_material_is_returned_without_leaking(home):
@@ -428,9 +419,6 @@ def test_unsafe_credentials_stop_an_upload_before_any_drive_call(home, state, so
     clean(caught.value, home)
 
 
-# --- source validation --------------------------------------------------------------------
-
-
 def test_relative_dotted_and_credential_paths_are_rejected(home, state, source):
     path, sha, size = make_file(source, b"data")
     for bad in ("relative.bin", str(source) + "/../archive/result.bin", str(source) + "//result.bin", "/",
@@ -466,7 +454,7 @@ def test_directory_fifo_and_missing_file_are_rejected(home, state, source):
 
 def test_size_and_digest_mismatch_fail_before_credentials_or_drive(home, state, source):
     path, sha, size = make_file(source, b"data")
-    (home.secrets / "token.json").chmod(0o644)  # would fail if credentials were read first
+    (home.secrets / "token.json").chmod(0o644)
     with pytest.raises(drive.DriveTransferError) as caught:
         drive.upload(None, FOLDER, "file-BBBBBBBBBB", str(path), "r.bin", sha, size + 1)
     assert (caught.value.code, caught.value.retryable) == ("verification", False)
@@ -484,9 +472,6 @@ def test_bad_arguments_are_rejected(home, state, source, field, value):
     with pytest.raises(drive.DriveTransferError) as caught:
         drive.upload(None, **args)
     assert caught.value.code == "input" and state.calls == []
-
-
-# --- local route: Drive semantics ---------------------------------------------------------
 
 
 def test_generate_id_uses_drive_pre_generated_ids(home, state):
@@ -688,9 +673,6 @@ def test_service_account_uses_the_drive_scope(home, state, monkeypatch):
     assert seen == [[core.SCOPES[0]]]
 
 
-# --- route B: the same module, run through an adapter -------------------------------------
-
-
 def test_remote_route_runs_isolated_python_with_no_secret_in_command_or_input(home, state, source):
     adapter = RemoteAdapter()
     path, sha, size = make_file(source, b"payload")
@@ -791,9 +773,6 @@ def test_timeouts_grow_with_size_and_are_capped(home):
     assert small < large <= drive.TIMEOUT_CAP
 
 
-# --- the remote program itself ------------------------------------------------------------
-
-
 def test_remote_program_is_standalone_and_compatible_with_python_3_8():
     with open(core.__file__, encoding="utf-8") as handle:
         source = core_source = handle.read()
@@ -803,7 +782,7 @@ def test_remote_program_is_standalone_and_compatible_with_python_3_8():
     imported |= {node.module.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module}
     assert "controller" not in imported and "lib" not in imported
     top_level = {alias.name for node in tree.body if isinstance(node, ast.Import) for alias in node.names}
-    assert not top_level & {"httplib2", "googleapiclient", "google", "google_auth_httplib2"}  # Google imports stay lazy
+    assert not top_level & {"httplib2", "googleapiclient", "google", "google_auth_httplib2"}
     assert core_source.startswith('"""') and "from __future__ import annotations" in core_source
     assert "os.environ" not in source and "getenv" not in source and "print(" not in source and "logging" not in source
 
@@ -814,7 +793,7 @@ def test_program_embeds_the_request_as_one_literal_and_ends_with_the_entry_call(
     assert program.rstrip().splitlines()[-1].startswith("raise SystemExit(run_request(")
     namespace = {}
     tail = program.rstrip().splitlines()[-1]
-    assert ast.literal_eval(tail[len("raise SystemExit(run_request("):-2])  # a plain string literal
+    assert ast.literal_eval(tail[len("raise SystemExit(run_request("):-2])
     assert isinstance(namespace, dict)
 
 

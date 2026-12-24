@@ -1,4 +1,4 @@
-"""Retention: the local tree is the archive; the cluster is staging (I8).
+"""Retention: the local tree is the archive; the cluster is staging.
 
 A pull never deletes a local day. After the rollup, days that are present
 locally, fully summarised, and not today may leave the cluster. summaries.db

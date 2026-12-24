@@ -16,9 +16,7 @@ from lib import paths
 from controller import cluster_access
 
 SESSION_NAME = "unity-hpc"
-#: Scripts the panel and the schedule may run. `loop` stays manual.
 MODES = ("once", "sample", "prune")
-#: How long one sample may run before the SSH call gives up, in seconds.
 SAMPLE_WAIT_S = 600
 _MIN_INTERVAL_MINUTES = 5
 _MAX_INTERVAL_MINUTES = 1440
@@ -143,7 +141,7 @@ def save_session_log(output: str) -> str:
     """Write a remote sample log to the local session store.
 
     Returns the path, or empty when there was nothing to keep. A write
-    fault is swallowed (I6): the pull still runs.
+    fault is swallowed: the pull still runs.
     """
     body = extract_session_log(output)
     if not body:

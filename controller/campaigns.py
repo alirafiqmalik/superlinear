@@ -15,7 +15,6 @@ import stat
 import subprocess
 import threading
 import time
-import uuid
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from pathlib import Path
@@ -33,8 +32,9 @@ DEFAULTS = {"ssh_host": "unity", "ssh_identity": "", "account": "", "remote_root
             "cpu_partitions": ["cpu", "cpu-preempt"], "qos": "normal", "mail_user": "", "poll_seconds": 30, "catalog_max_age_seconds": 3600,
             "max_active_tasks": 32, "max_active_gpus": 32, "max_new_tasks_per_pass": 4, "max_concurrent_stagings": 3, "admission_budget_seconds": 10, "allow_preemptible": True, "sample_gpu_metrics": True, "gpu_idle_limit_seconds": gpu_idle.DEFAULT_LIMIT_SECONDS, "retry_backoff_seconds": 60, "max_fetch_attempts": 5, "storage_index": {}}
 MAX_STAGERS = 8
-OBSERVE_BATCH = 200  # job names in one Slurm query, so that the command line stays short
+OBSERVE_BATCH = 200
 SLOW_PASS_SECONDS = 60
+PASS_END_SECONDS = 200  # one submission in progress: two remote commands of at most 90 s
 
 
 class Signal:
@@ -56,8 +56,8 @@ class Signal:
             self._condition.wait_for(lambda: self._count != seen, seconds)
 
 
-upload_wanted = Signal()  # a campaign was accepted, or an upload ended
-pass_wanted = Signal()    # a campaign was staged, so its tasks can be submitted
+upload_wanted = Signal()
+pass_wanted = Signal()
 _thread = None
 _worker = None
 _transfers = []
@@ -80,7 +80,6 @@ def settings():
         out.update({key: val for key, val in saved.items() if key in DEFAULTS})
     except (OSError, ValueError):
         pass
-    # SSH configuration is controller-owned and already exists for telemetry.
     try:
         telemetry = json.loads((paths.controller_dir() / "telemetry.json").read_text())
     except (OSError, ValueError):
@@ -91,23 +90,6 @@ def settings():
     out["remote_root"] = os.environ.get("UNITY_CONTROLLER_REMOTE_ROOT", out["remote_root"])
     _scratch_defaults(out)
     return out
-
-
-def _write_json(path, value):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
-    with temp.open("x") as stream:
-        os.fchmod(stream.fileno(), 0o600)
-        json.dump(value, stream, indent=2, sort_keys=True)
-        stream.write("\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temp, path)
-    directory = os.open(path.parent, os.O_DIRECTORY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
 
 
 def configure(changes):
@@ -160,7 +142,7 @@ def _configure(changes):
         if not isinstance(value[key], bool):
             raise contract.CampaignError(f"{key} must be boolean")
     scratch_lease.configure(value, settings())
-    _write_json(paths.controller_dir() / "backend.json", value)
+    paths.write_json(paths.controller_dir() / "backend.json", value)
     value.pop("_lease", None)
     return value
 
@@ -213,8 +195,6 @@ def create(raw):
         raise contract.Conflict("bundle digest does not match declaration")
     request_hash = contract.digest({"spec": specification, "source_sha256": bundle["sha256"]})
     identity = specification["campaign_id"]
-    # An accepted declaration is immutable. Identical HTTP retries can read it
-    # without waiting for a worker's bounded remote source-staging operation.
     try:
         accepted = store.read(identity)
     except FileNotFoundError:
@@ -254,7 +234,7 @@ def _accept(specification, bundle, request_hash):
                 backend.pop(key)
             locations = storage_placement.parse_locations(backend.pop("storage_locations"))
             managed = managed_storage.parse(backend.pop("managed_storage"))
-            backend.pop("storage_index", None)  # operator storage accounting, not part of a campaign's frozen backend
+            backend.pop("storage_index", None)
             destination = managed_storage.destination(managed, specification)
             if not managed:
                 managed_assets.reject_unmanaged(specification)
@@ -306,8 +286,6 @@ def _accept(specification, bundle, request_hash):
 def _intent(campaign, task):
     attempt = task["attempt"] + 1
     digest = hashlib.sha256(f"{campaign['id']}/{task['task_id']}/{attempt}".encode()).hexdigest()[:20]
-    # Keep Slurm names readable while retaining a collision-resistant attempt ID.
-    # The 97-character bound also fits the accounting query's JobName%100 field.
     name = f"{campaign['id'][:64]}-{task['task_id'][:10]}-{digest}"
     step = lifecycle.intent(attempt, name)
     store.record_intent(campaign["id"], task["task_id"], step)
@@ -375,7 +353,6 @@ def _collect(campaign, task, adapter, successful, archive=None):
         names = [name for name in names if name in expected]
     policy = campaign["spec"]["backend"].get("managed_storage", {})
     if archive and policy.get("result_storage") == "gdrive":
-        # Transfer workers may already have retired the verified local payload.
         artifacts = []
         missing = dict.fromkeys(names)
         for item in archive["manifest"]:
@@ -487,11 +464,14 @@ def _look(identity, adapter):
 
 
 def _reconcile(campaign, looks, adapter, clock):
+    """Record what Slurm reported. A failure for one task ends in the campaign error after its siblings advanced."""
     backend = campaign["spec"]["backend"]
     cancelling = campaign["state"] == lifecycle.CANCELLING
     pool = bool(campaign["spec"].get("work_pool"))
     active = [t for t in campaign["tasks"] if t["state"] in lifecycle.ACTIVE and t.get("job_name")]
+    failure = None
     if active:
+        withdrawn = Counter(a["task_id"] for a in campaign["attempts"] if a["state"] == lifecycle.CANCELLED and not a["job_id"])
         decisions = []
         for task in active:
             if _slurm_ended(task, backend):
@@ -499,17 +479,32 @@ def _reconcile(campaign, looks, adapter, clock):
             else:
                 look = looks.get((campaign["id"], task["task_id"]))
                 if look is None or look.task != _identity(task):
-                    continue  # the task changed after the query: the next pass asks again
+                    continue
                 raw = look.observation
             if isinstance(raw, Exception):
-                raise raw
+                failure = failure or raw
+                continue
             if raw:
                 task["job_id"] = raw["job_id"]
             decisions.append((task, lifecycle.observed(task, raw, cancelling=cancelling,
-                                                       max_attempts=campaign["spec"]["max_attempts"], now=clock.wall(), pool=pool)))
+                                                       max_attempts=campaign["spec"]["max_attempts"] + withdrawn[task["task_id"]],
+                                                       now=clock.wall(), pool=pool)))
         ending = [task["job_id"] for task, decision in decisions if decision.effect == lifecycle.CANCEL_JOB]
+        late = [task for task, decision in decisions if decision.effect == lifecycle.WITHDRAW]
+        if late:
+            try:
+                answers = adapter.withdraw(campaign, late)
+            except Exception as exc:
+                answers = dict.fromkeys((task["job_name"] for task in late), lifecycle.uncertain_receipt(str(exc)))
+            for task in late:
+                step = lifecycle.withdrawn(answers[task["job_name"]], cancelling=cancelling, now=clock.wall())
+                store.record_transition(campaign["id"], task["task_id"], step.state, **step.fields)
         if ending:
-            adapter.cancel(ending)
+            try:
+                adapter.cancel(ending)
+            except Exception as exc:
+                failure = failure or exc
+                decisions = [(task, decision) for task, decision in decisions if decision.effect != lifecycle.CANCEL_JOB]
         for task, decision in decisions:
             if decision.step:
                 store.record_transition(campaign["id"], task["task_id"], decision.step.state, **decision.step.fields)
@@ -522,7 +517,6 @@ def _reconcile(campaign, looks, adapter, clock):
                 if archive["state"] in ("pending", "staged", "protected"):
                     continue
             if decision.effect == lifecycle.SALVAGE:
-                # Checkpoints share one task output path. A retry never changes hardware.
                 diagnostics = []
                 try:
                     if not backend.get("managed_storage"):
@@ -538,7 +532,6 @@ def _reconcile(campaign, looks, adapter, clock):
                     _collect(campaign, task, adapter, lifecycle.scheduler_succeeded(observation), archive)
                     continue
                 except Exception as exc:
-                    # Fetch failure is recoverable independently of compute. No resubmit.
                     step = lifecycle.undelivered(observation, str(exc), conflict=isinstance(exc, contract.Conflict),
                                                  max_fetch_attempts=backend["max_fetch_attempts"],
                                                  retry_backoff_seconds=backend["retry_backoff_seconds"], now=clock.wall())
@@ -548,6 +541,8 @@ def _reconcile(campaign, looks, adapter, clock):
             step = lifecycle.cancel_request(task)
             if step:
                 store.record_transition(campaign["id"], task["task_id"], step.state, **step.fields)
+    if failure:
+        raise failure
 
 
 class Clock:
@@ -567,24 +562,24 @@ def _demand(resources):
 
 
 def _active_totals():
-    """The demand of the active tasks, counted once for an admission pass, by the QOS each task
+    """The demand of the tasks whose Slurm job has not ended, counted once for an admission pass, by the QOS each task
     runs under: its resources.qos, else its own campaign's frozen default QOS."""
     totals = defaultdict(Counter)
-    for task in store.tasks_in_states(lifecycle.ACTIVE):
+    for task in store.tasks_in_states(lifecycle.IN_SLURM):
         resources = task["spec"]["resources"]
         totals[planner.qos_for(resources, task["campaign_backend"])].update(_demand(resources))
     return totals
 
 
-def tick(identity=None, adapter=None, clock=None):
+def tick(identity=None, adapter=None, clock=None, stop=None):
     """One restart-safe pass. Tests supply an adapter and a clock, never SSH or Slurm.
+    After stop is set, the pass submits nothing more. A refusal ends the submissions of the campaign
+    under that QOS in this pass.
     A failure while handling one campaign is recorded on that campaign; the pass goes on."""
     clock = Clock() if clock is None else clock
     looks = _look(identity, adapter)
     with lock():
         locked = clock.monotonic()
-        # Capacity is service policy, so changes apply to every campaign on the
-        # next pass. Execution locations and per-campaign behavior stay frozen.
         controller_limits = settings()
         identities = [identity] if identity else store.identities_excluding(lifecycle.CAMPAIGN_TERMINAL)
         reconciled = []
@@ -592,33 +587,28 @@ def tick(identity=None, adapter=None, clock=None):
             try:
                 campaign = store.worker_read(campaign_id, attempt_identities=True)
                 _reconcile(campaign, looks, adapter or slurm_adapter(campaign, controller_limits), clock)
-                state = store.roll_up(campaign_id) or campaign["state"]  # roll_up returns only a changed state
+                state = store.roll_up(campaign_id) or campaign["state"]
                 _resolved(campaign, "reconcile")
             except Exception as exc:
                 _campaign_failed(campaign_id, "reconcile", exc)
             else:
-                if state not in lifecycle.CAMPAIGN_TERMINAL:  # a finished campaign admits nothing; do not read it again
+                if state not in lifecycle.CAMPAIGN_TERMINAL:
                     reconciled.append(campaign_id)
-        # Reconcile every accepted attempt before submitting work.
         admission_started = clock.monotonic()
         admission_attempts = admission_progress = 0
         deferred_eligible = False
-        # The campaign lock fences concurrent creation/cancellation. Reconcile
-        # first, then count active tasks once and add each active outcome.
-        # After a campaign fails, count again from the journal: its last intent
-        # may have no recorded outcome and is still active.
         active = _active_totals()
-        observed = planner.UNREAD  # the Catalog for this pass: read at the first placement, then kept
+        observed = planner.UNREAD
         for campaign_id in reconciled:
             if deferred_eligible:
                 break
             try:
-                campaign = store.worker_read(campaign_id)  # admission reads no attempt rows
+                campaign = store.worker_read(campaign_id)
                 backend = campaign["spec"]["backend"]
-                # Mail and GPU idle limits apply to newly submitted attempts.
                 slurm = adapter or slurm_adapter(campaign, controller_limits)
                 states = {t["task_id"]: t["state"] for t in campaign["tasks"]}
-                running = sum(t["state"] in lifecycle.ACTIVE for t in campaign["tasks"])
+                running = sum(t["state"] in lifecycle.IN_SLURM for t in campaign["tasks"])
+                refused = set()
                 cancelling = campaign["state"] == lifecycle.CANCELLING
                 for task in campaign["tasks"]:
                     decision = lifecycle.admission(task, states, cancelling=cancelling, now=clock.wall())
@@ -628,15 +618,14 @@ def tick(identity=None, adapter=None, clock=None):
                     if decision.effect != lifecycle.ADMIT:
                         continue
                     if not campaign["staged"]:
-                        break  # a Stager uploads its source, then wakes the Worker
+                        break
                     overall = sum(active.values(), Counter())
                     if running >= campaign["spec"]["max_concurrent"] or overall["tasks"] >= controller_limits["max_active_tasks"]:
                         break
                     requested = _demand(task["spec"]["resources"])
                     if overall["gres/gpu"] + requested["gres/gpu"] > controller_limits["max_active_gpus"]:
                         continue
-                    # A slow placement read must not defer the task it places, or every pass repeats that read.
-                    over_budget = clock.monotonic() - admission_started >= controller_limits["admission_budget_seconds"]
+                    over_budget = stop is not None and stop.is_set() or clock.monotonic() - admission_started >= controller_limits["admission_budget_seconds"]
                     try:
                         if observed is planner.UNREAD:
                             observed = catalog.load()
@@ -652,8 +641,8 @@ def tick(identity=None, adapter=None, clock=None):
                         """A Slurm policy's job limits cap the task count; its TRES limits cap CPUs, nodes, and GPUs."""
                         ceilings = [("tasks", limits.get(key)) for key in jobs] + [*planner.tres_limits(limits.get(tres)).items()]
                         return any(ceiling is not None and used[key] + requested[key] > ceiling for key, ceiling in ceilings)
-                    # QOS limits count the tasks under this QOS; account limits count every active task.
-                    if (exceeds(placement["qos_limits"], ("max_submit_jobs", "max_jobs"), "max_tres_per_user", active[placement["qos"]])
+                    if (placement["qos"] in refused
+                            or exceeds(placement["qos_limits"], ("max_submit_jobs", "max_jobs"), "max_tres_per_user", active[placement["qos"]])
                             or exceeds(placement["account_limits"], ("max_submit_jobs", "max_jobs", "grp_submit_jobs", "grp_jobs"), "grp_tres", overall)):
                         continue
                     if admission_attempts >= controller_limits["max_new_tasks_per_pass"] or over_budget:
@@ -673,8 +662,10 @@ def tick(identity=None, adapter=None, clock=None):
                         receipt = slurm.submit(campaign, task, placement)
                     except Exception as exc:
                         receipt = lifecycle.uncertain_receipt(str(exc))
-                    step = lifecycle.submitted(receipt)
+                    step = lifecycle.submitted(receipt, now=clock.wall(), retry_backoff_seconds=backend["retry_backoff_seconds"])
                     store.record_submission(campaign["id"], task["task_id"], task["attempt"], receipt, step)
+                    if step.state == lifecycle.WAITING:
+                        refused.add(placement["qos"])
                     if step.state in lifecycle.ACTIVE:
                         admission_progress += 1
                         running += 1
@@ -691,6 +682,8 @@ def tick(identity=None, adapter=None, clock=None):
 
 
 def cancel(identity, adapter=None):
+    """Record the request first. When scancel fails, the campaign shows the error and the next Worker
+    pass sends it again for each job that still lives."""
     with lock():
         campaign = store.read(identity)
         state = lifecycle.cancel_campaign(campaign["state"])
@@ -698,8 +691,11 @@ def cancel(identity, adapter=None):
             return campaign
         store.record_cancel_request(identity, state)
         slurm = adapter or slurm_adapter(campaign)
-        jobs = [t["job_id"] for t in campaign["tasks"] if t["state"] in lifecycle.ACTIVE and t["job_id"]]
-        slurm.cancel(jobs)
+        jobs = [t["job_id"] for t in campaign["tasks"] if t["state"] in lifecycle.IN_SLURM and t["job_id"]]
+        try:
+            slurm.cancel(jobs)
+        except Exception as exc:
+            _campaign_failed(identity, "reconcile", exc)
         for task in campaign["tasks"]:
             step = lifecycle.cancel_request(task)
             if step:
@@ -718,10 +714,10 @@ class Worker:
 
     def __init__(self, *, clock=None, adapter=None, refresh_catalog=None, stop=None):
         self.clock = Clock() if clock is None else clock
-        self.adapter = adapter  # None: slurm_adapter() for each campaign
+        self.adapter = adapter
         self.refresh_catalog = probe if refresh_catalog is None else refresh_catalog
         self.stop = threading.Event() if stop is None else stop
-        self.catalog_schedule = catalog.RefreshSchedule(self.clock.monotonic())  # the first pass with work refreshes the catalog
+        self.catalog_schedule = catalog.RefreshSchedule(self.clock.monotonic())
 
     def run_pass(self):
         """One pass: refresh the catalog when due, then tick. Catalog failure must never
@@ -730,13 +726,11 @@ class Worker:
         if not store.identities_excluding(lifecycle.CAMPAIGN_TERMINAL):
             return None
         if self.catalog_schedule.claim(self.clock.monotonic()):
-            # Bound unsuccessful refreshes too, so catalog downtime cannot cause
-            # one expensive policy survey on every 30-second task poll.
             try:
                 self.refresh_catalog()
             except Exception as exc:
                 events.record("campaign-probe-error", str(exc), ok=False)
-        report = tick(adapter=self.adapter, clock=self.clock)
+        report = tick(adapter=self.adapter, clock=self.clock, stop=self.stop)
         if report["locked_seconds"] > SLOW_PASS_SECONDS:
             events.record("campaign-pass-slow", f"a Worker pass held the campaign lock for {report['locked_seconds']} s", ok=False)
         return report
@@ -763,7 +757,6 @@ def start():
     try:
         store.prepare()
     except Exception:
-        # the same error recurs on the first journal use and is recorded there
         pass
     _worker = Worker()
     _thread = threading.Thread(target=_worker.run, name="portable-campaigns", daemon=True)
@@ -783,12 +776,15 @@ def start():
 
 
 def stop():
+    """Let the Worker end its pass, so no Slurm call loses its reply. Uploads and transfers can take
+    hours, and the next start repeats them, so they get a short wait."""
     if _worker:
         _worker.stop.set()
         pass_wanted.set()
         upload_wanted.set()
     if _thread:
-        _thread.join(timeout=3)
+        _thread.join(timeout=PASS_END_SECONDS)
+    deadline = time.monotonic() + 3
     for thread in _transfers:
-        thread.join(timeout=3)
+        thread.join(timeout=max(0, deadline - time.monotonic()))
     _transfers.clear()

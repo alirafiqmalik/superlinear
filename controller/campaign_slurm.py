@@ -2,6 +2,7 @@
 
 Every remote command is bounded. Submission receipts are written under a
 remote flock; a missing receipt after an SSH failure is an uncertain outcome.
+A start marker decides whether the job of an uncertain attempt can still do work.
 """
 
 from __future__ import annotations
@@ -63,6 +64,17 @@ def output_dir(settings, campaign, task):
     return remote_root(settings, campaign) + "/outputs/" + task["task_id"]
 
 
+def start_marker(base, job_name):
+    """One symbolic link for each attempt. The job creates it as "started", or the controller as "withdrawn".
+    The file system lets only the first one win, so a withdrawn attempt never does any work."""
+    return shlex.quote(base + "/receipts/" + job_name + ".start")
+
+
+def start_guard(marker):
+    return (f'ln -sT started {marker} 2>/dev/null || test "$(readlink {marker})" = started'
+            " || { echo 'The controller withdrew this attempt, or its start marker cannot be read.' >&2; exit 1; }")
+
+
 def script(settings, campaign, task, placement):
     spec, resources = task["spec"], task["spec"]["resources"]
     base = remote_root(settings, campaign)
@@ -91,7 +103,8 @@ def script(settings, campaign, task, placement):
     managed = bool(guard)
     if managed:
         headers["export"] = "NIL"
-    lines = ["#!/bin/bash" if managed else "#!/usr/bin/env bash", *(f"#SBATCH --{k}" + (f"={v}" if v is not None else "") for k, v in headers.items()), "set -euo pipefail", "umask 077"]
+    lines = ["#!/bin/bash" if managed else "#!/usr/bin/env bash", *(f"#SBATCH --{k}" + (f"={v}" if v is not None else "") for k, v in headers.items()), "set -euo pipefail", "umask 077",
+             start_guard(start_marker(base, task["job_name"]))]
     if guard:
         lines.append(guard)
     env = {**({} if managed else spec["env"]), "HPC_TASK_ID": task["task_id"], "HPC_OUTPUT_DIR": output, "HPC_ATTEMPT": str(task["attempt"]),
@@ -122,7 +135,6 @@ def script(settings, campaign, task, placement):
             metrics = '"${HPC_GPU_CSV}"'
             cleanup += '; rm -f -- "${HPC_GPU_CSV}"'
         if limit:
-            # The guard can open the file even before the sampler gets scheduled.
             lines.append(": >" + metrics)
         lines.extend(['nvidia-smi --id="${HPC_GPU_IDS}" --query-gpu=timestamp,index,uuid,utilization.gpu,memory.used,power.draw --format=csv --loop=30 >' + metrics + ' 2>/dev/null &',
                       "HPC_SAMPLE_PID=$!", f"trap '{cleanup}' EXIT"])
@@ -144,6 +156,26 @@ def script(settings, campaign, task, placement):
     else:
         lines.append(shlex.join(argv))
     return "\n".join(lines) + "\n"
+
+
+UNPROVEN = {
+    "busy": "the submission command still runs on Unity",
+    "started": "the job started, and Slurm does not show it yet",
+    "unguarded": "a controller before 0.33.0 submitted this attempt, so a late job could still do its work; look for its job name in Slurm",
+}
+
+
+def refusal(stderr):
+    """The outcome of an sbatch call that gave no job id. A user submit limit and a connection that never
+    opened both prove that Slurm holds no job, and both pass with time. A connection that broke later
+    proves nothing, because Slurm can still create the job. Any other failure is a refusal only when
+    squeue then answered that it knows no job with this name."""
+    if "HPC_SUBMISSION_REJECTED" not in stderr:
+        return "uncertain"
+    if re.search(r"\b(?:QOS|Assoc)\w*Submit\w*Limit\b|Unable to contact slurm controller \(connect failure\)", stderr):
+        return "waiting"
+    broken = re.search(r"HPC_QUEUE_UNREAD|timed out|Zero Bytes|Connection reset|\b(?:send|receive|shutdown) failure", stderr, re.I)
+    return "uncertain" if broken else "rejected"
 
 
 class SlurmAdapter:
@@ -199,7 +231,6 @@ class SlurmAdapter:
         quote = shlex.quote
         link, cached, source, marker = quote(base + "/source"), quote(cache), quote(cache_source), quote(cache + "/.controller-source-manifest-sha256")
         legacy_marker, manifest_word, legacy_word = quote(base + "/source/.bundle-sha256"), quote(manifest_sha), quote(legacy_sha)
-        # The cache is intact when each path has its type, is not a symlink, and the marker names the frozen manifest.
         checks = (("-d", cached), ("-d", source), ("-f", marker))
         intact = " && ".join(f"test {kind} {path} && ! test -L {path}" for kind, path in checks) + f" && test \"$(cat {marker})\" = {manifest_word}"
         damaged = " || ".join(f"! test {kind} {path} || test -L {path}" for kind, path in checks) + f" || test \"$(cat {marker})\" != {manifest_word}"
@@ -234,8 +265,6 @@ class SlurmAdapter:
                         sha_word = quote(hashlib.file_digest(stream, "sha256").hexdigest())
                 else:
                     sha_word = legacy_word
-                # The lock comes before the slow quota check: writers_stopped must see this command
-                # also when its connection is lost early.
                 extract = "\n".join([
                     "set -e; umask 077; " + check_root + locked + quota + ready,
                     "HPC_STAGE_DIR=$(mktemp -d " + quote(cache_parent + "/.stage-" + manifest_sha + ".XXXXXX") + ")",
@@ -284,23 +313,60 @@ class SlurmAdapter:
         base = remote_root(self.settings, campaign)
         path = shlex.quote(base + "/jobs/" + task["job_name"] + ".sh")
         backend = campaign.get("spec", {}).get("backend", {})
-        # A cancellation before the script starts still has an empty output set.
         prepare = ("mkdir -p -- " + shlex.quote(output_dir(self.settings, campaign, task)) + " && "
                    if backend.get("managed_storage") else "")
-        result = self.command("umask 077; " + prepare + "cat > " + path, input=script(self.settings, campaign, task, placement))
-        if result.returncode:
-            return {"outcome": "rejected", "error": "job script staging failed: " + result.stderr[-1500:]}
+        body = script(self.settings, campaign, task, placement)
+        part = path + ".tmp"
+        upload = f"cat > {part} && test $(wc -c < {part}) -eq {len(body.encode())} && mv -f {part} {path}"
+        try:
+            result = self.command("umask 077; " + prepare + upload, input=body)
+            failure = result.stderr[-1500:] if result.returncode else None
+        except (OSError, subprocess.SubprocessError) as exc:
+            failure = str(exc)
+        if failure is not None:
+            return {"outcome": "waiting", "error": "job script staging failed: " + failure}
         receipt, lock, pending = (shlex.quote(base + "/receipts/" + task["job_name"] + suffix) for suffix in ("", ".lock", ".tmp"))
         sbatch = "sbatch --parsable --export=NIL " if backend.get("managed_storage") else "sbatch --parsable "
         code = "\n".join(["set -u", "exec 9>" + lock, "flock 9", "if test -s " + receipt + "; then cat " + receipt + "; exit 0; fi",
-                           sbatch + path + " >" + pending, "HPC_RC=$?", "if test \"$HPC_RC\" -ne 0; then echo HPC_SUBMISSION_REJECTED >&2; exit \"$HPC_RC\"; fi",
+                           "test ! -L " + start_marker(base, task["job_name"]) + " || exit 1",
+                           sbatch + path + " >" + pending, "HPC_RC=$?",
+                           "if test \"$HPC_RC\" -ne 0; then timeout 20 squeue -h -o %A -n " + shlex.quote(task["job_name"]) + " >" + pending + " 2>/dev/null || echo HPC_QUEUE_UNREAD >&2;"
+                           " test -s " + pending + " || { echo HPC_SUBMISSION_REJECTED >&2; exit \"$HPC_RC\"; }; fi",
                            "mv " + pending + " " + receipt, "cat " + receipt])
         result = self.command("bash -c " + shlex.quote(code))
         match = re.fullmatch(r"\s*(\d+)(?:;[A-Za-z0-9_.-]+)?\s*", result.stdout)
         if result.returncode == 0 and match:
             return {"outcome": "accepted", "job_id": match[1]}
-        # Only an explicit remote refusal proves that no job was accepted.
-        return {"outcome": "rejected" if "HPC_SUBMISSION_REJECTED" in result.stderr else "uncertain", "error": result.stderr[-1500:] or "submission receipt missing"}
+        return {"outcome": refusal(result.stderr), "error": result.stderr[-1500:] or "submission receipt missing"}
+
+    def withdraw(self, campaign, tasks):
+        """Take back uncertain attempts that Slurm does not show. The receipt lock excludes a submission
+        shell that still runs, and the start marker stops a job that Slurm creates later. A job script
+        without the start guard comes from a version before 0.33.0, so its attempt stays uncertain."""
+        base = remote_root(self.settings, campaign)
+        code = "\n".join([
+            "cd " + shlex.quote(base + "/receipts") + " || exit 1",
+            'while test $# -gt 0; do (',
+            'job=$1',
+            'exec 9>"$job.lock"; flock -n 9 || { echo "$job busy"; exit; }',
+            'if test -s "$job"; then echo "$job receipt $(cat "$job")"; exit; fi',
+            'if test -s "../jobs/$job.sh" && ! grep -qxF -e "$2" "../jobs/$job.sh"; then echo "$job unguarded"; exit; fi',
+            'ln -sT withdrawn "$job.start" 2>/dev/null; echo "$job $(readlink "$job.start")"',
+            "); shift 2; done"])
+        names = [task["job_name"] for task in tasks]
+        words = [word for name in names for word in (name, start_guard(start_marker(base, name)))]
+        result = self.command("bash -c " + shlex.quote(code) + " withdraw " + shlex.join(words))
+        if result.returncode:
+            raise RuntimeError("the check of a lost submission failed: " + result.stderr[-1500:])
+        lines = dict(line.partition(" ")[::2] for line in result.stdout.splitlines())
+        answers = {}
+        for name in names:
+            answer = lines.get(name, "")
+            receipt = re.fullmatch(r"receipt (\d+)(?:;[A-Za-z0-9_.-]+)?", answer)
+            answers[name] = ({"outcome": "accepted", "job_id": receipt[1]} if receipt
+                             else {"outcome": "withdrawn"} if answer == "withdrawn"
+                             else {"outcome": "uncertain", "error": UNPROVEN.get(answer, "the start marker cannot be read")})
+        return answers
 
     def observe(self, since, tasks):
         """What Slurm reports for the attempts of these tasks, by job name. The tasks can belong to
@@ -321,7 +387,6 @@ class SlurmAdapter:
             row = line.split("|")
             if len(row) < 5:
                 continue
-            # A job step ("123.batch") is not a digit string, so the identity check skips it.
             identity, name, state = (x.strip() for x in row[:3])
             if not section or not identity.isdigit() or not state:
                 continue

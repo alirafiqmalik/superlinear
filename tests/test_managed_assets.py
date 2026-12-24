@@ -10,6 +10,7 @@ import pytest
 from controller import managed_assets
 from controller.campaign_contract import CampaignError
 from controller.campaign_slurm import script
+from lib import paths
 
 
 class LocalAdapter:
@@ -148,6 +149,7 @@ def test_managed_job_script(tmp_path, pin, container):
     root = tmp_path / "scratch"
     base = root / "campaigns" / "test"
     (base / "source").mkdir(parents=True)
+    (base / "receipts").mkdir()
     output = base / "outputs" / "task"
     env = dict(PATH=os.environ["PATH"])
     argv = ["python3", "-c", "import json,os; print(json.dumps(dict(os.environ)))"]
@@ -252,3 +254,16 @@ def test_retry_retires_only_owned_partials_for_the_locked_pin(tmp_path, pin):
     with pytest.raises(RuntimeError):
         managed_assets.stage(LocalAdapter(), str(root), [asset], "")
     assert interrupted[0].is_symlink() and unrelated.read_bytes() == b"incomplete"
+
+
+def test_a_verification_record_that_cannot_be_written_does_not_fail_staging(tmp_path, tmp_data_dir, pin):
+    root = tmp_path / "scratch"
+    root.mkdir()
+    records = paths.controller_dir() / "asset-verifications"
+    records.parent.mkdir(parents=True, exist_ok=True)
+    records.write_text("not a directory")
+    asset, = managed_assets.resolve(pin, {"assets": ["IMAGE"]})
+
+    for _ in range(2):
+        assert managed_assets.stage(LocalAdapter(), str(root), [asset], "", scratch_host="site") == 0
+    assert (root / "asset-cache" / asset["sha256"]).read_bytes() == b"test image"

@@ -28,9 +28,8 @@ def status():
 
 
 def _publish(settings, state):
-    from controller import campaigns
     storage_index.parse(settings["storage_index"])
-    campaigns._write_json(paths.controller_dir() / "backend.json", {**settings, "_lease": state})
+    paths.write_json(paths.controller_dir() / "backend.json", {**settings, "_lease": state})
 
 
 def configure(settings, previous):
@@ -93,6 +92,26 @@ def _call(command, action, state, **extra):
         raise contract.Unavailable("scratch " + action + " unconfirmed, retry to reconcile") from exc
 
 
+def _ended_by_site(settings, command):
+    """The site removes an expired workspace. The proof of absence ends the lease here, so new work can start.
+    The caller holds storage_index._lock."""
+    scratch = settings["managed_storage"]["scratch"]
+    if (scratch["expires_at"] > time.time() or storage_index.busy()
+            or _call(command, "absent", {}, anchor=scratch["quota_anchor"]) != {"absent": True}):
+        return False
+    _retire(settings, "the site removed the expired workspace")
+    events.record("scratch-expiry", "the site removed the expired workspace, so its lease ended", ok=False)
+    return True
+
+
+def _retire(settings, reason):
+    scratch = settings["managed_storage"]["scratch"]
+    retired_leases = record().get("retired", []) + [[scratch[k] for k in ("path", "quota_anchor", "quota_pool")]]
+    scratch.update(eligible=False, expires_at=1)
+    settings["storage_index"]["pools"].pop(scratch["quota_pool"], None)
+    _publish(settings, {"phase": "idle", "retired": retired_leases, "reason": reason})
+
+
 def ensure(settings, command):
     state = record()
     scratch = settings["managed_storage"]["scratch"]
@@ -100,17 +119,17 @@ def ensure(settings, command):
     if phase == "manual":
         if time.time() < scratch["expires_at"]:
             return scratch
-        # A manual allocation is never released here. Only detach a gone, settled one.
         inventory, reason = _inventory(settings, time.time(), manual=True)
         if reason:
             raise contract.Unavailable("protected manual scratch: " + reason)
         with storage_index._lock:
-            if storage_index.busy() or _call(command, "absent", {}, anchor=scratch["quota_anchor"]) != {"absent": True}:
+            if not _ended_by_site(settings, command):
                 raise contract.Unavailable("check the existing manual workspace and its expiry")
-            del settings["storage_index"]["pools"][scratch["quota_pool"]]
-            scratch["eligible"] = False
-            state.pop("reason", None)
-            phase = "idle"
+    elif phase == "active" and scratch["expires_at"] <= time.time():
+        with storage_index._lock:
+            _ended_by_site(settings, command)
+    state = record()
+    phase = state.get("phase")
     if phase == "releasing":
         raise contract.Unavailable("scratch release in progress, retry after reconciliation")
     if phase == "idle":
@@ -140,9 +159,10 @@ def _inventory(settings, now, *, manual=False):
     scratch = settings["managed_storage"]["scratch"]
     grace = storage_index.parse(settings["storage_index"])["reclaim_grace_hours"] * 3600
     inventory = {"campaigns": {}, "outputs": {}, "jobs": {}, "attempts": {}, "sources": [], "assets": [], "grace": grace}
+    copies = []
     claims = store.staging_claims()
     for identity in store.at_root(scratch["path"]):
-        if identity in claims:  # an upload still writes here, also after a cancel
+        if identity in claims:
             return None, f"{identity} upload in progress"
         campaign = store.read(identity)
         backend = campaign["spec"]["backend"]
@@ -161,7 +181,7 @@ def _inventory(settings, now, *, manual=False):
             for path in (hardware_class.hardware_evidence(number), hardware_class.gpu_samples(number), gpu_idle.evidence(number)):
                 files[attempt["task_id"]][path] = None
             record = records.get((attempt["task_id"], attempt["attempt"]))
-            if attempt["state"] == lifecycle.REJECTED and not attempt["job_id"]:
+            if attempt["state"] in (lifecycle.REJECTED, lifecycle.CANCELLED) and not attempt["job_id"]:
                 continue
             retry_ended = (attempt["state"] in lifecycle.SLURM_TERMINAL
                            and (attempt.get("observation") or {}).get("state") == attempt["state"])
@@ -172,24 +192,32 @@ def _inventory(settings, now, *, manual=False):
             published = "local_verified" if local else "verified"
             if item["state"] not in (published, "reclaimed", "empty"):
                 return None, f"{identity} archive {item['state']}"
-            if any(f.get("recovery") for f in item["manifest"]):
+            if not local and any(f.get("recovery") for f in item["manifest"]):
                 return None, f"{identity} recovery copy needs review"
             if item["state"] == published:
                 if manual or now < item["updated"] + policy["drive"]["retention_seconds"]:
                     return None, f"{identity} result retention"
                 for entry in item["manifest"]:
                     if local:
-                        from controller import result_archive
-                        try:
-                            result_archive._verify(result_archive._local(item) / entry["path"], entry)
-                        except (ValueError, OSError):
-                            return None, f"{identity} local result failed verification"
+                        copies.append((item, entry))
                     files[item["task_id"]][entry["path"]] = entry["sha256"]
         digest = campaign["spec"]["bundle_manifest"]["sha256"]
         inventory["campaigns"][identity] = digest
         inventory["sources"].append(digest)
         inventory["assets"].extend(a["sha256"] for a in backend.get("assets", []) if "unity_root" not in a)
-    return inventory, ""
+    return {**inventory, "copies": copies}, ""
+
+
+def _damaged(copies):
+    """The first campaign whose local result no longer matches its receipt. This reads every byte of the
+    results, so the caller asks only when nothing else holds the lease."""
+    from controller import result_archive
+    for item, entry in copies:
+        try:
+            result_archive._verify(result_archive._local(item) / entry["path"], entry)
+        except (ValueError, OSError):
+            return item["campaign_id"]
+    return None
 
 
 def retired(scratch):
@@ -197,6 +225,8 @@ def retired(scratch):
 
 
 def maintain(*, working=False):
+    """One check of the lease in each Worker pass. status() shows the reason that holds it.
+    A failure raises once, and again only when its text changes."""
     from controller import asset_store, campaigns, result_archive
     if not campaigns.settings()["automatic_scratch"]:
         return
@@ -239,7 +269,6 @@ def maintain(*, working=False):
             if reason:
                 state.pop("idle_since", None)
                 return hold(reason)
-            # Near its expiry the lease cannot serve new work, so a delay would only block the next campaign.
             if state["phase"] == "active" and now + scratch["margin_seconds"] + DAY < scratch["expires_at"]:
                 if asset_store.waiting(settings, set(inventory["assets"])):
                     return hold("assets wait for their persistent copy")
@@ -250,24 +279,28 @@ def maintain(*, working=False):
                     result_archive._exclusive("checkpoints.lock") as checkpoints, storage_index._lock:
                 if not (staging and drive and checkpoints) or storage_index.busy():
                     return hold("transfer or storage operation in progress")
-                if state["phase"] != "releasing":
-                    # First validate the inventory while the lease can still serve new work.
+                copies = inventory.pop("copies")
+                if state["phase"] == "active":
+                    if _ended_by_site(settings, command):
+                        return
                     check = _call(command, "check", state, inventory=inventory)
                     if check == {"hold": "source cache grace"}:
                         return hold(check["hold"])
                     if check != {"ready": True}:
                         raise contract.Unavailable("scratch preflight unconfirmed")
+                damaged = _damaged(copies)
+                if damaged and _call(command, "absent", {}, anchor=scratch["quota_anchor"]) != {"absent": True}:
+                    return hold(f"{damaged} local result failed verification")
+                if state["phase"] == "active":
                     state.update(phase="releasing", reason="release pending")
                     _publish(settings, state)
                 if _call(command, "release", state, inventory=inventory) != {"released": True}:
                     raise contract.Unavailable("scratch release unconfirmed")
-                retired_leases = state.get("retired", []) + [[scratch[k] for k in ("path", "quota_anchor", "quota_pool")]]
-                scratch.update(eligible=False, expires_at=1)
-                del settings["storage_index"]["pools"][scratch["quota_pool"]]
-                _publish(settings, {"phase": "idle", "retired": retired_leases, "reason": "released"})
+                _retire(settings, "released")
         except contract.Unavailable as exc:
-            hold(str(exc))
-            raise
+            if state.get("reason") != str(exc):
+                hold(str(exc))
+                raise
 
 
 def approve_manual(anchor, inode, expiry, required):

@@ -140,7 +140,6 @@ with ExitStack() as stack:
         total = quota.f_blocks * quota.f_frsize
         free = quota.f_bavail * quota.f_frsize
         if managed == ["scratch"] and total > 15_000_000_000_000:
-            # Staging streams the source archive on the same SSH connection.
             try:
                 output = subprocess.check_output(["/modules/user-resources/bin/squota"],
                                                  stdin=subprocess.DEVNULL, text=True, timeout={SQUOTA_SECONDS})

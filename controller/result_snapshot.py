@@ -171,6 +171,12 @@ def run(request):
     os.umask(0o077)
     if request["action"] == "stage":
         return snapshot(request)
+    if request["action"] == "remove" and "anchor" in request:
+        with directory(request["anchor"]):
+            try:
+                os.lstat(request["source"])
+            except FileNotFoundError:
+                return []
     with directory(request["source"]) as root:
         receipts = inspect(root, request["names"])
         if request["action"] == "remove":
