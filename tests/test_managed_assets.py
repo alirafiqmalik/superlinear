@@ -220,6 +220,20 @@ def test_quota_timeout_does_not_report_a_corrupt_cached_asset(tmp_path, pin):
         managed_assets.stage(LocalAdapter(), str(tmp_path), [{**asset, "cache_hit": True}], guard)
 
 
+def test_the_upload_command_has_no_quota_check_before_its_lock(tmp_path, pin):
+    asset, = managed_assets.resolve(pin, {"assets": ["IMAGE"]})
+    (tmp_path / "unity").mkdir()
+    commands = []
+
+    class Recording(LocalAdapter):
+        def command(self, command, **kwargs):
+            commands.append("echo quota >/dev/null; " in command)
+            return super().command(command, **kwargs)
+
+    managed_assets.stage(Recording(), str(tmp_path / "unity"), [asset], "", quota="echo quota >/dev/null; ")
+    assert commands == [True, False], "the probe checks the quota, then the upload takes its lock at once"
+
+
 def test_retry_retires_only_owned_partials_for_the_locked_pin(tmp_path, pin):
     root = tmp_path / "unity"
     root.mkdir()

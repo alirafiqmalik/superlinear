@@ -1,7 +1,8 @@
 """Generated walks of the real Worker pass, checked against the rules of
 tests/formal/campaign_worker/CampaignWorker.tla.
 
-Each walk drives campaigns.tick and campaigns.cancel through a fake Slurm.
+Each walk drives staging.stage_next, campaigns.tick, and campaigns.cancel through a fake Slurm.
+A pass or a cancel also runs in the middle of an upload, and a cancel in the middle of a Slurm query.
 The walk picks submit outcomes (accepted, reply lost after sbatch, reply lost
 while sbatch can still run, refused), job ends, controller crashes before and
 after journal writes and Slurm calls, and journal write errors. After every
@@ -22,7 +23,7 @@ import sqlite3
 
 import pytest
 
-from controller import campaign_lifecycle as lifecycle, campaign_planner as planner, campaign_store as store, campaigns, catalog
+from controller import campaign_lifecycle as lifecycle, campaign_planner as planner, campaign_store as store, campaigns, catalog, staging
 
 WALKS = int(os.environ.get("CAMPAIGN_WORKER_WALKS", "45"))
 STEPS = int(os.environ.get("CAMPAIGN_WORKER_STEPS", "24"))
@@ -35,7 +36,7 @@ PROFILES = {
     "account-finding": {"max_active_tasks": 3, "max_active_gpus": 2, "qos_limits": {"normal": 2, "long": 2}, "account_limit": 2},
 }
 LIVE = {"PENDING", "RUNNING"}
-WRITES = ("record_intent", "record_submission", "record_transition", "roll_up", "record_staged", "record_diagnostics",
+WRITES = ("record_intent", "record_submission", "record_transition", "roll_up", "record_staged", "claim_staging", "abandon_staging", "release_staging", "record_stage_failure", "record_diagnostics",
           "record_cancel_request", "record_campaign_error", "clear_campaign_error", "record_task_error", "bind_observed")
 
 
@@ -63,6 +64,8 @@ class World:
         self.rng, self.jobs, self.inflight, self.names, self.next_id = rng, {}, set(), {}, 1000
         self.faults = False
         self.log = []
+        self.writing = set()  # campaigns whose upload still writes on Unity
+        self.meanwhile = lambda actions: None  # what other threads do during a call that holds no lock
 
     def fault(self, rate=0.06):
         if self.faults and self.rng.random() < rate:
@@ -74,8 +77,21 @@ class World:
 
     # The SlurmAdapter interface used by campaigns.tick and campaigns.cancel.
     def stage(self, campaign):
+        identity = campaign["id"]
+        self.writing.add(identity)
+        store.add_staging_process(identity, 2 ** 22 + 1, 1)  # a local writer that has already ended
         self.fault()
+        self.meanwhile(["tick", "cancel"])
+        if self.rng.random() < 0.3:
+            if self.rng.random() < 0.5:
+                self.writing.discard(identity)
+            raise RuntimeError("ssh connection lost during the upload")
+        self.writing.discard(identity)
         return {}
+
+    def writers_stopped(self, fences):
+        self.fault()
+        return not self.writing
 
     def submit(self, campaign, task, placement):
         name = task["job_name"]
@@ -98,6 +114,7 @@ class World:
 
     def observe(self, campaign, tasks):
         self.fault()
+        self.meanwhile(["cancel"])
         if self.faults and self.rng.random() < 0.05:
             raise RuntimeError("scheduler observation failed")
         found = {}
@@ -130,6 +147,7 @@ class World:
 
     # Slurm moving on by itself between controller steps.
     def advance(self):
+        self.writing = {identity for identity in self.writing if self.rng.random() < 0.5}
         for name, job in self.jobs.items():
             if job["state"] in LIVE and self.rng.random() < 0.5:
                 job["state"] = self.rng.choice(["COMPLETED", "FAILED", "NODE_FAIL", "PREEMPTED", "RUNNING"])
@@ -155,7 +173,7 @@ def journal():
     tasks, campaign_states, backends = {}, {}, {}
     for identity in ("c1", "c2"):
         value = store.read(identity)
-        campaign_states[identity] = value["state"]
+        campaign_states[identity] = value["state"], value["staged"]
         backends[identity] = value["spec"]["backend"]
         for task in value["tasks"]:
             tasks[(identity, task["task_id"])] = task
@@ -192,8 +210,15 @@ def violations(world, profile, before, after):
         problems.append(f"AccountLimitHeld: {len(active)} active tasks, account job limit {profile['account_limit']}")
     old_tasks, old_states, _ = before
     for key, task in tasks.items():
-        if task["attempt"] > old_tasks[key]["attempt"] and old_states[key[0]] != "accepted" and old_states[key[0]] != "running":
-            problems.append(f"CancelFence: {key[1]} recorded a new intent after its campaign was {old_states[key[0]]}")
+        if task["attempt"] > old_tasks[key]["attempt"] and old_states[key[0]][0] not in ("accepted", "running"):
+            problems.append(f"CancelFence: {key[1]} recorded a new intent after its campaign was {old_states[key[0]][0]}")
+        if task["attempt"] and not states[key[0]][1]:
+            problems.append(f"StagedBeforeIntent: {key[1]} has an attempt, and its source was never staged")
+    if not world.writing <= store.staging_claims().keys():
+        problems.append(f"UploadCounted: {sorted(world.writing)} still write on Unity without a claim")
+    for identity, (state, staged) in states.items():
+        if staged and not old_states[identity][1] and old_states[identity][0] not in ("accepted", "running"):
+            problems.append(f"StagedWhileOpen: {identity} was staged after it was {old_states[identity][0]}")
     return problems
 
 
@@ -233,19 +258,33 @@ def walk(seed, profile_name, tmp_path, monkeypatch):
     for name in WRITES:
         monkeypatch.setattr(store, name, faulty(world, name, getattr(store, name)))
     clock = Clock()
+
+    def act(action, target):
+        if action == "tick":
+            campaigns.tick(adapter=world, clock=clock)
+        elif action == "upload":
+            staging.stage_next(rng.randrange(2), adapter=world, clock=clock)
+        else:
+            campaigns.cancel(target, adapter=world)
+
+    def meanwhile(actions):
+        if rng.random() < 0.3:
+            action, target = rng.choice(actions), rng.choice(["c1", "c2"])
+            world.log.append(f"    meanwhile: {action}" + (f" {target}" if action == "cancel" else ""))
+            act(action, target)
+
+    world.meanwhile = meanwhile
     for step in range(STEPS):
         before = journal()
-        action = rng.choices(["tick", "slurm", "cancel"], weights=[6, 4, 1])[0]
+        action = rng.choices(["tick", "upload", "slurm", "cancel"], weights=[6, 4, 4, 1])[0]
         target = rng.choice(["c1", "c2"])
         world.log.append(f"{step}: {action}" + (f" {target}" if action == "cancel" else ""))
         world.faults = action != "slurm"
         try:
-            if action == "tick":
-                campaigns.tick(adapter=world, clock=clock)
-            elif action == "cancel":
-                campaigns.cancel(target, adapter=world)
-            else:
+            if action == "slurm":
                 world.advance()
+            else:
+                act(action, target)
         except Crash:
             world.log.append("    the controller crashed")
         except Exception as exc:  # the Worker thread logs a failed pass and runs the next one

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+import worker_pass
 from controller import campaign_contract as contract, campaign_lifecycle as lifecycle, campaign_store as store
 from controller import campaigns, cluster_access, result_archive as archive
 from controller.campaign_slurm import SlurmAdapter
@@ -57,7 +58,7 @@ def attempt(tmp_data_dir, tmp_path, monkeypatch):
             (scratch_output / "weights").write_text("weights")
         adapter = SlurmAdapter(backend, transport=cluster_access.LocalShell())
         adapter.observe = lambda *_: {"example": {"state": outcome, "job_id": "21"}}
-        campaigns.tick("study", adapter=adapter)
+        worker_pass.tick("study", adapter=adapter)
         assert store.read("study")["tasks"][0]["state"] == "fetching"
         adapter.observe = lambda *_: pytest.fail("already observed a terminal attempt")
         live = {**backend, "managed_storage": {**policy, role: results}}
@@ -75,7 +76,7 @@ def test_offline_delivery_and_restart(attempt, role):
     assert (target / "nested/result").read_text() == "value"
     assert not (target / "ignored").exists()
     assert store.read("study")["result_archives"][0]["state"] == "local"
-    campaigns.tick("study", adapter=adapter)
+    worker_pass.tick("study", adapter=adapter)
     assert store.read("study")["state"] == "completed"
     assert store.storage_reservations() == {}
     assert campaigns.artifact("study", "prepare", "nested/result").read_text() == "value"
@@ -99,7 +100,7 @@ def test_preserve_files_and_hold_retry_on_unsafe_staging(attempt, tmp_path, unsa
         path.unlink()
         path.hardlink_to(outside / "result")
     archive.process(lambda _: adapter)
-    campaigns.tick("study", adapter=adapter)
+    worker_pass.tick("study", adapter=adapter)
     assert not target.exists()
     assert store.read("study")["result_archives"][0]["error"]
     assert store.read("study")["tasks"][0]["state"] == "fetching"
@@ -142,7 +143,7 @@ def test_verified_routes_and_guarded_cleanup(attempt, monkeypatch, direct, block
         return archive.reclaim(store.read("study"), "prepare", 1, adapter=adapter, live=live, apply=apply)
     with pytest.raises(contract.CampaignError, match="unfinished"):
         reclaim(True)
-    campaigns.tick("study", adapter=adapter)
+    worker_pass.tick("study", adapter=adapter)
     assert not reclaim(False)["applied"]
     with monkeypatch.context() as patch:
         patch.setattr(drive, "verify", lambda *_: (_ for _ in ()).throw(RuntimeError("unverified")))
@@ -167,7 +168,7 @@ def test_lost_reply_retries_same_drive_identity_and_never_exposes_errors(attempt
     monkeypatch.setattr(drive, "upload", upload)
     monkeypatch.setattr(drive, "verify", lambda *_: None)
     archive.process(lambda _: adapter)
-    campaigns.tick("study", adapter=adapter)
+    worker_pass.tick("study", adapter=adapter)
     archive.process(lambda _: adapter, upload=True)
     assert "credential details" not in json.dumps(store.read("study"))
     with pytest.raises(contract.CampaignError, match="verification"):
@@ -194,7 +195,7 @@ def test_credential_exclusions_and_declared_references(tmp_path):
 def test_retry_keeps_previous_receipt_and_reserves_only_increment(attempt, destination):
     adapter, output, target, _ = attempt(result_bytes=7, outcome="PREEMPTED", destination=destination)
     archive.process(lambda _: adapter)
-    campaigns.tick("study", adapter=adapter)
+    worker_pass.tick("study", adapter=adapter)
     assert store.read("study")["tasks"][0]["state"] == "waiting"
     assert store.storage_reservations()["home"] == 2
     store.record_intent("study", "prepare", lifecycle.intent(2, "again"))
@@ -203,9 +204,9 @@ def test_retry_keeps_previous_receipt_and_reserves_only_increment(attempt, desti
     (output / ".controller/hardware-2.json").write_text(
         json.dumps({"verified": True, "task_id": "prepare", "attempt": 2, "gpus": []}))
     adapter.observe = lambda *_: {"again": {"state": "COMPLETED", "job_id": "22"}}
-    campaigns.tick("study", adapter=adapter)
+    worker_pass.tick("study", adapter=adapter)
     archive.process(lambda _: adapter)
-    campaigns.tick("study", adapter=adapter)
+    worker_pass.tick("study", adapter=adapter)
     campaign = store.read("study")
     assert campaign["state"] == "completed"
     assert [row["extra_bytes"] for row in campaign["result_archives"]] == [0, 4]
@@ -244,7 +245,7 @@ def test_recovery_only_uses_local_and_forbids_cleanup(attempt, monkeypatch):
     assert not list(target.parent.glob(".partial-*"))
     record, = store.read("study")["result_archives"]
     archive.use_recovery(record)
-    campaigns.tick("study", adapter=adapter)
+    worker_pass.tick("study", adapter=adapter)
     calls = []
     monkeypatch.setattr(drive, "generate_id", lambda sender: "protected_id")
     monkeypatch.setattr(drive, "upload", lambda sender, *_: calls.append(sender))
@@ -381,7 +382,7 @@ def test_layout_delivery_is_verified_once_and_reclaim_reverifies(attempt, layout
     (kind, remote, root, project, campaign, task, number, local, manifest), = calls
     assert (kind, remote, root, project, campaign, task, number) == ("deliver", "gdrive", "fixture_folder", "thesis", "study", "prepare", 1)
     assert local == archive._local(record) and manifest[0]["path"] == "nested/result"
-    campaigns.tick("study", adapter=adapter)
+    worker_pass.tick("study", adapter=adapter)
     assert not archive.reclaim(store.read("study"), "prepare", 1, adapter=adapter, live=live)["applied"]
     assert len(calls) == 1
     layout[1]["verify_error"] = True
@@ -409,7 +410,7 @@ def test_layout_failure_or_unmarked_rows_never_mark_verified(attempt, layout):
     archive.process(lambda _: adapter, upload=True)
     record, = store.read("study")["result_archives"]
     assert record["state"] == "local" and record["error"]
-    campaigns.tick("study", adapter=adapter)
+    worker_pass.tick("study", adapter=adapter)
     with pytest.raises(contract.CampaignError, match="Drive verification"):
         archive.reclaim(store.read("study"), "prepare", 1, adapter=adapter, live=live, apply=True)
     state["mark"] = True
@@ -441,7 +442,7 @@ def test_absent_remote_keeps_api_transport(attempt, monkeypatch):
     archive.process(lambda _: adapter)
     archive.process(lambda _: adapter, upload=True)
     assert store.read("study")["result_archives"][0]["manifest"][0]["route"] == "B"
-    campaigns.tick("study", adapter=adapter)
+    worker_pass.tick("study", adapter=adapter)
     assert not archive.reclaim(store.read("study"), "prepare", 1, adapter=adapter, live=live)["applied"]
 
 
@@ -449,7 +450,7 @@ def test_local_publication_requires_no_drive_and_rechecks_bytes(attempt):
     adapter, _, _, _ = attempt(destination="local")
     archive.process(lambda _: adapter)
     archive.process(lambda _: pytest.fail("local campaign queued for Drive"), upload=True)
-    campaigns.tick("study", adapter=adapter)
+    worker_pass.tick("study", adapter=adapter)
     campaign = store.read("study")
     assert campaign["state"] == "completed"
     record, = campaign["result_archives"]
@@ -464,7 +465,7 @@ def test_drive_read_after_transfer_and_restart(attempt, monkeypatch):
     from controller import drive_transfer as drive, http
     adapter, output, target, live = attempt(destination="gdrive", direct=False)
     archive.process(lambda _: adapter)
-    campaigns.tick("study", adapter=adapter)
+    worker_pass.tick("study", adapter=adapter)
     assert store.read("study")["state"] == "completed"
     query = dict(project_id=["thesis"], task_id=["prepare"], attempt=["1"], path=["nested/result"])
 
@@ -515,7 +516,7 @@ def test_protected_copy_survives_missing_scratch(attempt):
     record, = store.read("study")["result_archives"]
     assert record["state"] == "protected" and record["manifest"][0]["recovery"]
     archive.use_recovery(record)
-    campaigns.tick("study", adapter=adapter)
+    worker_pass.tick("study", adapter=adapter)
     assert campaigns.artifact("study", "prepare", "nested/result").read_bytes() == b"value"
     with pytest.raises(contract.CampaignError, match="manual review"):
         archive.reclaim(store.read("study"), "prepare", 1, adapter=adapter, live=live, apply=True)
@@ -524,7 +525,7 @@ def test_protected_copy_survives_missing_scratch(attempt):
 def test_local_reclamation_requires_intact_destination(attempt):
     adapter, output, target, live = attempt(destination="local")
     archive.process(lambda _: adapter)
-    campaigns.tick("study", adapter=adapter)
+    worker_pass.tick("study", adapter=adapter)
     campaign = store.read("study")
     local = campaigns.artifact("study", "prepare", "nested/result")
     local.write_bytes(b"other")
@@ -571,7 +572,7 @@ def test_http_pins_verified_local_file(attempt):
     from controller import http
     adapter, _, _, _ = attempt(destination="local")
     archive.process(lambda _: adapter)
-    campaigns.tick("study", adapter=adapter)
+    worker_pass.tick("study", adapter=adapter)
     response = http.handle(http.Request("GET", "/api/v1/campaigns/study/artifacts",
                                         dict(task_id=["prepare"], path=["nested/result"])))
     with response.file_stream as stream:
@@ -628,7 +629,7 @@ def test_api_checks_earlier_payload_after_last_upload(attempt, monkeypatch):
 def test_normalized_output_alias_does_not_fail_drive_task(attempt):
     adapter, _, _, _ = attempt(destination="gdrive", outputs=["nested/result", "./nested/result"])
     archive.process(lambda _: adapter)
-    campaigns.tick("study", adapter=adapter)
+    worker_pass.tick("study", adapter=adapter)
     campaign = store.read("study")
     assert campaign["state"] == "completed"
     assert len(campaign["tasks"][0]["artifacts"]["files"]) == 1

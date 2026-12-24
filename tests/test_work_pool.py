@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import worker_pass
 from controller import attestation, campaign_lifecycle as lc, campaign_store as store, campaigns, hardware_class
 from controller.campaign_contract import CampaignError
 from controller.campaign_slurm import script
@@ -180,18 +181,18 @@ def names(campaign):
 def test_the_first_finished_task_completes_the_pool_and_stops_the_rest(placed):
     campaigns.create(pool(placed))
     slurm = PoolSlurm()
-    campaigns.tick("study", slurm)
+    worker_pass.tick("study", slurm)
     assert len(slurm.jobs) == 2
     slurm.end(names(store.read("study"))["lane-0"], "COMPLETED")
-    campaigns.tick("study", slurm)  # collect lane-0, then the pool stops
+    worker_pass.tick("study", slurm)  # collect lane-0, then the pool stops
     value = store.read("study")
     assert value["state"] == "cancelling"
     assert {t["task_id"]: t["state"] for t in value["tasks"]} == {
         "lane-0": "completed", "lane-1": "running", "lane-2": "cancelled"}
     assert len(slurm.jobs) == 2, "a finished pool admits nothing"
-    campaigns.tick("study", slurm)
+    worker_pass.tick("study", slurm)
     assert slurm.cancelled == [slurm.jobs[names(value)["lane-1"]]]
-    campaigns.tick("study", slurm)
+    worker_pass.tick("study", slurm)
     value = store.read("study")
     assert value["state"] == "completed"
     assert {t["state"] for t in value["tasks"]} == {"completed", "cancelled"}
@@ -203,11 +204,11 @@ def test_a_pool_task_continues_in_a_new_attempt(placed, state, code, recorded):
     campaigns.create(pool(placed, tasks=1))
     slurm, clock = PoolSlurm(), FakeClock(0)
     for attempt in range(1, 5):  # more attempts than a normal exponential delay would allow in this time
-        campaigns.tick("study", slurm, clock=clock)
+        worker_pass.tick("study", slurm, clock=clock)
         task = store.read("study")["tasks"][0]
         assert (task["state"], task["attempt"]) == ("accepted", attempt)
         slurm.end(task["job_name"], state, code)
-        campaigns.tick("study", slurm, clock=clock)
+        worker_pass.tick("study", slurm, clock=clock)
         value = store.read("study")
         assert value["tasks"][0]["state"] == "waiting" and value["attempts"][-1]["state"] == recorded
         clock.now += 1
@@ -216,14 +217,14 @@ def test_a_pool_task_continues_in_a_new_attempt(placed, state, code, recorded):
 def test_a_defect_still_fails_a_pool_task_and_other_tasks_can_finish(placed):
     campaigns.create(pool(placed, tasks=2))
     slurm = PoolSlurm()
-    campaigns.tick("study", slurm)
+    worker_pass.tick("study", slurm)
     jobs = names(store.read("study"))
     slurm.end(jobs["lane-0"], "FAILED", "1:0")
-    campaigns.tick("study", slurm)
+    worker_pass.tick("study", slurm)
     value = store.read("study")
     assert value["tasks"][0]["state"] == "failed" and value["state"] == "running"
     slurm.end(jobs["lane-1"], "COMPLETED")
-    campaigns.tick("study", slurm)
+    worker_pass.tick("study", slurm)
     assert store.read("study")["state"] == "completed"
 
 
@@ -231,9 +232,9 @@ def test_a_time_limit_still_fails_a_normal_task(placed):
     spec = pool(placed, tasks=1, work_pool=False, max_attempts=5)
     campaigns.create(spec)
     slurm = PoolSlurm()
-    campaigns.tick("study", slurm)
+    worker_pass.tick("study", slurm)
     slurm.end(names(store.read("study"))["lane-0"], "TIMEOUT")
-    campaigns.tick("study", slurm)
+    worker_pass.tick("study", slurm)
     assert store.read("study")["state"] == "failed"
 
 

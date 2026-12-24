@@ -21,7 +21,7 @@ The current contract supersedes the project dispatcher ownership described in AD
 1. A runner produces a source bundle and campaign JSON from experiment YAML.
 2. Read-only planning checks source identity, dependencies, compatible nodes, access rules, and resource ceilings.
 3. Acceptance snapshots the source and commits campaign tasks and hardware locks to controller-owned SQLite.
-4. The worker uploads the snapshot and persists a submission intention before calling Slurm.
+4. A Stager uploads the snapshot. The worker then persists a submission intention before calling Slurm.
 5. A unique attempt name supports reconciliation after an interrupted or uncertain SSH response.
 6. Compute-node attestation checks exact GPU identity before the scientific command runs.
 7. The worker observes scheduler state and retrieves declared outputs and controller diagnostics.
@@ -53,24 +53,37 @@ When `NODE_FAIL`, `PREEMPTED`, or `BOOT_FAIL` sends a task back to `waiting`, th
 `controller/campaigns.py` runs the Worker: one thread that runs one pass at a time.
 A pass runs every `poll_seconds`, or at once when the previous pass admitted work and deferred more.
 While campaigns need work, a pass first refreshes the Catalog when the Catalog module says a refresh is due (the first pass with work, then 15 minutes after the last attempt); this runs before the campaign lock is taken.
-Under the campaign lock it then reconciles every unfinished campaign (observe Slurm, cancel the live jobs of a cancelling campaign, retrieve outputs), and then admits new work (placement, staging, submission intent, submit).
+It also asks Slurm about every active attempt, with one query for each cluster access and up to 200 attempts, before it takes the lock.
+Under the campaign lock it then reconciles every unfinished campaign (apply the Slurm answers, cancel the live jobs of a cancelling campaign, retrieve outputs), and then admits new work (placement, submission intent, submit), oldest campaign first.
+It uses a Slurm answer only when the task record is still the one that the query was for.
+A campaign that is not staged yet admits nothing.
 Each step reads the campaign and its tasks in one journal snapshot, without the Result cursor. Reconciliation also reads each attempt's task, number, and job name, to name the diagnostics of earlier attempts; admission reads no attempt rows and skips a campaign that reconciliation finished.
 Admission counts the active tasks, CPUs, GPUs, and nodes once per pass, by the QOS each task runs under (its `resources.qos`, else its own campaign's frozen default), and adds each submit outcome that stays active (accepted or uncertain). QOS job and TRES limits count the tasks under the placement's QOS; account job and TRES limits count every active task. After an admission failure the totals are counted again from the journal, because a submission intent can commit before its outcome is recorded. `tests/formal/campaign_worker` model-checks these rules; see `.claude/skills/verify-campaign-worker`.
 
 One clock gives the pass its time.
 Wall time is for times that are stored or compared with stored times: `eligible_at` and the catalog age.
-Monotonic time is for durations inside the process: the admission budget, staging time, and the catalog refresh schedule.
+Monotonic time is for durations inside the process: the admission budget, upload time, and the catalog refresh schedule.
 
 An exception while the Worker handles one campaign stops the work on that campaign for this pass, not the pass.
-The Worker records it as the campaign's `error`, which starts with the step that failed (`reconcile`, `placement`, `stage`, or `admission`), and writes a `campaign-error` line to `events.jsonl` when that error changes.
+The Worker records it as the campaign's `error`, which starts with the step that failed (`reconcile`, `placement`, or `admission`; a Stager records `stage`), and writes a `campaign-error` line to `events.jsonl` when that error changes.
 The error clears when the same step next succeeds for that campaign; a success of another step leaves it.
 When the journal cannot record the failure, the pass ends, and the next pass starts again from the journal.
 A submission intent whose outcome was not recorded leaves the task `submitting`; the next pass reconciles it by job name and never submits it again.
 
-The campaign lock is held for a full pass because each step decides from journal records read under the lock and records its result under the same lock.
-If the lock were released during a remote call, a cancel request could fence a task between the Worker's read and its write, and the Worker would then submit or retry a task that had just been cancelled.
-So accepting a new campaign and cancelling one wait for the current pass to end.
+The campaign lock is held from reconciliation to the end of the pass because each step decides from journal records read under the lock and records its result under the same lock.
+If the lock were released between a read and its write, a cancel request could fence a task between the Worker's read and its write, and the Worker would then submit or retry a task that had just been cancelled.
+So accepting a new campaign and cancelling one wait for the current pass to end, but never for an upload or a Slurm query.
 Journal reads, listings, results, plans, and an identical resend of an accepted campaign do not wait.
+
+## Staging
+
+`controller/staging.py` runs the Stagers: threads that each upload one campaign at a time ([ADR 0021](docs/adr/0021-uploads-outside-the-worker-pass.md)).
+The setting `max_concurrent_stagings` bounds them. Each owns a slot, which is a lock file, so the bound also holds across controller processes.
+The queue is first ready, first served: the time of acceptance, or the end of the backoff after a failed upload.
+Two campaigns that write the same source snapshot or asset do not upload at once; the second one then finds it in the cache.
+A staging claim in the journal covers each upload. The storage reservations, the pinned snapshots, the scratch release, and the retirement of legacy archives all respect it, also after a cancel.
+The claim names the local process groups and the remote lock files of its writers. After a failure or a crash, the holder of the slot stops the local groups and abandons the claim. Any Stager then tries each remote lock without waiting, and ends the claim only when nothing can still write.
+A Stager takes the campaign lock only for the short capacity check of a cached asset that disappeared.
 
 ## Hardware class
 
@@ -118,7 +131,7 @@ Campaign detail reads load a registered source inventory only on request. Storag
 Schema setup and migrations run once for each process and database path.
 The journal stores one ordered inventory per bundle digest. Each accepted campaign references its inventory.
 `controller/bundle_storage.py` owns immutable files under `controller/bundle-objects/`. It publishes and verifies those files before acceptance commits the reference.
-The Worker builds a temporary archive on a remote cache miss. The campaign lock also covers import and cleanup, and transfer processes read their private staging archive.
+A Stager builds a temporary archive on a remote cache miss. The campaign lock also covers import and cleanup, and transfer processes read their private staging archive.
 Campaign directories hold retrieved artifacts and legacy archives until verified retirement. See the [storage migration guide](docs/campaign-storage-migration.md).
 `backend-catalog.json` is the stored Catalog: live hardware and policy observations and their observation time. `controller/catalog.py` is the only code that reads or writes it.
 `summaries.db` is the Telemetry archive: collected job and resource history.

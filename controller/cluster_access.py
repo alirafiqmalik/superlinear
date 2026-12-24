@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, Protocol, Sequence
 
@@ -40,9 +41,101 @@ class Transport(Protocol):
     def transfer(self, local, remote: str, *, pull: bool = False, include: Sequence[str] = (), timeout: int = TRANSFER_WAIT_S) -> subprocess.CompletedProcess: ...
 
 
+_tracking = threading.local()
+
+
+@contextmanager
+def tracked(report):
+    """Inside this block, each command and transfer of this thread starts in its own process
+    group, and report(pid, start) gets the group id and the kernel start time as soon as the
+    command starts. A command that raises or times out has its whole group killed and reaped
+    before the exception leaves. The staging claim uses this to stop an upload's local
+    writers that a crash left behind."""
+    previous = getattr(_tracking, "report", None)
+    _tracking.report = report
+    try:
+        yield
+    finally:
+        _tracking.report = previous
+
+
+def process_start(pid):
+    """The kernel start time of a live process (field 22 of /proc/<pid>/stat), else None."""
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    fields = text[text.rindex(")") + 2:].split()
+    return None if fields[0] == "Z" else int(fields[19])
+
+
+def _group_alive(pid, start):
+    """A process of the group that pid led when it started at start remains. While any member
+    remains, the kernel does not give the number to a new process, so a live process with
+    this pid and another start time means the group is gone."""
+    current = process_start(pid)
+    if current is not None:
+        return current == start
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def stop_group(pid, start, *, grace=5.0):
+    """Stop the process group that pid leads (see _group_alive) and wait for it. Returns True
+    when no process of it remains."""
+    import signal
+    for signum in (signal.SIGTERM, signal.SIGKILL):
+        if not _group_alive(pid, start):
+            return True
+        try:
+            os.killpg(pid, signum)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline and _group_alive(pid, start):
+            time.sleep(0.05)
+    return not _group_alive(pid, start)
+
+
+def _tracked_run(argv, report, *, input=None, stdin=None, timeout=None, env=None):
+    if isinstance(input, str):
+        stdin = subprocess.PIPE
+    process = subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, env=env, start_new_session=True)
+    try:
+        report(process.pid, process_start(process.pid))
+        stdout, stderr = process.communicate(input if isinstance(input, str) else None, timeout=timeout)
+    except BaseException:
+        import signal
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+        raise
+    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
 def _run_command(argv, *, input, timeout, env):
+    report = getattr(_tracking, "report", None)
     stdin = {"input": input} if isinstance(input, str) else {"stdin": input}
+    if report is not None:
+        return _tracked_run(argv, report, timeout=timeout, env=env, **stdin)
     return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env, **stdin)
+
+
+def _run_transfer(argv, *, timeout, env):
+    report = getattr(_tracking, "report", None)
+    if report is not None:
+        return _tracked_run(argv, report, timeout=timeout, env=env)
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
 
 
 def _ssh_words(identity: str, options=SSH_OPTIONS, *, identity_first: bool = True) -> list[str]:
@@ -410,8 +503,8 @@ class Ssh:
     def transfer(self, local, remote, *, pull=False, include=(), timeout=TRANSFER_WAIT_S):
         remote_spec = self.host + ":" + remote
         endpoints = [remote_spec, str(local)] if pull else [str(local), remote_spec]
-        return subprocess.run([*_rsync_words(include), "-e", shlex.join(_ssh_words(self.identity, identity_first=False)), *endpoints],
-                              capture_output=True, text=True, timeout=timeout, env=self._agent())
+        return _run_transfer([*_rsync_words(include), "-e", shlex.join(_ssh_words(self.identity, identity_first=False)), *endpoints],
+                             timeout=timeout, env=self._agent())
 
 
 class LocalShell:
@@ -433,7 +526,7 @@ class LocalShell:
 
     def transfer(self, local, remote, *, pull=False, include=(), timeout=TRANSFER_WAIT_S):
         endpoints = [remote, str(local)] if pull else [str(local), remote]
-        return subprocess.run([*_rsync_words(include), *endpoints], capture_output=True, text=True, timeout=timeout, env=self._env())
+        return _run_transfer([*_rsync_words(include), *endpoints], timeout=timeout, env=self._env())
 
 
 def check_access(host: str, identity: str = "") -> dict:

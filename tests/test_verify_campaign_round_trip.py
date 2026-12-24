@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+import worker_pass
 from controller import campaigns, campaign_store as store, telemetry
 from controller.serve import Handler
 
@@ -85,7 +86,7 @@ def _record(root, monkeypatch, name, bundle, *, job_id, node, pending):
     def worker():
         while not stop.is_set():
             try:
-                campaigns.tick(adapter=cluster)
+                worker_pass.tick(adapter=cluster)
             except Exception as exc:  # surfaced by the assertion below
                 failures.append(exc)
             stop.wait(0.02)
@@ -133,6 +134,17 @@ def _edit_last(directory, label, change):
     record = json.loads(path.read_text())
     change(record)
     path.write_text(json.dumps(record))
+
+
+def test_an_upload_can_end_before_or_after_the_first_pass():
+    def events(*kinds):
+        return [{"kind": kind, "task_id": "t" if kind == "submitting" else None} for kind in kinds]
+
+    first = verify.milestones(events("accepted", "source_staged", "running", "submitting"))
+    second = verify.milestones(events("accepted", "running", "source_staged", "submitting"))
+    assert first == second
+    late = events("accepted", "running", "submitting", "source_staged")
+    assert verify.milestones(late) == late, "a submission before the upload still shows"
 
 
 def test_run_records_every_exchange_and_redacts_backend_values(recorded):

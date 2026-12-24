@@ -68,9 +68,17 @@ A plan never submits.
 _Avoid_: scheduler (that is Slurm), dry run
 
 **Worker**:
-The controller thread that stages bundles, records submission intent, calls Slurm, observes state, retries infrastructure failures, and retrieves outputs.
+The controller thread that records submission intent, calls Slurm, observes state, retries infrastructure failures, and retrieves outputs.
 It works in passes. A failure while it handles one campaign is recorded on that campaign, and the pass goes on with the others.
 _Avoid_: daemon, agent, watcher
+
+**Stager**:
+A controller thread that uploads the source and assets of one accepted campaign at a time to Unity. Several run at once, apart from the Worker.
+_Avoid_: uploader, staging worker
+
+**Staging claim**:
+The journal record of an upload that can still write on Unity. It keeps the campaign's storage reserved, also after a cancel.
+_Avoid_: upload lock, lease
 
 **Result event**:
 One durable, cursor-addressed record of a task state change or retrieved artifact.

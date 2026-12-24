@@ -497,10 +497,12 @@ def evict(adapter, root, asset):
         raise RuntimeError(f"managed asset {asset['name']} was not removed")
 
 
-def stage(adapter, root, assets, guard, *, reserve_missing=None, scratch_host=None):
-    """Verify and publish each asset under its cache lock. Return the number of reused scratch digests."""
+def stage(adapter, root, assets, guard, *, quota="", reserve_missing=None, scratch_host=None):
+    """Verify and publish each asset under its cache lock. Return the number of reused scratch digests.
+    guard and quota are shell checks. The slow quota check runs with the probe before an upload, not in
+    the upload command, which must take its lock at once (SlurmAdapter.writers_stopped)."""
     def run(operation, **kwargs):
-        check = "" if "unity_root" in asset else prefix
+        check = "" if "unity_root" in asset else entry if operation == "upload" else entry + quota
         result = adapter.command(check + _cache_command(target, operation, requested), timeout=timeout, **kwargs)
         if result.returncode and storage_placement.SQUOTA_TIMEOUT in (result.stderr or "").splitlines():
             raise RuntimeError(storage_placement.SQUOTA_TIMEOUT)
@@ -510,13 +512,13 @@ def stage(adapter, root, assets, guard, *, reserve_missing=None, scratch_host=No
 
     required = {asset["sha256"] for asset in assets if asset.get("cache_hit") and "unity_root" not in asset}
     seen = set()
-    prefix = "set -eu\numask 077\n" + guard + "\n"
+    entry = "set -eu\numask 077\n" + guard + "\n"
     directory = None
     reused = set()
     if scratch_host:
         scope = hashlib.sha256(json.dumps([scratch_host, root]).encode()).hexdigest()
         directory = paths.controller_dir() / "asset-verifications" / scope
-        reused = _reuse_scratch(adapter, root, assets, prefix, directory)
+        reused = _reuse_scratch(adapter, root, assets, entry + quota, directory)
         seen.update((root, digest) for digest in reused)
     for asset in assets:
         digest = asset["sha256"]

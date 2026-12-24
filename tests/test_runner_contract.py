@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 
+import worker_pass
 from controller import campaign_cli, campaign_slurm, campaigns, cluster_access, http, managed_storage
 from controller import drive_layout, drive_transfer, drive_transfer_remote, mcp_tools, result_archive, serve
 from controller import storage_placement
@@ -246,7 +247,7 @@ def detail(identity):
 def run(identity, clock=None):
     """Worker passes until the campaign is final: stage and submit, observe, archive results, deliver."""
     for _ in range(6):
-        campaigns.tick(identity, clock=clock)
+        worker_pass.tick(identity, clock=clock)
         result_archive.process(campaigns.slurm_adapter)
         if store.read(identity)["state"] in ("completed", "failed", "cancelled"):
             break
@@ -561,8 +562,8 @@ def test_missing_output_fails_the_task_with_missing(cluster):
 
 def test_changed_local_result_is_a_conflict(cluster):
     assert submit(cluster.declaration("prepare"))[0] == 202
-    campaigns.tick("synthetic-prepare-v1")
-    campaigns.tick("synthetic-prepare-v1")
+    worker_pass.tick("synthetic-prepare-v1")
+    worker_pass.tick("synthetic-prepare-v1")
     result_archive.process(campaigns.slurm_adapter)
     local = store.root("synthetic-prepare-v1") / "archives" / "prepare" / "a1" / "receipt.json"
     local.chmod(0o600)
@@ -595,7 +596,7 @@ def test_node_failure_retries_once_in_the_same_output_directory(cluster):
 def test_uncertain_submission_is_not_submitted_again_after_a_restart(cluster):
     assert submit(cluster.declaration("prepare"))[0] == 202
     cluster.shell.lose_reply_of = "sbatch --parsable"
-    campaigns.tick("synthetic-prepare-v1")
+    worker_pass.tick("synthetic-prepare-v1")
     assert store.read("synthetic-prepare-v1")["tasks"][0]["state"] == "uncertain"
     final = run("synthetic-prepare-v1")  # a new Worker pass reads only the durable records
     assert final["state"] == "completed", final.get("error")
@@ -605,7 +606,7 @@ def test_uncertain_submission_is_not_submitted_again_after_a_restart(cluster):
 def test_cancellation_ends_the_live_job_through_the_controller(cluster):
     cluster.plan("hold")
     assert submit(cluster.declaration("prepare"))[0] == 202
-    campaigns.tick("synthetic-prepare-v1")
+    worker_pass.tick("synthetic-prepare-v1")
     job = next(iter(cluster.jobs()))
     status, body = call("POST", "/api/v1/campaigns/synthetic-prepare-v1/cancel")
     assert status == 202 and body["campaign"]["assets"][0]["sha256"] == pin(cluster)
@@ -746,7 +747,7 @@ def test_remote_asset_changed_after_acceptance_never_submits(cluster):
     image.chmod(0o600)
     image.write_bytes(b"x" * image.stat().st_size)
     image.chmod(0o400)
-    campaigns.tick(req["campaign_id"])
+    worker_pass.tick(req["campaign_id"])
     assert "stage:" in store.read(req["campaign_id"])["error"]
     assert not cluster.calls("sbatch")
     assert submit(cluster.declaration("search"))[0] == 503
@@ -833,7 +834,7 @@ def test_queued_job_rehashes_unity_pin_before_starting_container(cluster):
     req = cluster.declaration("prepare")
     assert submit(req)[0] == 202
     cluster.plan("hold")
-    campaigns.tick(req["campaign_id"])
+    worker_pass.tick(req["campaign_id"])
     job, = cluster.jobs().values()
     image.chmod(0o600)
     image.write_bytes(b"x" * image.stat().st_size)

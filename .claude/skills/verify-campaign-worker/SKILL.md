@@ -1,20 +1,20 @@
 ---
 name: verify-campaign-worker
-description: "Check a change to the campaign Worker pass, admission capacity, submission intent, reconciliation, or HTTP cancel against the TLA+ model in tests/formal/campaign_worker and the generated walks of the real code. Use when a change touches controller/campaigns.py tick, _intent, _reconcile, cancel, or lock; the capacity checks in admission; campaign_lifecycle.py observed, submitted, salvaged, admission, or cancel_request; or campaign_store.py record_intent, record_submission, tasks_in_states, or roll_up."
+description: "Check a change to the campaign Worker pass, the Stagers, admission capacity, submission intent, reconciliation, or HTTP cancel against the TLA+ model in tests/formal/campaign_worker and the generated walks of the real code. Use when a change touches controller/campaigns.py tick, _look, _intent, _reconcile, cancel, or lock; controller/staging.py; the capacity checks in admission; campaign_lifecycle.py observed, submitted, salvaged, admission, or cancel_request; or campaign_store.py record_intent, record_submission, tasks_in_states, roll_up, claim_staging, record_staged, or release_staging."
 ---
 
 # Verify the campaign Worker
 
 ## The rule and the harm
 
-**Rule.** Slurm never holds campaign work that the journal does not count, and admission never counts past the controller ceilings, a campaign's `max_concurrent`, or the known QOS and account job limits. After a cancel request is recorded, that campaign records no new submission intent.
+**Rule.** Slurm never holds campaign work that the journal does not count, and admission never counts past the controller ceilings, a campaign's `max_concurrent`, or the known QOS and account job limits. After a cancel request is recorded, that campaign records no new submission intent and is not marked staged. An upload that can still write on Unity always has a staging claim.
 
-**Harm when it breaks.** A task runs twice and wastes allocation, a job runs that no campaign tracks or cancels, or the controller submits past a Slurm limit and `sbatch` refuses the task, which ends it as `rejected` for good.
+**Harm when it breaks.** A task runs twice and wastes allocation, a job runs that no campaign tracks or cancels, an upload fills storage that acceptance gave to another campaign, or the controller submits past a Slurm limit and `sbatch` refuses the task, which ends it as `rejected` for good.
 
 ## The two checks
 
-1. **TLA+ model** (`tests/formal/campaign_worker/CampaignWorker.tla`). TLC explores every order of the Worker pass, HTTP cancel, Slurm job ends, lost `sbatch` replies, journal write failures, and controller crashes for two campaigns and three tasks. It also runs broken variants of the model and the findings recorded below, and each of them must fail.
-2. **Generated walks** (`tests/formal/test_campaign_worker_walks.py`). Random walks drive the real `campaigns.tick` and `campaigns.cancel` through a fake Slurm with the same faults, and check the same rules on the real journal after every step. The walks tie the model to the code. They do not cover concurrency: a walk runs cancel only between passes.
+1. **TLA+ model** (`tests/formal/campaign_worker/CampaignWorker.tla`). TLC explores every order of the Worker pass, one upload, HTTP cancel, Slurm job ends, lost `sbatch` replies, journal write failures, and controller crashes for two campaigns and three tasks. It also runs broken variants of the model and the findings recorded below, and each of them must fail.
+2. **Generated walks** (`tests/formal/test_campaign_worker_walks.py`). Random walks drive the real `staging.stage_next`, `campaigns.tick`, and `campaigns.cancel` through a fake Slurm with the same faults, and check the same rules on the real journal after every step. The walks tie the model to the code. A pass or a cancel also runs in the middle of an upload, and a cancel in the middle of a Slurm query. They do not cover other concurrency.
 
 Run both:
 
@@ -23,7 +23,7 @@ python3 tests/formal/check_campaign_worker.py
 python -m pytest -q tests/formal/test_campaign_worker_walks.py
 ```
 
-The first command needs Java 11 or later. It downloads the pinned TLC (tla2tools.jar v1.7.4, SHA-256 checked) once to `$XDG_CACHE_HOME/unity-hpc`, or uses `$TLA2TOOLS_JAR`. It takes about one minute on 16 cores: the model has about 1.8 million distinct states. The walks take about six seconds. For a longer walk run, set `CAMPAIGN_WORKER_WALKS=300`.
+The first command needs Java 11 or later. It downloads the pinned TLC (tla2tools.jar v1.7.4, SHA-256 checked) once to `$XDG_CACHE_HOME/unity-hpc`, or uses `$TLA2TOOLS_JAR`. It takes about two minutes on 16 cores: the model has about 3.2 million distinct states. The walks take about half a minute on a disk with slow sync. For a longer walk run, set `CAMPAIGN_WORKER_WALKS=300`.
 
 Read every TLC result with the `/statechart` skill: it gives each rule that breaks as its shortest path in plain words, and a chart of the states when the check passes. `python3 tests/formal/check_campaign_worker.py --keep DIR` keeps each spec and its `tlc.out` for that, and `CAMPAIGN_WORKER_TRACES=1` prints the numbered steps of every counterexample.
 
@@ -33,9 +33,11 @@ The model covers these code paths. If your diff changes one of them, or changes 
 
 | Model action | Code (as of the sync commit) |
 | --- | --- |
-| `PassStart` | `campaigns.tick`: `lock()`, `store.identities_excluding(lifecycle.CAMPAIGN_TERMINAL)` (newest first) |
+| `PassStart` | `campaigns.tick`: `lock()`, `store.identities_excluding(lifecycle.CAMPAIGN_TERMINAL)` (oldest first) |
+| `Look` | `campaigns._look`: `store.tasks_in_states(lifecycle.ACTIVE)` and `adapter.observe`, before `lock()` |
+| `UploadStart`, `UploadDone`, `UploadFails`, `Recover` | `staging.stage_next`: `store.claim_staging`; `store.record_staged`; an exception from `slurm.stage`; `staging._recover` (`store.abandon_staging`, `writers_stopped`, `store.release_staging`), also after a failure |
 | `ReconcileBegin`, `ReconcileEnd`, `ReconcileFails` | `campaigns.tick` reconcile loop: `store.worker_read(campaign_id, attempt_identities=True)`, `campaigns._reconcile` end (`lifecycle.cancel_request`), `store.roll_up`, `campaigns._campaign_failed` |
-| `Observe` | `campaigns._reconcile`: `adapter.observe`, `lifecycle.observed`, `adapter.cancel` on `CANCEL_JOB` |
+| `Observe` | `campaigns._reconcile`: the comparison of `_Look.task` with the task, `lifecycle.observed`, one `adapter.cancel` for all `CANCEL_JOB` decisions |
 | `Resolve` | `campaigns._reconcile` SALVAGE and RETRIEVE: `lifecycle.salvaged`, `campaigns._collect`, `lifecycle.delivered`, `lifecycle.undelivered` |
 | `AdmitStart` | `campaigns.tick`: `campaigns._active_totals()` over `store.tasks_in_states(lifecycle.ACTIVE)` |
 | `AdmitBegin`, `AdmitCancelWaiting` | `campaigns.tick` admission: `store.worker_read(campaign_id)`, `running`, `lifecycle.admission`; the skip of a finished campaign is the reconcile loop's check of `store.roll_up(campaign_id) or campaign["state"]`, which leaves it out of `reconciled` |
@@ -55,7 +57,7 @@ One model step is one journal transaction or one Slurm call in the code. If your
 To see whether covered code changed since then:
 
 ```sh
-git log --oneline 165138080f8b4dce71492b24e933d07088df55e7..HEAD -- controller/campaigns.py controller/campaign_lifecycle.py controller/campaign_store.py controller/campaign_slurm.py
+git log --oneline 165138080f8b4dce71492b24e933d07088df55e7..HEAD -- controller/campaigns.py controller/campaign_lifecycle.py controller/campaign_store.py controller/campaign_slurm.py controller/staging.py
 ```
 
 Move the sync commit forward only after you read the covered code at the new commit, confirm that each row above still describes it, and both checks end as expected.
@@ -82,9 +84,11 @@ Never delete a broken variant to get a green run.
 
 ## Bounds and assumptions
 
-- Two campaigns (newest first, as `ORDER BY created_at DESC`), three tasks, two attempts, two QOS names, one GPU per GPU task. The controller ceilings stay fixed during a run; lowering a ceiling can leave more active tasks than the new ceiling, by design.
-- Slurm observation by job name is exact when it succeeds. A failed observation fails the campaign's reconcile. A lost `sbatch` reply can still create the job later.
-- Campaign acceptance, catalog refresh, staging details, dependencies, budgets (`max_new_tasks_per_pass`, `admission_budget_seconds`), TRES ceilings, and result delivery details are left out. Staging and placement failures act like the end of a campaign's admission.
+- Two campaigns (oldest first, as `ORDER BY created_at,id`), three tasks, two attempts, two QOS names, one GPU per GPU task. The controller ceilings stay fixed during a run; lowering a ceiling can leave more active tasks than the new ceiling, by design.
+- Slurm observation by job name is exact when it succeeds. A failed observation fails the reconcile of every campaign in that query. A lost `sbatch` reply can still create the job later.
+- Only the upload of `c1` is modeled; `c2` starts staged. Two uploads share no state but the storage totals. The queue order, slots, and backoff are left out: `tests/test_staging.py` checks them.
+- One pass runs at a time. The comparison of a Slurm answer with its task record matters only when a second controller process shares the journal, which the model leaves out.
+- Campaign acceptance, catalog refresh, staging details, dependencies, budgets (`max_new_tasks_per_pass`, `admission_budget_seconds`), TRES ceilings, and result delivery details are left out. Placement failures act like the end of a campaign's admission.
 - The rule counts only this controller's tasks. Jobs that the same account runs outside the controller also use the Slurm limits, and the controller cannot see them.
 - An `uncertain` task whose job never reaches Slurm stays active, and its campaign never finishes, also after a cancel. The model shows this as a cycle; it is the documented fence ("never resubmitted blindly"), not a rule break.
 

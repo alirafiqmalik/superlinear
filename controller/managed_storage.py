@@ -196,13 +196,17 @@ def verify_result_capacity(results, reserved, command):
         raise contract.CampaignError(failure)
 
 
-def verify_asset_replacement(scratch, asset, command):
-    """The Worker holds campaigns.lock through this check and publication of the replacement."""
-    from controller import campaign_store as store
-    increment = 0 if asset["sha256"] in store.active_assets(scratch["path"]) else asset["size_bytes"]
-    failure = _fit("scratch", scratch, increment, store.storage_reservations(), command)
-    if failure:
-        raise contract.CampaignError(failure)
+def reserve_asset_replacement(identity, scratch, asset, fence, command):
+    """Check and reserve the space of a cached asset that disappeared, before its upload. The campaign
+    lock covers both steps, so no acceptance counts the same free space. The upload itself needs no
+    lock: its bytes stay reserved in the staging claim."""
+    from controller import campaign_store as store, campaigns
+    with campaigns.lock():
+        increment = 0 if asset["sha256"] in store.active_assets(scratch["path"]) else asset["size_bytes"]
+        failure = _fit("scratch", scratch, increment, store.storage_reservations(), command)
+        if failure:
+            raise contract.CampaignError(failure)
+        store.reserve_replacement(identity, asset["sha256"], fence)
 
 
 def _require_lease(scratch, now, walltime_seconds):

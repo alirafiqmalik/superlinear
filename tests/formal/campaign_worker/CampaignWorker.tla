@@ -13,7 +13,7 @@ EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
     Tasks,            \* task ids of all accepted campaigns
-    Order,            \* campaign ids, newest first (store.identities_excluding: ORDER BY created_at DESC)
+    Order,            \* campaign ids, oldest first (store.identities_excluding: ORDER BY created_at,id)
     CampaignOf,       \* task -> campaign
     Gpus,             \* task -> spec.resources.gpu_count
     NoQos,            \* spec.resources.qos is missing or ""
@@ -26,6 +26,7 @@ CONSTANTS
     MaxGpus,          \* backend setting max_active_gpus
     MaxConcurrent,    \* campaign -> declaration max_concurrent
     MaxAttempts,      \* declaration max_attempts
+    StagedAtStart,    \* campaigns whose upload already ended when the model starts
     QosRule,          \* how admission picks the QOS of an active task that declares none
     AccountRule       \* which active tasks admission counts against the account job limits
 
@@ -52,10 +53,16 @@ VARIABLES
     counted,     \* pass-local active totals: the tasks they count
     running,     \* pass-local active task count of cur
     reply,       \* the submit reply: None | "accepted" | "lost" | "rejected"
-    cancelOf     \* campaign whose HTTP cancel holds the lock, or None
+    cancelOf,    \* campaign whose HTTP cancel holds the lock, or None
+    looks,       \* the Slurm answers of this pass: task -> [row, job], each an empty or one-element set
+    staged,      \* journal campaigns.staged
+    claims,      \* journal staging_claims: campaigns whose upload can still write
+    stagers,     \* campaigns whose upload a living Stager runs
+    writers      \* campaigns whose upload still writes on Unity
 
-vars == <<task, campaign, jobs, inflight, lock, pc, todo, reconciled, cur, snap, cand, counted, running, reply, cancelOf>>
-memory == <<lock, pc, todo, reconciled, cur, snap, cand, counted, running, reply, cancelOf>>
+vars == <<task, campaign, jobs, inflight, lock, pc, todo, reconciled, cur, snap, cand, counted, running, reply, cancelOf, looks, staged, claims, stagers, writers>>
+staging == <<staged, claims, stagers, writers>>
+memory == <<lock, pc, todo, reconciled, cur, snap, cand, counted, running, reply, cancelOf, looks, staging>>
 
 -----------------------------------------------------------------------------
 RECURSIVE SumOf(_, _)
@@ -95,6 +102,11 @@ RolledUp(c, tasks) ==
 Fenced(c) == [t \in Tasks |-> IF CampaignOf[t] = c /\ task[t].state = "waiting"
                                  THEN [task[t] EXCEPT !.state = "done"] ELSE task[t]]
 
+NoLook == [row |-> {}, job |-> {}]
+
+(* The answers for a campaign have no reader after its reconcile.         *)
+Used(c) == [t \in Tasks |-> IF CampaignOf[t] = c THEN NoLook ELSE looks[t]]
+
 Unfinished == SelectSeq(Order, LAMBDA c : campaign[c] # "done")
 
 Init ==
@@ -113,42 +125,60 @@ Init ==
     /\ running = 0
     /\ reply = None
     /\ cancelOf = None
+    /\ looks = [t \in Tasks |-> NoLook]
+    /\ staged = [c \in Campaigns |-> c \in StagedAtStart]
+    /\ claims = {}
+    /\ stagers = {}
+    /\ writers = {}
 
 -----------------------------------------------------------------------------
+(* campaigns._look: one Slurm query for every active attempt, before the   *)
+(* lock is taken.  The answer keeps the task record that it is for.       *)
+Look ==
+    /\ pc = "idle" /\ Unfinished # <<>>
+    /\ looks' = [t \in Tasks |-> IF t \in ActiveTasks
+                                   THEN [row |-> {task[t]}, job |-> CurrentJob(t)]
+                                   ELSE NoLook]
+    /\ pc' = "looked"
+    /\ UNCHANGED <<task, campaign, jobs, inflight, lock, todo, reconciled, cur, snap, cand, counted, running, reply, cancelOf, staging>>
+
 (* tick: take campaigns.lock(), select the unfinished campaigns.          *)
 PassStart ==
-    /\ pc = "idle" /\ lock = "free" /\ Unfinished # <<>>
+    /\ pc = "looked" /\ lock = "free"
     /\ lock' = "worker"
     /\ pc' = "reconcile"
     /\ todo' = Unfinished
     /\ reconciled' = <<>>
-    /\ UNCHANGED <<task, campaign, jobs, inflight, cur, snap, cand, counted, running, reply, cancelOf>>
+    /\ UNCHANGED <<task, campaign, jobs, inflight, cur, snap, cand, counted, running, reply, cancelOf, looks, staging>>
 
 (* tick: store.read the next campaign, then _reconcile it.                *)
 ReconcileBegin ==
     /\ pc = "reconcile" /\ cur = None /\ todo # <<>>
     /\ cur' = Head(todo)
-    /\ UNCHANGED <<task, campaign, jobs, inflight, lock, pc, todo, reconciled, snap, cand, counted, running, reply, cancelOf>>
+    /\ UNCHANGED <<task, campaign, jobs, inflight, lock, pc, todo, reconciled, snap, cand, counted, running, reply, cancelOf, looks, staging>>
 
-(* _reconcile: adapter.observe by job name, then lifecycle.observed for   *)
-(* one active task.  A live job of a cancelling campaign is scancelled    *)
-(* (CANCEL_JOB) and the task records cancelling.                          *)
+(* _reconcile: lifecycle.observed for one active task whose record is     *)
+(* still the one that the query was for.  A live job of a cancelling      *)
+(* campaign is scancelled (CANCEL_JOB) and the task records cancelling.   *)
+(* The job can have moved on since the query.                             *)
 Observe(t) ==
     /\ pc = "reconcile" /\ cur = CampaignOf[t]
     /\ task[t].state \in Active
-    /\ IF ~HasJob(t)
+    /\ task[t] \in looks[t].row
+    /\ looks' = [looks EXCEPT ![t] = NoLook]
+    /\ IF looks[t].job = {}
          THEN /\ task[t].state = "submitting"
               /\ task' = [task EXCEPT ![t].state = "uncertain"]
               /\ UNCHANGED jobs
-         ELSE LET j == TheJob(t)
-                  seen == IF j.status # "live" THEN "fetching"
+         ELSE LET j == CHOOSE j \in looks[t].job : TRUE
+                  live == j.status = "live"
+                  seen == IF ~live THEN "fetching"
                           ELSE IF campaign[cur] = "cancelling" THEN "cancelling" ELSE "live"
-              IN /\ task[t] # [task[t] EXCEPT !.state = seen, !.jobKnown = TRUE]
-                 /\ task' = [task EXCEPT ![t].state = seen, ![t].jobKnown = TRUE]
-                 /\ jobs' = IF j.status = "live" /\ campaign[cur] = "cancelling"
+              IN /\ task' = [task EXCEPT ![t].state = seen, ![t].jobKnown = TRUE]
+                 /\ jobs' = IF live /\ campaign[cur] = "cancelling" /\ j \in jobs
                               THEN (jobs \ {j}) \cup {[j EXCEPT !.status = "cancelled"]}
                               ELSE jobs
-    /\ UNCHANGED <<campaign, inflight, memory>>
+    /\ UNCHANGED <<campaign, inflight, lock, pc, todo, reconciled, cur, snap, cand, counted, running, reply, cancelOf, staging>>
 
 (* _reconcile after a terminal observation: SALVAGE records cancelled or  *)
 (* a bounded infrastructure retry (lifecycle.salvaged); RETRIEVE records  *)
@@ -173,7 +203,8 @@ ReconcileEnd ==
     /\ todo' = Tail(todo)
     /\ reconciled' = Append(reconciled, cur)
     /\ cur' = None
-    /\ UNCHANGED <<jobs, inflight, lock, pc, snap, cand, counted, running, reply, cancelOf>>
+    /\ looks' = Used(cur)
+    /\ UNCHANGED <<jobs, inflight, lock, pc, snap, cand, counted, running, reply, cancelOf, staging>>
 
 (* An exception in _reconcile: _campaign_failed, and the campaign is left *)
 (* out of admission.  Writes made before it stay.                         *)
@@ -181,7 +212,8 @@ ReconcileFails ==
     /\ pc = "reconcile" /\ cur # None
     /\ todo' = Tail(todo)
     /\ cur' = None
-    /\ UNCHANGED <<task, campaign, jobs, inflight, lock, pc, reconciled, snap, cand, counted, running, reply, cancelOf>>
+    /\ looks' = Used(cur)
+    /\ UNCHANGED <<task, campaign, jobs, inflight, lock, pc, reconciled, snap, cand, counted, running, reply, cancelOf, staging>>
 
 (* Admission starts after every reconcile: store.tasks_in_states(ACTIVE)  *)
 (* gives the pass-local totals once.                                      *)
@@ -190,7 +222,7 @@ AdmitStart ==
     /\ pc' = "admit"
     /\ todo' = reconciled
     /\ counted' = ActiveTasks
-    /\ UNCHANGED <<task, campaign, jobs, inflight, lock, reconciled, cur, snap, cand, running, reply, cancelOf>>
+    /\ UNCHANGED <<task, campaign, jobs, inflight, lock, reconciled, cur, snap, cand, running, reply, cancelOf, looks, staging>>
 
 (* Admission re-reads the next campaign: it skips a terminal one, else it *)
 (* counts the campaign's active tasks (running) and reads its state.      *)
@@ -204,7 +236,7 @@ AdmitBegin ==
               /\ snap' = campaign[c]
               /\ running' = Cardinality(ActiveTasks \cap TasksOf(c))
               /\ UNCHANGED todo
-    /\ UNCHANGED <<task, campaign, jobs, inflight, lock, pc, reconciled, cand, counted, reply, cancelOf>>
+    /\ UNCHANGED <<task, campaign, jobs, inflight, lock, pc, reconciled, cand, counted, reply, cancelOf, looks, staging>>
 
 (* lifecycle.admission in a cancelling campaign: a waiting task is        *)
 (* recorded cancelled.                                                    *)
@@ -228,11 +260,12 @@ Admissible(t) ==
 Intent(t) ==
     /\ pc = "admit" /\ cur = CampaignOf[t] /\ snap = "open"
     /\ task[t].state = "waiting"
+    /\ staged[cur]
     /\ Admissible(t)
     /\ task' = [task EXCEPT ![t] = [state |-> "submitting", attempt |-> @.attempt + 1, jobKnown |-> FALSE]]
     /\ cand' = t
     /\ pc' = "intent"
-    /\ UNCHANGED <<campaign, jobs, inflight, lock, todo, reconciled, cur, snap, counted, running, reply, cancelOf>>
+    /\ UNCHANGED <<campaign, jobs, inflight, lock, todo, reconciled, cur, snap, counted, running, reply, cancelOf, looks, staging>>
 
 NewJob(t) == [task |-> t, attempt |-> task[t].attempt, status |-> "live"]
 
@@ -247,7 +280,7 @@ Submit ==
        \/ /\ inflight' = inflight \cup {<<cand, task[cand].attempt>>} /\ reply' = "lost" /\ UNCHANGED jobs
        \/ /\ reply' = "rejected" /\ UNCHANGED <<jobs, inflight>>
     /\ pc' = "submitted"
-    /\ UNCHANGED <<task, campaign, lock, todo, reconciled, cur, snap, cand, counted, running, cancelOf>>
+    /\ UNCHANGED <<task, campaign, lock, todo, reconciled, cur, snap, cand, counted, running, cancelOf, looks, staging>>
 
 (* lifecycle.submitted + store.record_submission; an active outcome joins *)
 (* the pass-local totals and the campaign's running count.                *)
@@ -262,7 +295,7 @@ RecordSubmission ==
     /\ pc' = "admit"
     /\ cand' = None
     /\ reply' = None
-    /\ UNCHANGED <<campaign, jobs, inflight, lock, todo, reconciled, cur, snap, cancelOf>>
+    /\ UNCHANGED <<campaign, jobs, inflight, lock, todo, reconciled, cur, snap, cancelOf, looks, staging>>
 
 (* store.record_submission raises after the intent committed: the task    *)
 (* stays submitting, _campaign_failed, and the totals are rebuilt from    *)
@@ -275,7 +308,7 @@ RecordSubmissionFails ==
     /\ cand' = None
     /\ reply' = None
     /\ pc' = "admit"
-    /\ UNCHANGED <<task, campaign, jobs, inflight, lock, reconciled, snap, running, cancelOf>>
+    /\ UNCHANGED <<task, campaign, jobs, inflight, lock, reconciled, snap, running, cancelOf, looks, staging>>
 
 (* End of one campaign's admission, also after a capacity break or a      *)
 (* placement or staging failure: store.roll_up.                           *)
@@ -284,7 +317,7 @@ AdmitEnd ==
     /\ campaign' = [campaign EXCEPT ![cur] = RolledUp(cur, task)]
     /\ todo' = Tail(todo)
     /\ cur' = None
-    /\ UNCHANGED <<task, jobs, inflight, lock, pc, reconciled, snap, cand, counted, running, reply, cancelOf>>
+    /\ UNCHANGED <<task, jobs, inflight, lock, pc, reconciled, snap, cand, counted, running, reply, cancelOf, looks, staging>>
 
 PassEnd ==
     /\ pc = "admit" /\ cur = None /\ todo = <<>>
@@ -294,7 +327,7 @@ PassEnd ==
     /\ counted' = {}
     /\ snap' = None
     /\ running' = 0
-    /\ UNCHANGED <<task, campaign, jobs, inflight, todo, cur, cand, reply, cancelOf>>
+    /\ UNCHANGED <<task, campaign, jobs, inflight, todo, cur, cand, reply, cancelOf, looks, staging>>
 
 -----------------------------------------------------------------------------
 (* campaigns.cancel holds campaigns.lock(): record cancelling, scancel    *)
@@ -306,7 +339,7 @@ CancelBegin(c) ==
     /\ lock' = "cancel"
     /\ campaign' = [campaign EXCEPT ![c] = "cancelling"]
     /\ cancelOf' = c
-    /\ UNCHANGED <<task, jobs, inflight, pc, todo, reconciled, cur, snap, cand, counted, running, reply>>
+    /\ UNCHANGED <<task, jobs, inflight, pc, todo, reconciled, cur, snap, cand, counted, running, reply, looks, staging>>
 
 CancelEnd ==
     /\ lock = "cancel"
@@ -318,12 +351,12 @@ CancelEnd ==
           /\ campaign' = [campaign EXCEPT ![cancelOf] = RolledUp(cancelOf, next)]
     /\ lock' = "free"
     /\ cancelOf' = None
-    /\ UNCHANGED <<inflight, pc, todo, reconciled, cur, snap, cand, counted, running, reply>>
+    /\ UNCHANGED <<inflight, pc, todo, reconciled, cur, snap, cand, counted, running, reply, looks, staging>>
 
 (* The controller process dies: the journal and Slurm stay; memory and    *)
 (* the flock go.                                                          *)
 Crash ==
-    /\ lock # "free"
+    /\ lock # "free" \/ pc # "idle" \/ stagers # {}
     /\ lock' = "free"
     /\ pc' = "idle"
     /\ todo' = <<>>
@@ -335,7 +368,51 @@ Crash ==
     /\ running' = 0
     /\ reply' = None
     /\ cancelOf' = None
-    /\ UNCHANGED <<task, campaign, jobs, inflight>>
+    /\ looks' = [t \in Tasks |-> NoLook]
+    /\ stagers' = {}
+    /\ UNCHANGED <<task, campaign, jobs, inflight, staged, claims, writers>>
+
+-----------------------------------------------------------------------------
+(* A Stager (controller/staging.py).  It never takes campaigns.lock(): each *)
+(* step is one journal transaction, or an effect on Unity.                *)
+OutsideStaging == <<task, campaign, jobs, inflight, lock, pc, todo, reconciled, cur, snap, cand, counted, running, reply, cancelOf, looks>>
+
+(* store.claim_staging, then slurm.stage starts to write.                 *)
+UploadStart(c) ==
+    /\ campaign[c] = "open" /\ ~staged[c] /\ c \notin claims
+    /\ claims' = claims \cup {c}
+    /\ stagers' = stagers \cup {c}
+    /\ writers' = writers \cup {c}
+    /\ UNCHANGED <<OutsideStaging, staged>>
+
+(* A writer that outlived its Stager ends.                                *)
+WriterEnds(c) ==
+    /\ c \in writers /\ c \notin stagers
+    /\ writers' = writers \ {c}
+    /\ UNCHANGED <<OutsideStaging, staged, claims, stagers>>
+
+(* slurm.stage returned, so its writers ended: store.record_staged records *)
+(* the staging only for an open campaign, and releases the claim.         *)
+UploadDone(c) ==
+    /\ c \in stagers
+    /\ staged' = [staged EXCEPT ![c] = campaign[c] = "open"]
+    /\ claims' = claims \ {c}
+    /\ stagers' = stagers \ {c}
+    /\ writers' = writers \ {c}
+    /\ UNCHANGED OutsideStaging
+
+(* slurm.stage raised.  A remote writer can go on, and the claim stays.   *)
+UploadFails(c) ==
+    /\ c \in stagers
+    /\ stagers' = stagers \ {c}
+    /\ UNCHANGED <<OutsideStaging, staged, claims, writers>>
+
+(* staging._recover, and the check after a failure: writers_stopped.      *)
+Recover(c) ==
+    /\ c \in claims /\ c \notin stagers
+    /\ c \notin writers
+    /\ claims' = claims \ {c}
+    /\ UNCHANGED <<OutsideStaging, staged, stagers, writers>>
 
 -----------------------------------------------------------------------------
 (* Slurm: a job ends by itself; a lost sbatch reply can still create the  *)
@@ -352,6 +429,7 @@ LateSbatch(p) ==
     /\ UNCHANGED <<task, campaign, memory>>
 
 Next ==
+    \/ Look
     \/ PassStart
     \/ ReconcileBegin
     \/ \E t \in Tasks : Observe(t)
@@ -370,12 +448,13 @@ Next ==
     \/ \E c \in Campaigns : CancelBegin(c)
     \/ CancelEnd
     \/ Crash
+    \/ \E c \in Campaigns : UploadStart(c) \/ WriterEnds(c) \/ UploadDone(c) \/ UploadFails(c) \/ Recover(c)
     \/ \E j \in jobs : JobEnds(j)
     \/ \E p \in inflight : LateSbatch(p)
 
 (* Every campaign finished and Slurm idle: nothing more happens.          *)
 Finished ==
-    /\ Unfinished = <<>> /\ lock = "free" /\ inflight = {}
+    /\ Unfinished = <<>> /\ lock = "free" /\ inflight = {} /\ claims = {} /\ writers = {}
     /\ \A j \in jobs : j.status # "live"
     /\ UNCHANGED vars
 
@@ -385,7 +464,7 @@ Spec == Init /\ [][Next \/ Finished]_vars
 TypeOK ==
     /\ \A t \in Tasks : task[t].state \in TaskStates /\ task[t].attempt \in 0..MaxAttempts
     /\ \A c \in Campaigns : campaign[c] \in {"open", "cancelling", "done"}
-    /\ pc \in {"idle", "reconcile", "admit", "intent", "submitted"}
+    /\ pc \in {"idle", "looked", "reconcile", "admit", "intent", "submitted"}
     /\ lock \in {"free", "worker", "cancel"}
 
 (* Every Slurm job, and every sbatch that can still create one, belongs   *)
@@ -420,4 +499,13 @@ AccountLimitHeld ==
 (* new submission intent.                                                 *)
 CancelFence ==
     [][\A t \in Tasks : task'[t].attempt > task[t].attempt => campaign[CampaignOf[t]] = "open"]_vars
+
+(* Whatever can still write on Unity stays counted and pinned.            *)
+UploadCounted == writers \subseteq claims
+
+(* No task is submitted before its source is on Unity, and no upload       *)
+(* marks a campaign staged after its cancel.                              *)
+StagedBeforeIntent == \A t \in Tasks : task[t].attempt > 0 => staged[CampaignOf[t]]
+StagedWhileOpen ==
+    [][\A c \in Campaigns : staged'[c] /\ ~staged[c] => campaign[c] = "open"]_vars
 =============================================================================

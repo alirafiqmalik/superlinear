@@ -16,7 +16,7 @@ from controller.campaign_contract import Conflict, safe_id
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);
-CREATE TABLE IF NOT EXISTS campaigns(id TEXT PRIMARY KEY,spec TEXT NOT NULL,request_hash TEXT NOT NULL,state TEXT NOT NULL,created_at TEXT NOT NULL,staged INTEGER DEFAULT 0,error TEXT);
+CREATE TABLE IF NOT EXISTS campaigns(id TEXT PRIMARY KEY,spec TEXT NOT NULL,request_hash TEXT NOT NULL,state TEXT NOT NULL,created_at TEXT NOT NULL,staged INTEGER DEFAULT 0,error TEXT,stage_failures INTEGER NOT NULL DEFAULT 0,stage_retry_at REAL NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS tasks(campaign_id TEXT,task_id TEXT,spec TEXT NOT NULL,state TEXT NOT NULL,attempt INTEGER DEFAULT 0,job_id TEXT,job_name TEXT,eligible_at REAL DEFAULT 0,error TEXT,observation TEXT,artifacts TEXT,PRIMARY KEY(campaign_id,task_id));
 CREATE TABLE IF NOT EXISTS attempts(campaign_id TEXT,task_id TEXT,attempt INTEGER,job_name TEXT,job_id TEXT,state TEXT,created_at TEXT,receipt TEXT,observation TEXT,PRIMARY KEY(campaign_id,task_id,attempt));
 CREATE TABLE IF NOT EXISTS result_archives(
@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS result_archives(
     FOREIGN KEY(campaign_id,task_id,attempt) REFERENCES attempts(campaign_id,task_id,attempt)
 );
 CREATE INDEX IF NOT EXISTS archive_queue ON result_archives(state,updated);
+CREATE TABLE IF NOT EXISTS staging_claims(campaign_id TEXT PRIMARY KEY REFERENCES campaigns(id),slot INTEGER NOT NULL,started REAL NOT NULL,replaced TEXT NOT NULL DEFAULT '[]',processes TEXT NOT NULL DEFAULT '[]',fences TEXT NOT NULL DEFAULT '[]');
 CREATE TABLE IF NOT EXISTS hardware_locks(model_class TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,observed TEXT);
 CREATE TABLE IF NOT EXISTS events(cursor INTEGER PRIMARY KEY AUTOINCREMENT,campaign_id TEXT,task_id TEXT,kind TEXT,payload TEXT,created_at TEXT);
 CREATE TABLE IF NOT EXISTS bundle_inventories(digest TEXT PRIMARY KEY,files TEXT NOT NULL);
@@ -91,6 +92,10 @@ def _ready():
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(attempts)")}
             if "observation" not in columns:
                 connection.execute("ALTER TABLE attempts ADD COLUMN observation TEXT")
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(campaigns)")}
+            for column in ("stage_failures INTEGER NOT NULL DEFAULT 0", "stage_retry_at REAL NOT NULL DEFAULT 0"):
+                if column.split()[0] not in columns:
+                    connection.execute("ALTER TABLE campaigns ADD COLUMN " + column)
             if version and version[0] == "1":
                 # Only the latest task observation is recoverable. Do not invent
                 # scheduler history for earlier attempts after a retry.
@@ -334,12 +339,12 @@ def jobs(*, limit, after=None):
 
 
 def identities_excluding(states):
-    """Select worker identities without loading historical source manifests."""
+    """Select worker identities, oldest first, without loading historical source manifests."""
     states = tuple(sorted(states))
     placeholders = ",".join("?" for _ in states)
     with _read() as con:
         return [row[0] for row in con.execute(
-            f"SELECT id FROM campaigns WHERE state NOT IN ({placeholders}) ORDER BY created_at DESC", states
+            f"SELECT id FROM campaigns WHERE state NOT IN ({placeholders}) ORDER BY created_at,id", states
         )]
 
 
@@ -422,14 +427,22 @@ def _storage_claims():
                    json_extract(spec, '$.backend.assets') AS assets,
                    json_extract(spec, '$.backend.managed_storage.results.quota_pool') AS retained_pool,
                    json_extract(spec, '$.result_bytes') AS retained,
-                   (SELECT coalesce(sum(staged_bytes-extra_bytes),0) FROM result_archives WHERE campaign_id=c.id) AS consumed
-              FROM campaigns c WHERE state NOT IN ({placeholders}) AND pool IS NOT NULL
+                   (SELECT coalesce(sum(staged_bytes-extra_bytes),0) FROM result_archives WHERE campaign_id=c.id) AS consumed,
+                   (SELECT replaced FROM staging_claims WHERE campaign_id=c.id) AS replaced
+              FROM campaigns c
+             WHERE (state NOT IN ({placeholders}) OR id IN (SELECT campaign_id FROM staging_claims)) AND pool IS NOT NULL
         """, states))
 
 
+def _new_assets(row):
+    """The assets of one storage claim that the cache did not have: missing at acceptance, or
+    missing later and replaced by the campaign's upload (reserve_replacement)."""
+    replaced = json.loads(row["replaced"] or "[]")
+    return [asset for asset in json.loads(row["assets"] or "[]") if not asset.get("cache_hit") or asset["sha256"] in replaced]
+
+
 def active_assets(scratch_path):
-    return {asset["sha256"] for row in _storage_claims() if row["root"] == scratch_path
-            for asset in json.loads(row["assets"] or "[]") if not asset.get("cache_hit")}
+    return {asset["sha256"] for row in _storage_claims() if row["root"] == scratch_path for asset in _new_assets(row)}
 
 
 def active_unity_assets():
@@ -477,9 +490,7 @@ def storage_reservations():
             # Terminal attempts cannot release the campaign until staging completes.
             # Staged bytes already appear in the destination quota measurement.
             reserved[row["retained_pool"]] += max(0, row["retained"] - row["consumed"])
-            for asset in json.loads(row["assets"] or "[]"):
-                if asset.get("cache_hit"):
-                    continue
+            for asset in _new_assets(row):
                 key = row["root"], asset["sha256"]
                 if key not in seen:
                     reserved[row["pool"]] += asset["size_bytes"]
@@ -495,19 +506,21 @@ def storage_references():
     with _read() as con:
         states = dict(con.execute("SELECT id, state FROM campaigns"))
         pinned = {digest for (digest,) in con.execute(
-            f"SELECT json_extract(spec, '$.bundle_manifest.sha256') FROM campaigns WHERE state NOT IN ({placeholders})", terminal)
+            f"SELECT json_extract(spec, '$.bundle_manifest.sha256') FROM campaigns WHERE state NOT IN ({placeholders})"
+            " OR id IN (SELECT campaign_id FROM staging_claims)", terminal)
             if digest}
     return states, pinned
 
 
 def tasks_in_states(states):
-    """Read capacity evidence without decoding campaign bundles or results. Each task row also
-    carries "campaign_backend": its campaign's frozen backend settings, read once per campaign."""
+    """Read capacity evidence without decoding campaign bundles or results. Each task row also carries
+    "campaign_backend", its campaign's frozen backend settings, and "attempt_created_at"."""
     states = tuple(sorted(states))
     placeholders = ",".join("?" for _ in states)
     with _read() as con:
         rows = [_decode(row) for row in con.execute(
-            f"SELECT * FROM tasks WHERE state IN ({placeholders}) ORDER BY rowid", states
+            f"SELECT *,(SELECT created_at FROM attempts a WHERE a.campaign_id=t.campaign_id AND a.task_id=t.task_id"
+            f" AND a.attempt=t.attempt) AS attempt_created_at FROM tasks t WHERE state IN ({placeholders}) ORDER BY rowid", states
         )]
         backends = {identity: json.loads(backend or "{}") for identity, backend in con.execute(
             f"SELECT id,json_extract(spec,'$.backend') FROM campaigns WHERE id IN"
@@ -742,7 +755,8 @@ def roll_up(identity):
 
 def record_cancel_request(identity, state):
     with _write() as con:
-        con.execute("UPDATE campaigns SET state=? WHERE id=?", (state, identity))
+        # A cancelled campaign stages nothing more, so its staging backoff ends here.
+        con.execute("UPDATE campaigns SET state=?,stage_failures=0,stage_retry_at=0 WHERE id=?", (state, identity))
         _event(con, identity, None, state)
 
 
@@ -778,12 +792,104 @@ def clear_campaign_error(identity, error):
         con.execute("UPDATE campaigns SET error=NULL WHERE id=? AND error=?", (identity, error))
 
 
-def record_staged(identity, evidence):
+ABANDONED = -1  # the slot of a staging claim that no Stager owns, see abandon_staging
+# A campaign can upload while it is open. A cancel, or a finished campaign, ends that.
+_OPEN = tuple(sorted(lifecycle.CAMPAIGN_TERMINAL | {lifecycle.CANCELLING}))
+_IS_OPEN = f"state NOT IN ({','.join('?' for _ in _OPEN)})"
+
+
+def staging_queue(now):
+    """Campaigns that can upload now, by the time each became ready: its acceptance, or the end of
+    its last backoff. So no campaign waits without limit, neither a new one behind uploads that keep
+    failing nor a retry behind a stream of new campaigns."""
+    with _read() as con:
+        rows = con.execute(f"SELECT id,created_at,stage_retry_at FROM campaigns WHERE {_IS_OPEN} AND staged=0"
+                           " AND stage_retry_at<=? AND id NOT IN (SELECT campaign_id FROM staging_claims)", (*_OPEN, now))
+        ready = [(max(datetime.fromisoformat(row["created_at"]).timestamp(), row["stage_retry_at"]), row["created_at"], row["id"])
+                 for row in rows]
+    return [identity for _, _, identity in sorted(ready)]
+
+
+def claim_staging(identity, slot, started, fences=()):
+    """Start an upload. Returns False when the campaign cannot upload any more, or when another
+    upload already writes one of the same remote files. fences: the remote lock files that the
+    writers of this upload hold. The claim keeps the campaign's storage counted, whatever the
+    campaign state, until release_staging or record_staged."""
     with _write() as con:
-        # This commit also resolves a stage error, so a crash right after it
-        # cannot leave an error that no later pass would clear.
-        con.execute("UPDATE campaigns SET staged=1,error=CASE WHEN substr(error,1,7)='stage: ' THEN NULL ELSE error END WHERE id=?", (identity,))
-        _event(con, identity, None, "source_staged", evidence)
+        held = {fence for (value,) in con.execute("SELECT fences FROM staging_claims") for fence in json.loads(value)}
+        if held.intersection(fences):
+            return False
+        return con.execute(
+            f"INSERT INTO staging_claims(campaign_id,slot,started,fences) SELECT id,?,?,? FROM campaigns WHERE id=? AND {_IS_OPEN}"
+            " AND staged=0 AND id NOT IN (SELECT campaign_id FROM staging_claims)",
+            (slot, started, json.dumps(list(fences)), identity, *_OPEN)).rowcount == 1
+
+
+def staging_claims():
+    """The upload claims by campaign: slot (or ABANDONED), started, replaced, processes ([group id, kernel start
+    time] pairs), fences (remote lock files), and the campaign's remote_root."""
+    with _read() as con:
+        rows = con.execute("SELECT s.*,json_extract(c.spec,'$.backend.remote_root') AS remote_root"
+                           " FROM staging_claims s JOIN campaigns c ON c.id=s.campaign_id")
+        return {row["campaign_id"]: {**dict(row), "processes": json.loads(row["processes"]),
+                                     "fences": json.loads(row["fences"])} for row in rows}
+
+
+def add_staging_process(identity, pid, start):
+    """A local process group of the upload started. The kernel start time tells it from a later
+    process with the same number."""
+    with _write() as con:
+        con.execute("UPDATE staging_claims SET processes=json_insert(processes,'$[#]',json_array(?,?)) WHERE campaign_id=?",
+                    (pid, start, identity))
+
+
+def reserve_replacement(identity, digest, fence):
+    """The upload also writes a cached asset that disappeared. Until the claim ends, the campaign
+    counts it like an asset that was missing at acceptance."""
+    with _write() as con:
+        con.execute("UPDATE staging_claims SET replaced=json_insert(replaced,'$[#]',?),fences=json_insert(fences,'$[#]',?) WHERE campaign_id=?",
+                    (digest, fence, identity))
+
+
+def abandon_staging(identity):
+    """The upload has no owner and no local process any more. A remote process can still write, so
+    the claim stays until any Stager sees that each fence is free."""
+    with _write() as con:
+        con.execute("UPDATE staging_claims SET slot=? WHERE campaign_id=?", (ABANDONED, identity))
+
+
+def release_staging(identity):
+    """Every writer of the upload stopped."""
+    with _write() as con:
+        con.execute("DELETE FROM staging_claims WHERE campaign_id=?", (identity,))
+
+
+def record_stage_failure(identity, message, now, base_seconds, cap_seconds):
+    """Show a failed upload as the "stage: <message>" error and start its backoff: base_seconds,
+    doubled for each failure in a row, at most cap_seconds. Returns True when the stored error
+    changed, or None when the campaign is no longer open, which records nothing."""
+    text = f"stage: {message}"
+    with _write() as con:
+        row = con.execute(f"SELECT error,stage_failures FROM campaigns WHERE id=? AND {_IS_OPEN}", (identity, *_OPEN)).fetchone()
+        if row is None:
+            return None
+        wait = min(cap_seconds, base_seconds * 2 ** min(row["stage_failures"], 32))
+        con.execute("UPDATE campaigns SET error=?,stage_failures=stage_failures+1,stage_retry_at=? WHERE id=?",
+                    (text, now + wait, identity))
+        return row["error"] != text
+
+
+def record_staged(identity, evidence):
+    """The upload succeeded, so all its writers ended: release its claim. Returns False, and records
+    no staging, when a cancel came first. This commit also resolves a stage error and its backoff,
+    so a crash right after it cannot leave one that nothing would clear."""
+    with _write() as con:
+        con.execute("DELETE FROM staging_claims WHERE campaign_id=?", (identity,))
+        staged = con.execute("UPDATE campaigns SET staged=1,stage_failures=0,stage_retry_at=0,error=CASE WHEN substr(error,1,7)='stage: '"
+                             f" THEN NULL ELSE error END WHERE id=? AND {_IS_OPEN}", (identity, *_OPEN)).rowcount == 1
+        if staged:
+            _event(con, identity, None, "source_staged", evidence)
+        return staged
 
 
 def record_task_error(identity, task_id, message):

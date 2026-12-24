@@ -24,7 +24,7 @@ A read uses a snapshot on a `query_only` connection and never takes the write lo
 A read-only URI connection was rejected: it fails on a database that does not exist yet, and it needs the path quoted as a URI.
 Only one listing runs at a time, because each listing decodes every frozen declaration.
 
-**Worker pass.** A failure while the Worker handles one campaign stays with that campaign.
+**Worker pass.** *Amended by [ADR 0021](0021-uploads-outside-the-worker-pass.md): uploads and Slurm queries no longer run under the campaign lock.* A failure while the Worker handles one campaign stays with that campaign.
 The campaign's `error` starts with the step that failed (`reconcile`, `placement`, `stage`, or `admission`) and clears when that step next succeeds.
 The journal has no column for the step, so the text carries it.
 The campaign lock is still held for a full pass.

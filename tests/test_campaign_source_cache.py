@@ -220,3 +220,19 @@ exec /bin/rm "$@"
     assert "Directory not empty" not in str(failure.value)
     assert (tmp_path / "tried").exists()
     assert not list(remote.rglob(".stage-*"))
+
+
+def test_the_upload_command_holds_its_lock_before_the_quota_check(bundles, tmp_path):
+    """SlurmAdapter.writers_stopped sees a writer only by its lock."""
+    campaigns, remote = bundles
+    remote.mkdir(parents=True, exist_ok=True)
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    probe = tools / "timeout"  # the quota check runs under timeout
+    digest = campaigns[0]["spec"]["bundle_manifest"]["sha256"]
+    lock = remote / "source-cache" / "locks" / f"{digest}.lock"
+    probe.write_text(f"#!/bin/sh\nif flock -n {lock} true; then echo free; else echo held; fi >> {tmp_path}/seen\n")
+    probe.chmod(0o755)
+    access = SlurmAdapter({"remote_root": str(remote), "quota_anchor": str(remote)}, transport=LocalShell(path=[tools]))
+    assert not access.stage(campaigns[0])["cache_hit"]
+    assert (tmp_path / "seen").read_text().split()[-1] == "held"

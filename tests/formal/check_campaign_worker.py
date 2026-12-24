@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent / "campaign_worker"
@@ -77,6 +78,19 @@ CHECKS = [
      "a cancel request records an active task cancelled before Slurm ends its job",
      {}, [("IF CampaignOf[t] = c /\\ task[t].state = \"waiting\"", "IF CampaignOf[t] = c /\\ task[t].state # \"done\"")],
      ("SlurmWorkCounted",)),
+    ("submit-before-staged",
+     "admission submits a task of a campaign whose upload has not ended",
+     {}, [("    /\\ staged[cur]\n", "")], ("StagedBeforeIntent",)),
+    ("staged-after-cancel",
+     "an upload that ends after a cancel still marks its campaign staged",
+     {}, [('![c] = campaign[c] = "open"]', "![c] = TRUE]")], ("StagedWhileOpen",)),
+    ("release-failed-upload",
+     "a failed upload releases its claim while a remote writer can go on",
+     {}, [("    /\\ UNCHANGED <<OutsideStaging, staged, claims, writers>>", "    /\\ claims' = claims \\ {c}\n    /\\ UNCHANGED <<OutsideStaging, staged, writers>>")],
+     ("UploadCounted",)),
+    ("recover-while-writing",
+     "recovery releases a claim without a check of its writers",
+     {}, [("    /\\ c \\notin writers\n    /\\ claims'", "    /\\ claims'")], ("UploadCounted",)),
 ]
 
 
@@ -128,14 +142,14 @@ def trace(output):
     return "\n".join(steps)
 
 
-def run(java, jar, work, name, changes, edits):
+def run(java, jar, work, name, changes, edits, workers):
     directory = work / name
     directory.mkdir(parents=True)
     spec = edited((HERE / "CampaignWorker.tla").read_text(), edits, name)
     (directory / "CampaignWorker.tla").write_text(spec)
     shutil.copy(HERE / "MCCampaignWorker.tla", directory)
     (directory / "MC.cfg").write_text(configured((HERE / "MCCampaignWorker.cfg").read_text(), changes, name))
-    command = [java, "-XX:+UseParallelGC", "-cp", str(jar), "tlc2.TLC", "-workers", "auto", "-cleanup",
+    command = [java, "-XX:+UseParallelGC", "-cp", str(jar), "tlc2.TLC", "-workers", str(workers), "-cleanup",
                "-metadir", str(directory / "states"), "-config", "MC.cfg", "MCCampaignWorker.tla"]
     result = subprocess.run(command, cwd=directory, capture_output=True, text=True)
     output = result.stdout + result.stderr
@@ -164,8 +178,13 @@ def main():
         shutil.rmtree(work)
     work.mkdir(parents=True, exist_ok=True)
     failures = 0
-    for name, why, changes, edits, expected in CHECKS[:1] if args.model else CHECKS:
-        passed, broken, states, output = run(java, jar, work, name, changes, edits)
+    # The model needs every core. A broken variant ends at its first counterexample, so they run side by side.
+    cores = os.cpu_count() or 1
+    with ThreadPoolExecutor(4) as pool:
+        results = [run(java, jar, work, *CHECKS[0][:1], *CHECKS[0][2:4], cores)]
+        if not args.model:
+            results += pool.map(lambda check: run(java, jar, work, check[0], *check[2:4], max(1, cores // 4)), CHECKS[1:])
+    for (name, why, _, _, expected), (passed, broken, states, output) in zip(CHECKS, results):
         if not expected:
             ok = passed
             verdict = f"holds over {states} distinct states" if passed else f"BROKEN: {', '.join(broken)}"

@@ -63,14 +63,14 @@ Local inputs must be single-link regular files with the pinned size and no symbo
 
 For a scratch hit, staging can reuse a [previous SHA-256 check](adr/0018-scratch-asset-verification.md) when the current read-only file matches both the controller's record and the Unity stamp. Missing or stale evidence triggers full verification of that file. The `source_staged` event reports the number of distinct scratch digests that skipped the full read in `scratch_assets_reused`. Its `cache_hit` field describes the experiment bundle separately.
 
-A staging failure stops submission and appears as a campaign error beginning with `stage:`. The Worker retries staging on later passes. A failure inside an allocation ends that attempt before the project command runs.
+A staging failure stops submission and appears as a campaign error beginning with `stage:`. The controller tries again after a [wait that doubles](backend-campaigns.md#failure-and-recovery) up to ten minutes; `stage_backoff` in the campaign reply shows it. A failure inside an allocation ends that attempt before the project command runs.
 
 ### 3.3 Incremental charge for assets (scratch)
 
 - At acceptance the controller checks scratch for `storage_bytes` plus each new digest it must upload to scratch. Direct Unity bindings add no scratch bytes. Budget for any files the project extracts.
 - A digest is not charged again when a verified copy is already in the scratch cache, or when another unfinished campaign on the same scratch root already counts it.
 - Each digest counts once for each scratch root across all unfinished campaigns. The charge ends when the campaign ends. The cache file stays.
-- If a credited cache file disappears before staging, staging checks scratch capacity again under the campaign lock before it uploads the file again.
+- If a credited cache file disappears before staging, staging checks scratch capacity again and reserves the size before it uploads the file again.
 
 ### 3.4 Protection of shared references
 
@@ -180,6 +180,7 @@ After acceptance, Worker failures (staging, lease, placement, reconciliation) do
 | `tasks[].attempt`, `tasks[].state`, `tasks[].job_name` | Current attempt of each task. |
 | `attempts[]` | `task_id`, `attempt`, `job_name`, `job_id`, `state`, `created_at`, `receipt`, `observation`. One row for each submission. |
 | `tasks[].artifacts` | `files[]` and `controller_files[]`, each with `path`, `size_bytes`, `sha256`, `download_url` and optional `local_path`. Also `missing[]`, `complete`, `attempt`, `job_id`, `hardware`. |
+| `stage_backoff` | `null`, or the wait after a failed upload: `failures` in a row, `next_try_at` (UTC), and `reason`: `scratch capacity`, `upload timed out`, `asset verification failed`, `lease unavailable`, or `upload failed`. |
 | `result_archives[]` | `task_id`, `attempt`, `state`, `staged_bytes`, `error`, `file_count`, `routes`. With `?include_files=true`: the full `manifest` with hashes and Drive IDs. |
 
 The plan reply has the same path-free `assets[]`. So do the replies of submit (also an identical resend), detail, cancel and the MCP status tool.

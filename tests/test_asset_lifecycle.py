@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+import worker_pass
 from controller import asset_store, campaign_store as store, campaigns, drive_layout, managed_assets
 from controller.campaign_contract import CampaignError
 from test_drive_layout import ROOT, FakeDrive
@@ -103,7 +104,7 @@ def test_a_squashfs_asset_is_mounted_and_never_extracted(cluster):
     request["asset_sha256"]["MODEL"] = pinned["sha256"]
     status, body = submit(request)
     assert status == 202, body
-    campaigns.tick(request["campaign_id"])
+    worker_pass.tick(request["campaign_id"])
     call = cluster.apptainer()[0]
     assert f"{cached(cluster, 'home', pinned['sha256'])}:/hpc-assets/MODEL:image-src=/" in call
     assert "HPC_ASSET_MODEL=/hpc-assets/MODEL" in call

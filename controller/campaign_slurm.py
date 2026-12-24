@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import shlex
+import subprocess
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -39,6 +40,23 @@ done"""
 
 def remote_root(settings, campaign):
     return settings["remote_root"].rstrip("/") + "/campaigns/" + campaign["id"]
+
+
+def _source_fence(root, digest):
+    return root.rstrip("/") + "/source-cache/locks/" + digest + ".lock"
+
+
+def _asset_fence(root, asset):
+    return root.rstrip("/") + "/asset-cache/locks/" + asset["sha256"] + ".lock"
+
+
+def stage_fences(campaign):
+    """The remote lock files that the writers of stage() hold: the source snapshot and each scratch
+    asset that was not in the cache at acceptance."""
+    spec, backend = campaign["spec"], campaign["spec"]["backend"]
+    return [_source_fence(backend["remote_root"], spec["bundle_manifest"]["sha256"]),
+            *dict.fromkeys(_asset_fence(backend["remote_root"], asset) for asset in backend.get("assets", [])
+                           if "unity_root" not in asset and not asset.get("cache_hit"))]
 
 
 def output_dir(settings, campaign, task):
@@ -149,9 +167,9 @@ class SlurmAdapter:
         backend = campaign.get("spec", {}).get("backend", {})
         guard = managed_storage.job_guard(backend, 0)
         anchor = self.settings.get("quota_anchor")
-        check_root = guard + "\n" if guard else ""
+        check_root, quota = guard + "\n" if guard else "", ""
         if anchor:
-            check_root += storage_placement.quota_probe(
+            quota = storage_placement.quota_probe(
                 anchor, self.settings["remote_root"], "scratch" if guard else None,
             ) + " >/dev/null; "
         manifest_sha = campaign.get("spec", {}).get("bundle_manifest", {}).get("sha256", "")
@@ -175,8 +193,9 @@ class SlurmAdapter:
             managed_assets.require_unity(self.command, assets)
             local = [asset for asset in assets if "unity_root" not in asset]
             reused = managed_assets.stage(
-                self, self.settings["remote_root"], local, check_root, scratch_host=self.settings["ssh_host"],
-                reserve_missing=lambda asset: managed_storage.verify_asset_replacement(scratch, asset, self.command))
+                self, self.settings["remote_root"], local, check_root, quota=quota, scratch_host=self.settings["ssh_host"],
+                reserve_missing=lambda asset: managed_storage.reserve_asset_replacement(
+                    campaign["id"], scratch, asset, _asset_fence(self.settings["remote_root"], asset), self.command))
         quote = shlex.quote
         link, cached, source, marker = quote(base + "/source"), quote(cache), quote(cache_source), quote(cache + "/.controller-source-manifest-sha256")
         legacy_marker, manifest_word, legacy_word = quote(base + "/source/.bundle-sha256"), quote(manifest_sha), quote(legacy_sha)
@@ -198,10 +217,10 @@ class SlurmAdapter:
             "  echo HPC_SOURCE_CACHE_HIT; exit 0",
             "fi",
         ])
-        locked = "exec 9>" + quote(cache_parent + "/locks/" + manifest_sha + ".lock") + "; flock 9;\n"
+        locked = "exec 9>" + quote(_source_fence(self.settings["remote_root"], manifest_sha)) + "; flock 9;\n"
         directories = [base + "/" + name for name in ("jobs", "logs", "receipts", "outputs")]
         directories += [cache_parent, cache_parent + "/locks"]
-        initial = "set -e; umask 077; " + check_root + "mkdir -p " + " ".join(quote(path) for path in directories)
+        initial = "set -e; umask 077; " + check_root + quota + "mkdir -p " + " ".join(quote(path) for path in directories)
         result = self.command(initial + ";\n" + locked + ready + "\necho HPC_SOURCE_NEEDS_UPLOAD", timeout=600)
         if result.returncode:
             raise RuntimeError("remote source cache readiness failed: " + result.stderr[-1500:])
@@ -215,8 +234,10 @@ class SlurmAdapter:
                         sha_word = quote(hashlib.file_digest(stream, "sha256").hexdigest())
                 else:
                     sha_word = legacy_word
+                # The lock comes before the slow quota check: writers_stopped must see this command
+                # also when its connection is lost early.
                 extract = "\n".join([
-                    "set -e; umask 077; " + check_root + locked + ready,
+                    "set -e; umask 077; " + check_root + locked + quota + ready,
                     "HPC_STAGE_DIR=$(mktemp -d " + quote(cache_parent + "/.stage-" + manifest_sha + ".XXXXXX") + ")",
                     # NFS reports a directory as not empty for a moment after its files are gone. Try again,
                     # and keep that noise out of the error, which must show why the staging failed.
@@ -248,6 +269,17 @@ class SlurmAdapter:
                 "legacy_source": legacy, "cache_path": None if legacy else cache,
                 "source_path": base + "/source" if legacy else cache_source}
 
+    def writers_stopped(self, fences):
+        """True only when no remote process holds any of these lock files now. A busy lock or a
+        failed connection gives False."""
+        check = ("for HPC_FENCE in " + " ".join(map(shlex.quote, fences)) + "; do test -e \"$HPC_FENCE\" || continue; "
+                 "flock -n \"$HPC_FENCE\" true || exit 75; done; echo HPC_WRITERS_STOPPED")
+        try:
+            result = self.command(check, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return result.returncode == 0 and "HPC_WRITERS_STOPPED" in result.stdout.splitlines()
+
     def submit(self, campaign, task, placement):
         base = remote_root(self.settings, campaign)
         path = shlex.quote(base + "/jobs/" + task["job_name"] + ".sh")
@@ -270,15 +302,18 @@ class SlurmAdapter:
         # Only an explicit remote refusal proves that no job was accepted.
         return {"outcome": "rejected" if "HPC_SUBMISSION_REJECTED" in result.stderr else "uncertain", "error": result.stderr[-1500:] or "submission receipt missing"}
 
-    def observe(self, campaign, tasks):
+    def observe(self, since, tasks):
+        """What Slurm reports for the attempts of these tasks, by job name. The tasks can belong to
+        several campaigns; since is {"created_at": the earliest attempt}. A value is a
+        RuntimeError when several Slurm jobs have that name, so only its campaign fails."""
         names = shlex.quote(",".join(t["job_name"] for t in tasks))
-        created = datetime.fromisoformat(campaign["created_at"].replace("Z", "+00:00"))
+        created = datetime.fromisoformat(since["created_at"].replace("Z", "+00:00"))
         start = (created.astimezone(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
         command = "set -e; printf 'QUEUE\\n'; timeout 20 squeue -h --name=" + names + " -o '%i|%j|%T|%R|%N|%S'; printf 'ACCOUNTING\\n'; timeout 30 sacct -u $(whoami) --name=" + names + " -S " + shlex.quote(start) + " -E now -P -n -o JobIDRaw,JobName%100,State,ExitCode,NodeList,ElapsedRaw,Submit,Start,End,AllocTRES,MaxRSS,TotalCPU,TRESUsageInMax"
         result = self.command(command, timeout=70)
         if result.returncode:
             raise RuntimeError("scheduler observation failed: " + result.stderr[-1500:])
-        queue, accounting, section = {}, {}, ""
+        queue, accounting, ambiguous, section = {}, {}, set(), ""
         for line in result.stdout.splitlines():
             if line in ("QUEUE", "ACCOUNTING"):
                 section = line
@@ -304,7 +339,7 @@ class SlurmAdapter:
                 observation.update(exit_code=row[3].strip(), elapsed_seconds=int(row[5] or 0), submit=row[6], start=row[7], end=row[8], alloc_tres=row[9], max_rss=row[10] or None, total_cpu=row[11] or None, tres_usage_in_max=row[12] or None)
             existing = queue.get(name) or accounting.get(name)
             if existing and existing["job_id"] != identity:
-                raise RuntimeError("multiple scheduler jobs match one submission intent")
+                ambiguous.add(name)
             (queue if section == "QUEUE" else accounting)[name] = observation
         values = {}
         for name in accounting.keys() | queue.keys():
@@ -319,7 +354,7 @@ class SlurmAdapter:
                 record.update(queue[name])
             record["sources"] = [source for source, rows in (("QUEUE", queue), ("ACCOUNTING", accounting)) if name in rows]
             record["observed_at"] = store.now()
-            values[name] = record
+            values[name] = RuntimeError("multiple scheduler jobs match one submission intent") if name in ambiguous else record
         return values
 
     def collect(self, campaign, task):

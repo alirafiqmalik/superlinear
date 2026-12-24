@@ -19,6 +19,7 @@ import uuid
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlencode
 
 from lib import paths
@@ -30,7 +31,33 @@ from controller.cluster_access import clean_ssh_host, clean_ssh_identity
 DEFAULTS = {"ssh_host": "unity", "ssh_identity": "", "account": "", "remote_root": "", "storage_locations": [], "allowed_partitions": ["gpu", "gpu-preempt"],
             "managed_storage": {}, "automatic_scratch": False, "scratch_idle_seconds": 0, "asset_idle_seconds": 0, "automatic_reclaim": False,
             "cpu_partitions": ["cpu", "cpu-preempt"], "qos": "normal", "mail_user": "", "poll_seconds": 30, "catalog_max_age_seconds": 3600,
-            "max_active_tasks": 32, "max_active_gpus": 32, "max_new_tasks_per_pass": 4, "admission_budget_seconds": 10, "allow_preemptible": True, "sample_gpu_metrics": True, "gpu_idle_limit_seconds": gpu_idle.DEFAULT_LIMIT_SECONDS, "retry_backoff_seconds": 60, "max_fetch_attempts": 5, "storage_index": {}}
+            "max_active_tasks": 32, "max_active_gpus": 32, "max_new_tasks_per_pass": 4, "max_concurrent_stagings": 3, "admission_budget_seconds": 10, "allow_preemptible": True, "sample_gpu_metrics": True, "gpu_idle_limit_seconds": gpu_idle.DEFAULT_LIMIT_SECONDS, "retry_backoff_seconds": 60, "max_fetch_attempts": 5, "storage_index": {}}
+MAX_STAGERS = 8
+OBSERVE_BATCH = 200  # job names in one Slurm query, so that the command line stays short
+SLOW_PASS_SECONDS = 60
+
+
+class Signal:
+    """Wakes the threads that wait for work. A set() between seen() and wait() is not lost."""
+
+    def __init__(self):
+        self._condition, self._count = threading.Condition(), 0
+
+    def seen(self):
+        return self._count
+
+    def set(self):
+        with self._condition:
+            self._count += 1
+            self._condition.notify_all()
+
+    def wait(self, seen, seconds):
+        with self._condition:
+            self._condition.wait_for(lambda: self._count != seen, seconds)
+
+
+upload_wanted = Signal()  # a campaign was accepted, or an upload ended
+pass_wanted = Signal()    # a campaign was staged, so its tasks can be submitted
 _thread = None
 _worker = None
 _transfers = []
@@ -127,7 +154,7 @@ def _configure(changes):
     for key in ("allowed_partitions", "cpu_partitions"):
         if not isinstance(value[key], list) or not value[key] or not all(isinstance(p, str) and contract.TOKEN.fullmatch(p) for p in value[key]):
             raise contract.CampaignError(f"{key} must contain partition names")
-    for key, minimum, maximum in (("poll_seconds", 15, 3600), ("catalog_max_age_seconds", 60, 86400), ("max_active_tasks", 1, 128), ("max_active_gpus", 1, 128), ("max_new_tasks_per_pass", 1, 128), ("admission_budget_seconds", 1, 300), ("retry_backoff_seconds", 1, 86400), ("max_fetch_attempts", 1, 100), ("gpu_idle_limit_seconds", 0, 86400)):
+    for key, minimum, maximum in (("poll_seconds", 15, 3600), ("catalog_max_age_seconds", 60, 86400), ("max_active_tasks", 1, 128), ("max_active_gpus", 1, 128), ("max_new_tasks_per_pass", 1, 128), ("max_concurrent_stagings", 1, MAX_STAGERS), ("admission_budget_seconds", 1, 300), ("retry_backoff_seconds", 1, 86400), ("max_fetch_attempts", 1, 100), ("gpu_idle_limit_seconds", 0, 86400)):
         contract._positive(value[key], key, maximum, minimum)
     for key in ("allow_preemptible", "sample_gpu_metrics", "automatic_scratch", "automatic_reclaim"):
         if not isinstance(value[key], bool):
@@ -270,6 +297,7 @@ def _accept(specification, bundle, request_hash):
             specification["backend"] = backend
             store.accept(identity, specification, request_hash, hardware,
                          {"source_sha256": bundle["sha256"], "task_count": len(specification["tasks"])}, bundle_published=True)
+            upload_wanted.set()
     value = store.read(identity)
     value["idempotent"] = already
     return value
@@ -395,26 +423,94 @@ def _resolved(campaign, step):
         campaign["error"] = None
 
 
-def _reconcile(campaign, adapter, clock):
+class _Look(NamedTuple):
+    """What one Slurm query said about an attempt, and the task record that the query was for."""
+    task: tuple
+    observation: dict | Exception | None
+
+
+def _identity(task):
+    return task["state"], task["job_name"], task["job_id"]
+
+
+def _slurm_ended(task, backend):
+    """Once Slurm has ended a managed attempt, archive retries must outlive sacct history."""
+    return (backend.get("managed_storage") and task["state"] == lifecycle.FETCHING
+            and (task.get("observation") or {}).get("state") in lifecycle.SLURM_TERMINAL)
+
+
+def _ask(slurm, tasks):
+    """What Slurm reports for these tasks, by job name. A value can be an exception. When a query
+    fails, halves of it find the attempts that cause that, so they do not hold back the others.
+    When both halves fail, Slurm itself does not answer, and the search ends."""
+    def query(part):
+        try:
+            return slurm.observe({"created_at": min(task["attempt_created_at"] for task in part)}, part)
+        except Exception as exc:
+            return exc
+
+    found, answer = {}, query(tasks)
+    while isinstance(answer, Exception) and len(tasks) > 1:
+        halves = tasks[:len(tasks) // 2], tasks[len(tasks) // 2:]
+        answers = [query(half) for half in halves]
+        good = [value for value in answers if not isinstance(value, Exception)]
+        for value in good:
+            found.update(value)
+        if len(good) == 2:
+            return found
+        if not good:
+            break
+        tasks, answer = next((half, value) for half, value in zip(halves, answers) if isinstance(value, Exception))
+    return {**found, **(dict.fromkeys((task["job_name"] for task in tasks), answer) if isinstance(answer, Exception) else answer)}
+
+
+def _look(identity, adapter):
+    """Ask Slurm about every active attempt, with one query for each cluster access. This runs before
+    the campaign lock is taken, so a slow scheduler holds back no acceptance or cancel. _reconcile
+    uses an answer only while the task record is the one that the query was for."""
+    groups, looks, live = {}, {}, settings()
+    for task in store.tasks_in_states(lifecycle.ACTIVE):
+        backend = task["campaign_backend"]
+        if task["job_name"] and identity in (None, task["campaign_id"]) and not _slurm_ended(task, backend):
+            groups.setdefault((backend.get("ssh_host"), backend.get("ssh_identity")), []).append(task)
+    for tasks in groups.values():
+        for start in range(0, len(tasks), OBSERVE_BATCH):
+            batch = tasks[start:start + OBSERVE_BATCH]
+            try:
+                slurm = adapter or slurm_adapter({"spec": {"backend": batch[0]["campaign_backend"]}}, live)
+                found = _ask(slurm, batch)
+            except Exception as exc:
+                found = dict.fromkeys((task["job_name"] for task in batch), exc)
+            for task in batch:
+                looks[task["campaign_id"], task["task_id"]] = _Look(_identity(task), found.get(task["job_name"]))
+    return looks
+
+
+def _reconcile(campaign, looks, adapter, clock):
     backend = campaign["spec"]["backend"]
     cancelling = campaign["state"] == lifecycle.CANCELLING
     pool = bool(campaign["spec"].get("work_pool"))
     active = [t for t in campaign["tasks"] if t["state"] in lifecycle.ACTIVE and t.get("job_name")]
     if active:
-        # Once Slurm has ended a managed attempt, archive retries must outlive sacct history.
-        finished = {t["job_name"]: t["observation"] for t in active
-                    if backend.get("managed_storage") and t["state"] == lifecycle.FETCHING
-                    and (t.get("observation") or {}).get("state") in lifecycle.SLURM_TERMINAL}
-        outstanding = [t for t in active if t["job_name"] not in finished]
-        observations = {**finished, **(adapter.observe(campaign, outstanding) if outstanding else {})}
+        decisions = []
         for task in active:
-            raw = observations.get(task["job_name"])
+            if _slurm_ended(task, backend):
+                raw = task["observation"]
+            else:
+                look = looks.get((campaign["id"], task["task_id"]))
+                if look is None or look.task != _identity(task):
+                    continue  # the task changed after the query: the next pass asks again
+                raw = look.observation
+            if isinstance(raw, Exception):
+                raise raw
             if raw:
                 task["job_id"] = raw["job_id"]
-            decision = lifecycle.observed(task, raw, cancelling=cancelling,
-                                          max_attempts=campaign["spec"]["max_attempts"], now=clock.wall(), pool=pool)
-            if decision.effect == lifecycle.CANCEL_JOB:
-                adapter.cancel([task["job_id"]])
+            decisions.append((task, lifecycle.observed(task, raw, cancelling=cancelling,
+                                                       max_attempts=campaign["spec"]["max_attempts"], now=clock.wall(), pool=pool)))
+        ending = [task["job_id"] for task, decision in decisions if decision.effect == lifecycle.CANCEL_JOB]
+        if ending:
+            adapter.cancel(ending)
+        for task, decision in decisions:
             if decision.step:
                 store.record_transition(campaign["id"], task["task_id"], decision.step.state, **decision.step.fields)
             if decision.effect not in (lifecycle.SALVAGE, lifecycle.RETRIEVE):
@@ -484,7 +580,9 @@ def tick(identity=None, adapter=None, clock=None):
     """One restart-safe pass. Tests supply an adapter and a clock, never SSH or Slurm.
     A failure while handling one campaign is recorded on that campaign; the pass goes on."""
     clock = Clock() if clock is None else clock
+    looks = _look(identity, adapter)
     with lock():
+        locked = clock.monotonic()
         # Capacity is service policy, so changes apply to every campaign on the
         # next pass. Execution locations and per-campaign behavior stay frozen.
         controller_limits = settings()
@@ -493,7 +591,7 @@ def tick(identity=None, adapter=None, clock=None):
         for campaign_id in identities:
             try:
                 campaign = store.worker_read(campaign_id, attempt_identities=True)
-                _reconcile(campaign, adapter or slurm_adapter(campaign, controller_limits), clock)
+                _reconcile(campaign, looks, adapter or slurm_adapter(campaign, controller_limits), clock)
                 state = store.roll_up(campaign_id) or campaign["state"]  # roll_up returns only a changed state
                 _resolved(campaign, "reconcile")
             except Exception as exc:
@@ -501,8 +599,7 @@ def tick(identity=None, adapter=None, clock=None):
             else:
                 if state not in lifecycle.CAMPAIGN_TERMINAL:  # a finished campaign admits nothing; do not read it again
                     reconciled.append(campaign_id)
-        # Reconcile every accepted attempt before staging or submitting work.
-        # A long staging batch must not postpone existing result transfers.
+        # Reconcile every accepted attempt before submitting work.
         admission_started = clock.monotonic()
         admission_attempts = admission_progress = 0
         deferred_eligible = False
@@ -530,6 +627,8 @@ def tick(identity=None, adapter=None, clock=None):
                         continue
                     if decision.effect != lifecycle.ADMIT:
                         continue
+                    if not campaign["staged"]:
+                        break  # a Stager uploads its source, then wakes the Worker
                     overall = sum(active.values(), Counter())
                     if running >= campaign["spec"]["max_concurrent"] or overall["tasks"] >= controller_limits["max_active_tasks"]:
                         break
@@ -560,21 +659,6 @@ def tick(identity=None, adapter=None, clock=None):
                     if admission_attempts >= controller_limits["max_new_tasks_per_pass"] or over_budget:
                         deferred_eligible = True
                         break
-                    if not campaign["staged"]:
-                        try:
-                            if backend.get("managed_storage"):
-                                managed_storage.refresh_lease(backend, settings()["managed_storage"], clock.wall(),
-                                                              task["spec"]["resources"]["walltime_seconds"])
-                            staged_at = clock.monotonic()
-                            staged_receipt = slurm.stage(campaign)
-                        except Exception as exc:
-                            _campaign_failed(campaign_id, "stage", exc)
-                            break
-                        evidence = {"elapsed_seconds": round(clock.monotonic() - staged_at, 3)}
-                        evidence.update(staged_receipt)
-                        store.record_staged(campaign["id"], evidence)
-                        campaign["staged"] = 1
-                        _resolved(campaign, "stage")
                     if backend.get("managed_storage"):
                         try:
                             managed_storage.refresh_lease(backend, settings()["managed_storage"], clock.wall(),
@@ -600,7 +684,7 @@ def tick(identity=None, adapter=None, clock=None):
             except Exception as exc:
                 _campaign_failed(campaign_id, "admission", exc)
                 active = _active_totals()
-        return {"admission_attempts": admission_attempts, "admission_progress": admission_progress,
+        return {"locked_seconds": round(clock.monotonic() - locked, 3), "admission_attempts": admission_attempts, "admission_progress": admission_progress,
                 "admission_seconds": round(clock.monotonic() - admission_started, 3),
                 "deferred_eligible": deferred_eligible,
                 "continue_immediately": bool(admission_progress and deferred_eligible)}
@@ -652,10 +736,14 @@ class Worker:
                 self.refresh_catalog()
             except Exception as exc:
                 events.record("campaign-probe-error", str(exc), ok=False)
-        return tick(adapter=self.adapter, clock=self.clock)
+        report = tick(adapter=self.adapter, clock=self.clock)
+        if report["locked_seconds"] > SLOW_PASS_SECONDS:
+            events.record("campaign-pass-slow", f"a Worker pass held the campaign lock for {report['locked_seconds']} s", ok=False)
+        return report
 
     def run(self):
         while not self.stop.is_set():
+            seen = pass_wanted.seen()
             try:
                 report = self.run_pass()
                 working = report is not None and bool(store.identities_excluding(lifecycle.CAMPAIGN_TERMINAL))
@@ -664,11 +752,11 @@ class Worker:
                     continue
             except Exception as exc:
                 events.record("campaign-error", str(exc), ok=False)
-            self.stop.wait(settings()["poll_seconds"])
+            pass_wanted.wait(seen, settings()["poll_seconds"])
 
 
 def start():
-    from controller import asset_store, result_archive
+    from controller import asset_store, result_archive, staging
     global _worker, _thread
     if _thread and _thread.is_alive():
         return
@@ -685,6 +773,10 @@ def start():
                                   name="campaign-" + mode, daemon=True)
         thread.start()
         _transfers.append(thread)
+    for slot in range(MAX_STAGERS):
+        thread = threading.Thread(target=staging.run, args=(_worker.stop, slot), name=f"campaign-staging-{slot}", daemon=True)
+        thread.start()
+        _transfers.append(thread)
     thread = threading.Thread(target=asset_store.run, args=(_worker.stop,), name="campaign-assets", daemon=True)
     thread.start()
     _transfers.append(thread)
@@ -693,6 +785,8 @@ def start():
 def stop():
     if _worker:
         _worker.stop.set()
+        pass_wanted.set()
+        upload_wanted.set()
     if _thread:
         _thread.join(timeout=3)
     for thread in _transfers:

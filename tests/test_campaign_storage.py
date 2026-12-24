@@ -252,3 +252,20 @@ def test_storage_operator_journey(tmp_data_dir, tmp_path, monkeypatch):
         finally:
             server.shutdown()
             listener.join()
+
+
+def test_retirement_waits_for_an_upload_claim(tmp_data_dir, tmp_path):
+    """Review finding 1: an upload can still read the legacy archive after its campaign ended."""
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "test").write_text("scientific input")
+    campaigns.configure({"account": "pi_test", "remote_root": str(tmp_path / "remote")})
+    archive, _ = seed_legacy(declaration(source, "past"))
+    assert store.claim_staging("past", 0, 1.0)
+    complete_legacy("past")
+    assert storage_cli.import_campaign("past", 0)["outcome"] == "registered"
+    with pytest.raises(contract.Conflict, match="upload in progress"):
+        storage_cli.retire_campaign("past")
+    assert archive.is_file()
+    store.release_staging("past")
+    assert storage_cli.retire_campaign("past")["outcome"] == "retired"

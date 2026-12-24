@@ -6,6 +6,7 @@ import subprocess
 
 import pytest
 
+import worker_pass
 from controller import campaign_slurm, campaigns, campaign_store as store
 from controller.campaign_contract import CampaignError
 from controller.http import Request, handle
@@ -109,10 +110,10 @@ def test_existing_campaign_and_retry_use_current_mail_policy(campaign, monkeypat
     original = campaigns.slurm_adapter
     monkeypatch.setattr(campaigns, "slurm_adapter", lambda campaign=None, live=None: Adapter(original(campaign, live).settings))
     campaigns.configure({"mail_user": "operator@example.edu"})
-    campaigns.tick(campaign["id"], clock=FakeClock(0))
+    worker_pass.tick(campaign["id"], clock=FakeClock(0))
     campaigns.configure({"mail_user": next_recipient, "remote_root": "/work/elsewhere"})
-    campaigns.tick(campaign["id"], clock=FakeClock(0))
-    campaigns.tick(campaign["id"], clock=FakeClock(100))
+    worker_pass.tick(campaign["id"], clock=FakeClock(0))
+    worker_pass.tick(campaign["id"], clock=FakeClock(100))
     assert [(s["mail_user"], attempt) for s, attempt in captured] == [
         ("operator@example.edu", 1), (next_recipient, 2),
     ]

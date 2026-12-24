@@ -33,15 +33,16 @@ Do not add project-side dispatchers; projects talk to the controller through the
 
 | Rule | Enforcement |
 | --- | --- |
+| Never upload or query Slurm in a loop under `campaigns.lock`. | Stagers upload (ADR 0021), and one query before the lock covers every campaign. `tests/test_staging.py` accepts and cancels during an upload and during a query. |
 | Discard each temporary source upload before publishing the snapshot. | `SlurmAdapter.stage` removes the archive before publication. `tests/test_campaign_source_cache.py` checks successful staging, failed extraction, and retry after a lost reply. |
 | Every agent client uses the one MCP endpoint; no second server definition ships. | `tests/test_mcp_endpoint.py` checks both plugin manifests and the absence of a root `.mcp.json`. |
 | Answer storage questions from the Storage index, not a walk of the allocation. | `unity_storage` and `hpc-storage` read `storage-index.db`; reclamation removes only snapshots no unfinished campaign uses, after the grace period, under the staging lock (`tests/test_storage_index.py`). |
-| Count one reservation per unfinished campaign against its shared quota pool. | Acceptance selects storage under `campaigns.lock` and records the reservation with the campaign. `tests/test_storage_placement.py` checks aliases, concurrent acceptance, retries, and terminal release. |
+| Count one reservation per unfinished campaign against its shared quota pool. | Acceptance selects storage under `campaigns.lock` and records the reservation with the campaign. A staging claim keeps the storage of an upload counted until every writer stopped (`tests/test_staging.py`). `tests/test_storage_placement.py` checks aliases, concurrent acceptance, retries, and terminal release. |
 
 ## Agent skills
 
 Issues live in this repo's GitHub Issues, driven via the `gh` CLI. See `docs/agents/issue-tracker.md`.
 Triage label strings are in `docs/agents/triage-labels.md`.
 Domain docs conventions are in `docs/agents/domain.md`.
-Before you change the campaign Worker pass, admission capacity, submission intent, reconciliation, or cancel, read `.claude/skills/verify-campaign-worker/SKILL.md` and run its checks.
+Before you change the campaign Worker pass, the Stagers, admission capacity, submission intent, reconciliation, or cancel, read `.claude/skills/verify-campaign-worker/SKILL.md` and run its checks.
 Before changing campaign bundle publication, migration, or cleanup, run [the storage verification checks](.claude/skills/verify-campaign-storage/SKILL.md).

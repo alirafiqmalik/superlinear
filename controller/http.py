@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import parse_qs, urlparse
 
-from controller import events, telemetry, campaigns, campaign_lifecycle, campaign_store, catalog, mcp_tools, storage_index, unity_usage_email, usage
+from controller import events, telemetry, campaigns, campaign_lifecycle, campaign_store, catalog, mcp_tools, staging, storage_index, unity_usage_email, usage
 from controller.campaign_contract import CampaignError, safe_id
 
 DEFAULT_HOST = "127.0.0.1"
@@ -106,7 +108,16 @@ def _campaign_reply(campaign, req):
             archive["direct_errors"] = sorted({item["direct_error"] for item in manifest if item.get("direct_error")})
     from controller import managed_assets
     campaign["assets"] = managed_assets.public(campaign.get("spec", {}).get("backend", {}).get("assets", []))
+    campaign["stage_backoff"] = _stage_backoff(campaign)
     return {"campaign": campaign}
+
+
+def _stage_backoff(campaign):
+    """The wait after a failed upload, or None when the campaign does not wait."""
+    if campaign.get("stage_retry_at", 0) <= time.time() or campaign["state"] in campaign_lifecycle.CAMPAIGN_TERMINAL:
+        return None
+    return {"failures": campaign["stage_failures"], "reason": staging.reason(campaign["error"]),
+            "next_try_at": datetime.fromtimestamp(campaign["stage_retry_at"], timezone.utc).isoformat()}
 
 
 def _route(method: str, path: str, req: Request) -> Response:

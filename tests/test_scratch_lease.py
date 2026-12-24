@@ -451,3 +451,43 @@ def test_local_scratch_release_checks_controller_copy(setup):
     lease.maintain()
     assert site.calls() == ["allocate", "release"]
     assert path.read_bytes() == b"done"
+
+
+def test_an_upload_claim_holds_the_scratch_of_a_cancelled_campaign(setup):
+    """Review finding 1: a cancel ends the campaign, but its upload still writes to scratch."""
+    site, raw = setup
+    campaigns.create(raw)
+    assert store.claim_staging("first", 0, 1.0)
+    campaigns.cancel("first")
+    lease.maintain()
+    assert "upload in progress" in lease.status()["reason"]
+    assert site.calls() == ["allocate"]
+
+
+def test_manual_handover_waits_for_every_upload_claim_on_the_root(setup, monkeypatch):
+    """Second review, item F: a claim of a campaign outside the handover list still writes to the root."""
+    import pwd
+    site, raw = setup
+    live = campaigns.settings()
+    expiry = site.expiry = int(time.time()) + 10 * lease.DAY
+    directory = site.root / (pwd.getpwuid(os.getuid()).pw_name + "-unityctl-manual")
+    directory.mkdir(mode=0o700)
+    (directory / "controller").mkdir()
+    anchor = "/scratch4/workspace/" + directory.name
+    scratch = live["managed_storage"]["scratch"]
+    scratch.update(eligible=True, path=anchor + "/controller", quota_anchor=anchor, expires_at=expiry)
+    live["storage_index"]["pools"]["scratch"] = dict(kind="personal", roots=[scratch["path"]],
+            quota_path=anchor, remote_root=scratch["path"])
+    campaigns.configure(live)
+    campaigns.create(raw)
+    campaigns.create({**raw, "campaign_id": "other"})
+    assert store.claim_staging("other", 0, 1.0)  # its upload still writes to this scratch root
+    campaigns.cancel("other")
+    inode = directory.stat().st_ino
+    campaign = campaigns.cancel("first")
+    campaign["result_archives"] = [dict(task_id="run", attempt=1, state="reclaimed", manifest=[])]
+    read = store.read
+    monkeypatch.setattr(store, "read", lambda identity: campaign if identity == "first" else read(identity))
+    with pytest.raises(contract.CampaignError, match="claim"):
+        lease.approve_manual(anchor, inode, expiry, ["first"])
+    assert lease.status()["phase"] == "manual"

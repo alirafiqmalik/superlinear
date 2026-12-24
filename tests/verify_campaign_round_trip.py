@@ -55,7 +55,7 @@ FORMAT = 1
 DEFAULT_RESULT = '{"count": 5, "sum": 28}\n'
 CAMPAIGN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$")
 CAMPAIGN_TERMINAL = ("completed", "failed", "cancelled")
-# Result events that every successful one-task round trip publishes, in this order.
+# Result events that every successful one-task round trip publishes, in the order that milestones() gives.
 # Task-level accepted or running events that carry a scheduler observation are
 # optional: whether a poll sees the job pending or running depends on timing.
 MILESTONES = ("campaign:accepted", "campaign:running", "campaign:source_staged", "task:submitting", "task:accepted",
@@ -100,6 +100,17 @@ def classify(event):
     if level == "task" and event.get("kind") in ("accepted", "running") and "observation" in payload:
         return "observation"
     return f"{level}:{event.get('kind')}"
+
+
+def milestones(events):
+    """The events without optional observations. An upload runs apart from the Worker pass, so
+    `source_staged` and `running` come in either order; when they are neighbours, `running` is put first."""
+    kept = [e for e in events if classify(e) != "observation"]
+    for i, pair in enumerate(zip(kept, kept[1:])):
+        if [classify(e) for e in pair] == ["campaign:source_staged", "campaign:running"]:
+            kept[i], kept[i + 1] = kept[i + 1], kept[i]
+            break
+    return kept
 
 
 def _query(route):
@@ -379,13 +390,12 @@ def _round_trip(recorder, checks, declaration, args, summary):
                  {"result_cursor": final.get("result_cursor"), "last": pager.cursor})
 
     # 4. Milestone order and the source cache.
-    classes = [classify(e) for e in events]
-    milestones = [c for c in classes if c != "observation"]
-    summary["milestones"] = milestones
+    reached = [classify(e) for e in milestones(events)]
+    summary["milestones"] = reached
     summary["optional_observations"] = [f"{e.get('kind')}:{((e.get('payload') or {}).get('observation') or {}).get('state')}"
                                         for e in events if classify(e) == "observation"]
-    counts_ok = all(milestones.count(m) == (1 if m.startswith("campaign:") else len(records)) for m in MILESTONES)
-    checks.check("milestone events arrive once each and in order", counts_ok and _subsequence(milestones, MILESTONES), milestones)
+    counts_ok = all(reached.count(m) == (1 if m.startswith("campaign:") else len(records)) for m in MILESTONES)
+    checks.check("milestone events arrive once each and in order", counts_ok and _subsequence(reached, MILESTONES), reached)
     staged = next((e.get("payload") or {} for e in events if classify(e) == "campaign:source_staged"), {})
     checks.check("the source cache was cold", staged.get("cache_hit") is False, staged.get("cache_hit"))
 
@@ -803,7 +813,7 @@ def view(run, norm):
                         "id": norm(campaign.get("id"), "id"), "request_hash": norm(campaign.get("request_hash"), "request_hash")}
     result["events"] = [{"campaign_id": norm(e.get("campaign_id"), "campaign_id"), "task_id": e.get("task_id"), "kind": e.get("kind"),
                          "created_at": norm(e.get("created_at"), "created_at"), "payload": norm(e.get("payload"))}
-                        for e in run.events if classify(e) != "observation"]
+                        for e in milestones(run.events)]
     for label in ("results-after-final", "status-final"):
         exchange = run.last(label)
         result[label] = {"status": exchange.get("status"), "body": norm(exchange.get("response"))}

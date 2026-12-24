@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import worker_pass
 from controller import campaigns, managed_assets, managed_storage
 from controller.campaign_contract import CampaignError
 
@@ -208,18 +209,18 @@ def test_retry_expiry_stops_before_intent_and_same_path_renewal_resumes(campaign
         "warnings": [], "selected_partitions": ["cpu"], "qos": "normal", "qos_limits": {}, "account_limits": {},
     })
     clock = SimpleNamespace(wall=lambda: now[0], monotonic=lambda: 0)
-    campaigns.tick(campaign["campaign_id"], adapter=adapter, clock=clock)
+    worker_pass.tick(campaign["campaign_id"], adapter=adapter, clock=clock)
     assert stages == submissions == []
     assert campaigns.store.read(campaign["campaign_id"])["tasks"][0]["attempt"] == 0
     config["scratch"]["expires_at"] += 9000
     campaigns.configure({"managed_storage": config})
-    campaigns.tick(campaign["campaign_id"], adapter=adapter, clock=clock)
+    worker_pass.tick(campaign["campaign_id"], adapter=adapter, clock=clock)
     assert stages == [campaign["campaign_id"]]
     assert submissions == []
     assert campaigns.store.read(campaign["campaign_id"])["tasks"][0]["attempt"] == 0
     config["scratch"]["expires_at"] += 9000
     campaigns.configure({"managed_storage": config})
-    campaigns.tick(campaign["campaign_id"], adapter=adapter, clock=clock)
+    worker_pass.tick(campaign["campaign_id"], adapter=adapter, clock=clock)
     assert stages == [campaign["campaign_id"]]
     assert submissions == [config["scratch"]["expires_at"]]
 
@@ -293,11 +294,11 @@ def test_runner_to_worker_to_verified_local_result(campaign, config, tmp_path, m
 
     monkeypatch.setattr(campaigns, "SlurmAdapter", LocalCPU)
     assert not campaigns.create(campaign)["idempotent"]
-    campaigns.tick("study")
+    worker_pass.tick("study")
     assert campaigns.create(campaign)["idempotent"]
-    campaigns.tick("study")
+    worker_pass.tick("study")
     result_archive.process(campaigns.slurm_adapter)
-    campaigns.tick("study")
+    worker_pass.tick("study")
     final = campaigns.store.read("study")
     assert final["state"] == "completed", final.get("error") or final["result_archives"]
     assert len(submissions) == 1

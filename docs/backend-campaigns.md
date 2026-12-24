@@ -560,13 +560,14 @@ The text starts with the Worker step that failed:
 
 | Prefix | Step |
 |---|---|
-| `reconcile:` | Reading the campaign, observing Slurm, cancelling a live job, or recording what Slurm reported |
+| `reconcile:` | Reading the campaign, asking Slurm, cancelling a live job, or recording what Slurm reported |
 | `placement:` | Checking a task against the catalog raised an error |
-| `stage:` | Uploading the source snapshot |
+| `stage:` | Uploading the source snapshot and assets |
 | `admission:` | Other admission work, including recording a submission |
 
 The Worker stops work on that campaign for the current pass and continues with the other campaigns.
 The error clears when the same step next succeeds for that campaign.
+After a failed upload the campaign waits before the next try: `retry_backoff_seconds`, doubled for each failure in a row, at most ten minutes. Meanwhile the campaign reply has `stage_backoff` with `failures`, `next_try_at`, and a `reason` from a fixed list. A scratch lease that is too short needs no such wait; the upload starts soon after you renew the lease.
 A newer failure replaces an older one, and a campaign that ends keeps its last unresolved error.
 Task problems, such as no eligible partition or a failed transfer, appear in the task's `error` instead.
 The controller activity log (`GET /api/v1/events`) adds a `campaign-error` entry each time a campaign's error changes.
@@ -591,7 +592,7 @@ The public campaign schema remains version 1.
 Opening a version 1 journal restores recoverable observations for each current attempt. Opening a version 1 or 2 journal adds the storage schema. Follow the [storage migration guide](campaign-storage-migration.md) to import and retire existing source files.
 Campaign reads use a snapshot and do not wait for the worker's writes.
 Accepting a new campaign and cancelling one wait for the current Worker pass to finish.
-A pass usually takes seconds; a cold source upload or a large retrieval can hold it for many minutes, because each SSH operation can run to its own timeout.
+A pass usually takes seconds. Uploads and Slurm queries run outside it. The retrieval of a large result from an unmanaged campaign can still hold it for minutes. A pass of more than a minute writes a `campaign-pass-slow` event to the activity log.
 If a client gives up first, the controller still completes the request; resend the same declaration to read the accepted campaign.
 Restart the controller after you restore `campaigns.db` from a backup.
 Published results persist. New Drive campaigns discard temporary transfer files after verified publication.
@@ -600,7 +601,7 @@ The worker runs only while the controller process runs.
 
 New requests freeze the backend settings they use.
 Later settings changes do not relocate an accepted campaign.
-The global task and GPU ceilings use current controller settings on every scheduling pass.
+The global task and GPU ceilings, and `max_concurrent_stagings`, use current controller settings on every scheduling pass.
 Raising the task ceiling can admit CPU grading while the GPU ceiling stays fixed.
 Lowering a ceiling blocks new admissions without cancelling accepted jobs.
 Each campaign's own concurrency limit remains fixed.
@@ -610,7 +611,8 @@ Slurm enforces shared account usage and policy that other cluster clients can ch
 
 ## Source reuse and delivery latency
 
-Each scheduling pass observes accepted jobs and retrieves finished outputs before admitting new work.
+Uploads run apart from the scheduling pass, at most `max_concurrent_stagings` at once (default 3, maximum 8). They start at acceptance, first ready first served, also while the task ceilings are full. The end of an upload starts a pass at once.
+Each scheduling pass observes accepted jobs and retrieves finished outputs before admitting new work. It admits the oldest campaign first.
 New admissions use the current `max_new_tasks_per_pass` and `admission_budget_seconds` settings.
 Their defaults are four tasks and ten seconds.
 The worker checks the time budget between operations.
@@ -658,7 +660,7 @@ Submission receipts took 2.2–2.6 seconds, while first observations followed re
 Eight completed tasks received controller completion events 73–287 seconds after Slurm completion.
 
 The new pass order and source cache address these observed delays.
-Serial observation and file retrieval can still delay delivery in large active batches.
+Since version 0.32.0 one Slurm query covers every active campaign, and uploads run apart from the pass. Retrieval of large results can still delay delivery in large active batches.
 The raw controller latency record stays in the maintainer's local research notes; the capability assessment summarizes it.
 
 The live CPU smoke staged a two-file, 686-byte bundle in 3.640 seconds cold and 1.230 seconds warm.

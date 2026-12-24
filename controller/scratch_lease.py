@@ -140,7 +140,10 @@ def _inventory(settings, now, *, manual=False):
     scratch = settings["managed_storage"]["scratch"]
     grace = storage_index.parse(settings["storage_index"])["reclaim_grace_hours"] * 3600
     inventory = {"campaigns": {}, "outputs": {}, "jobs": {}, "attempts": {}, "sources": [], "assets": [], "grace": grace}
+    claims = store.staging_claims()
     for identity in store.at_root(scratch["path"]):
+        if identity in claims:  # an upload still writes here, also after a cancel
+            return None, f"{identity} upload in progress"
         campaign = store.read(identity)
         backend = campaign["spec"]["backend"]
         policy = backend.get("managed_storage")
@@ -284,9 +287,12 @@ def approve_manual(anchor, inode, expiry, required):
             raise contract.CampaignError("expected a named controller workspace")
         if not required or not set(state.get("protected", [])).issubset(required):
             raise contract.CampaignError("manual handover omits protected campaigns")
+        claims = store.staging_claims()
+        if any(claim["remote_root"] == scratch["path"] for claim in claims.values()):
+            raise contract.CampaignError("an upload claim on this scratch root is still held")
         for identity in required:
             campaign = store.read(identity)
-            if (campaign["spec"]["backend"]["remote_root"] != scratch["path"]
+            if (identity in claims or campaign["spec"]["backend"]["remote_root"] != scratch["path"]
                     or campaign["state"] not in lifecycle.CAMPAIGN_TERMINAL
                     or not campaign.get("result_archives")
                     or any(item["state"] != "reclaimed" for item in campaign["result_archives"])):

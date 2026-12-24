@@ -5,13 +5,15 @@ import hashlib
 import json
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from controller import cluster_access, campaigns, campaign_lifecycle as lifecycle, campaign_store as store, events, gpu_idle
+import worker_pass
+from controller import cluster_access, campaigns, campaign_lifecycle as lifecycle, campaign_store as store, events, gpu_idle, staging
 from controller import catalog as catalog_module
 from controller.campaign_contract import CampaignError, Conflict
 from controller.campaign_slurm import SlurmAdapter, script
@@ -34,6 +36,9 @@ def setup(tmp_data_dir, tmp_path, monkeypatch):
 
 
 class FakeSlurm:
+    def writers_stopped(self, fences):
+        return True
+
     def __init__(self):
         self.submissions, self.observations, self.staged = [], {}, 0
         self.receipt = {"outcome": "accepted", "job_id": "123"}
@@ -103,17 +108,17 @@ def test_cancel_fences_waiting_tasks_and_ends_live_jobs(setup, monkeypatch):
     spec["tasks"].append(dependent)
     campaigns.create(spec)
     fake = FakeSlurm()
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     value = campaigns.cancel("study", adapter=fake)
     assert value["state"] == "cancelling"
     assert [task["state"] for task in value["tasks"]] == ["accepted", "cancelled"]
     assert fake.cancelled == [["123"]]
     fake.observations[fake.submissions[0][0]] = {"job_id": "123", "state": "RUNNING"}
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     assert store.read("study")["tasks"][0]["state"] == "cancelling"
     assert fake.cancelled == [["123"], ["123"]]
     fake.terminal("CANCELLED")
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     value = store.read("study")
     assert value["state"] == "cancelled"
     assert value["tasks"][0]["state"] == "cancelled"
@@ -130,9 +135,9 @@ def test_failed_dependency_blocks_dependent_task(setup):
     spec["tasks"].append(dependent)
     campaigns.create(spec)
     fake = FakeSlurm()
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     fake.terminal("FAILED")
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     value = store.read("study")
     assert [task["state"] for task in value["tasks"]] == ["failed", "blocked"]
     assert value["tasks"][1]["error"] == "a required task did not complete"
@@ -180,9 +185,9 @@ def test_evidence_from_a_job_submitted_before_the_change_completes_the_task(setu
             return local
 
     fake = OldJobSlurm()
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     fake.terminal()
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     assert store.read("study")["tasks"][0]["state"] == "completed"
     with sqlite3.connect(tmp_data_dir / "controller/campaigns.db") as con:
         assert con.execute("SELECT observed FROM hardware_locks").fetchone()[0] == (
@@ -194,12 +199,12 @@ def test_uncertain_submit_and_restart_never_submit_twice(setup):
     campaigns.create(spec)
     slurm = FakeSlurm()
     slurm.receipt = {"outcome": "uncertain", "error": "ssh disconnected after acceptance"}
-    campaigns.tick("study", slurm)
+    worker_pass.tick("study", slurm)
     assert store.read("study")["tasks"][0]["state"] == "uncertain"
-    campaigns.tick("study", slurm)
+    worker_pass.tick("study", slurm)
     assert len(slurm.submissions) == 1
     slurm.terminal()
-    campaigns.tick("study", slurm)
+    worker_pass.tick("study", slurm)
     assert store.read("study")["state"] == "completed"
     assert len(slurm.submissions) == 1
     assert store.results("study")["events"][-1]["kind"] == "completed"
@@ -210,11 +215,11 @@ def test_interrupted_persisted_intent_reconciles_without_resubmit(setup):
     campaign = campaigns.create(spec)
     task = campaigns._intent(campaign, campaign["tasks"][0])
     slurm = FakeSlurm()
-    campaigns.tick("study", slurm)
+    worker_pass.tick("study", slurm)
     assert store.read("study")["tasks"][0]["state"] == "uncertain"
     assert not slurm.submissions
     slurm.observations[task["job_name"]] = {"job_id": "123", "state": "RUNNING"}
-    campaigns.tick("study", slurm)
+    worker_pass.tick("study", slurm)
     assert store.read("study")["tasks"][0]["job_id"] == "123"
     assert not slurm.submissions
 
@@ -223,13 +228,13 @@ def test_fetch_failure_retries_fetch_without_compute_and_missing_output_fails(se
     spec, _ = setup
     campaigns.create(spec)
     slurm = FakeSlurm()
-    campaigns.tick("study", slurm, clock=FakeClock(0))
+    worker_pass.tick("study", slurm, clock=FakeClock(0))
     slurm.terminal()
     slurm.fetch_failure = True
-    campaigns.tick("study", slurm, clock=FakeClock(0))
+    worker_pass.tick("study", slurm, clock=FakeClock(0))
     assert store.read("study")["tasks"][0]["state"] == "fetching"
     slurm.fetch_failure, slurm.missing = False, True
-    campaigns.tick("study", slurm, clock=FakeClock(2))
+    worker_pass.tick("study", slurm, clock=FakeClock(2))
     assert store.read("study")["state"] == "failed"
     assert store.read("study")["tasks"][0]["artifacts"]["missing"] == ["summary.json"]
     assert len(slurm.submissions) == 1
@@ -242,10 +247,10 @@ def test_terminal_delivery_updates_attempt_without_repeating_job_id(setup, sched
     spec, _ = setup
     campaigns.create(spec)
     slurm = FakeSlurm()
-    campaigns.tick("study", slurm)
+    worker_pass.tick("study", slurm)
     slurm.missing = missing
     slurm.terminal(scheduler_state)
-    campaigns.tick("study", slurm)
+    worker_pass.tick("study", slurm)
     campaign = store.read("study")
     assert campaign["tasks"][0]["state"] == expected
     attempt = campaign["attempts"][0]
@@ -260,21 +265,21 @@ def test_retry_retains_previous_attempt_scheduler_outcome_and_observation(setup,
     spec, _ = setup
     campaigns.create(spec)
     slurm = FakeSlurm()
-    campaigns.tick("study", slurm, clock=FakeClock(0))
+    worker_pass.tick("study", slurm, clock=FakeClock(0))
     slurm.terminal(failure)
     first_name = slurm.submissions[0][0]
     slurm.observations[first_name]["node_list"] = "gpu013"
-    campaigns.tick("study", slurm, clock=FakeClock(0))
+    worker_pass.tick("study", slurm, clock=FakeClock(0))
     campaign = store.read("study")
     assert campaign["tasks"][0]["state"] == "waiting"
     first = campaign["attempts"][0]
     assert first["state"] == failure
     assert first["observation"]["node_list"] == "gpu013"
     slurm.receipt = {"outcome": "accepted", "job_id": "124"}
-    campaigns.tick("study", slurm, clock=FakeClock(2))
+    worker_pass.tick("study", slurm, clock=FakeClock(2))
     assert store.read("study")["attempts"][1]["observation"] is None
     slurm.terminal("COMPLETED", job_id="124")
-    campaigns.tick("study", slurm, clock=FakeClock(4))
+    worker_pass.tick("study", slurm, clock=FakeClock(4))
     attempts = store.read("study")["attempts"]
     assert attempts[0] == first
     assert attempts[1]["state"] == "completed"
@@ -293,13 +298,13 @@ def test_retry_delivers_diagnostics_from_earlier_attempts(setup):
             return local
 
     slurm = LoggedSlurm()
-    campaigns.tick(adapter=slurm, clock=FakeClock(0))
+    worker_pass.tick(adapter=slurm, clock=FakeClock(0))
     slurm.terminal("NODE_FAIL")
-    campaigns.tick(adapter=slurm, clock=FakeClock(0))
+    worker_pass.tick(adapter=slurm, clock=FakeClock(0))
     slurm.receipt = {"outcome": "accepted", "job_id": "124"}
-    campaigns.tick(adapter=slurm, clock=FakeClock(2))
+    worker_pass.tick(adapter=slurm, clock=FakeClock(2))
     slurm.terminal("COMPLETED", job_id="124")
-    campaigns.tick(adapter=slurm, clock=FakeClock(4))
+    worker_pass.tick(adapter=slurm, clock=FakeClock(4))
     first, second = (name for name, _ in slurm.submissions)
     task = store.read("study")["tasks"][0]
     assert task["state"] == "completed" and task["attempt"] == 2
@@ -313,7 +318,7 @@ def test_worker_pass_reads_no_result_cursor_and_admission_reads_no_attempts(setu
     spec["tasks"].append({**copy.deepcopy(spec["tasks"][0]), "task_id": "model-b"})
     campaigns.create(spec)
     fake = FakeSlurm()
-    campaigns.tick(adapter=fake)
+    worker_pass.tick(adapter=fake)
     assert len(fake.submissions) == 1
     statements = []
     original = store._connect
@@ -324,11 +329,11 @@ def test_worker_pass_reads_no_result_cursor_and_admission_reads_no_attempts(setu
         return connection
 
     monkeypatch.setattr(store, "_connect", connect)
-    campaigns.tick(adapter=fake)
+    worker_pass.tick(adapter=fake)
     assert len(fake.submissions) == 1
     assert not [s for s in statements if "MAX(cursor)" in s]
     # Reconciliation reads attempt identities once; admission reads no attempt rows.
-    assert [s for s in statements if s.startswith("SELECT") and "FROM attempts" in s] == [
+    assert [s for s in statements if s.startswith("SELECT") and "FROM attempts WHERE" in s] == [
         "SELECT task_id,attempt,job_name FROM attempts WHERE campaign_id='study' ORDER BY task_id,attempt"]
 
 
@@ -336,7 +341,7 @@ def test_detail_resend_and_cancel_keep_the_full_snapshot(setup):
     spec, _ = setup
     assert handle(Request("POST", "/api/v1/campaigns", body=json.dumps(spec).encode())).status == 202
     fake = FakeSlurm()
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     detail = json.loads(handle(Request("GET", "/api/v1/campaigns/study")).body)["campaign"]
     resend = handle(Request("POST", "/api/v1/campaigns", body=json.dumps(spec).encode()))
     assert resend.status == 200
@@ -351,15 +356,15 @@ def test_only_bounded_infrastructure_retry_with_same_hardware(setup):
     spec, _ = setup
     campaigns.create(spec)
     slurm = FakeSlurm()
-    campaigns.tick("study", slurm, clock=FakeClock(0))
+    worker_pass.tick("study", slurm, clock=FakeClock(0))
     slurm.terminal("NODE_FAIL")
-    campaigns.tick("study", slurm, clock=FakeClock(0))
+    worker_pass.tick("study", slurm, clock=FakeClock(0))
     assert len(slurm.submissions) == 1
-    campaigns.tick("study", slurm, clock=FakeClock(2))
+    worker_pass.tick("study", slurm, clock=FakeClock(2))
     assert len(slurm.submissions) == 2
     assert slurm.submissions[0][0] != slurm.submissions[1][0]
     slurm.terminal("NODE_FAIL")
-    campaigns.tick("study", slurm, clock=FakeClock(4))
+    worker_pass.tick("study", slurm, clock=FakeClock(4))
     assert store.read("study")["state"] == "failed"
     assert store.read("study")["tasks"][0]["attempt"] == 2
 
@@ -368,10 +373,10 @@ def test_wrong_gpu_rejects_scientific_outputs(setup):
     spec, _ = setup
     campaigns.create(spec)
     slurm = FakeSlurm()
-    campaigns.tick("study", slurm)
+    worker_pass.tick("study", slurm)
     slurm.terminal()
     slurm.gpu_name = "NVIDIA A100-PCIE-40GB"
-    campaigns.tick("study", slurm)
+    worker_pass.tick("study", slurm)
     assert store.read("study")["state"] == "failed"
     assert "hardware lock" in store.read("study")["tasks"][0]["error"]
 
@@ -392,7 +397,7 @@ def test_placement_enforces_access_walltime_constraint_nodelist_and_staleness(se
     campaigns._write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
     campaigns.create(spec)
     fake = FakeSlurm()
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     assert not fake.submissions
 
 
@@ -540,11 +545,11 @@ def test_gpu_idle_evidence_fails_without_retry(setup, state, exit_code):
             return local
 
     fake = IdleSlurm()
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     fake.terminal(state)
     fake.observations[fake.submissions[0][0]]["exit_code"] = exit_code
-    campaigns.tick("study", fake)
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
+    worker_pass.tick("study", fake)
     saved = store.read("study")
     task = saved["tasks"][0]
     assert task["state"] == saved["attempts"][0]["state"] == "failed"
@@ -631,7 +636,7 @@ def test_delivery_hashes_each_retrieved_file_once_and_records_the_published_diag
     campaigns.create(spec)
     slurm = FakeSlurm()
     slurm.verified = verified
-    campaigns.tick("study", slurm)
+    worker_pass.tick("study", slurm)
     slurm.terminal()
     local = store.root("study") / "results" / "model-a"
     hashed = collections.Counter()
@@ -644,7 +649,7 @@ def test_delivery_hashes_each_retrieved_file_once_and_records_the_published_diag
 
     with monkeypatch.context() as patch:
         patch.setattr(Path, "open", counting_open)
-        campaigns.tick("study", slurm)
+        worker_pass.tick("study", slurm)
     task = store.read("study")["tasks"][0]
     published = [e["payload"]["controller_files"] for e in store.results("study")["events"] if e["kind"] == "diagnostics_available"]
     assert [[r["path"] for r in receipts] for receipts in published] == [[".controller/hardware-1.json"]]
@@ -739,6 +744,7 @@ def test_catalog_probe_failure_still_reconciles_tasks(setup):
     assert worker.run_pass() is None
     assert probes == []
     campaigns.create(spec)
+    staging.stage_next(adapter=fake)
     report = worker.run_pass()
     assert probes == [True]
     assert report["admission_progress"] == 1
@@ -761,7 +767,7 @@ def test_known_qos_submit_limit_caps_admission(setup, tmp_data_dir):
     campaigns._write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
     campaigns.create(spec)
     fake = FakeSlurm()
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     assert len(fake.submissions) == 1
     assert [t["state"] for t in store.read("study")["tasks"]] == ["accepted", "waiting"]
 
@@ -774,7 +780,7 @@ def test_current_controller_capacity_releases_cpu_without_raising_gpu_cap(setup,
     campaigns.configure({"max_active_tasks": 1, "max_active_gpus": 1})
     campaigns.create(spec)
     gpu = FakeSlurm()
-    campaigns.tick("study", gpu)
+    worker_pass.tick("study", gpu)
     assert len(gpu.submissions) == 1
 
     catalog["partitions"]["cpu"] = {"state": "UP", "allow_accounts": ["ALL"], "max_walltime_seconds": 86400}
@@ -788,14 +794,14 @@ def test_current_controller_capacity_releases_cpu_without_raising_gpu_cap(setup,
     campaigns.create(cpu_spec)
     cpu = FakeSlurm()
     cpu.receipt = {"outcome": "accepted", "job_id": "124"}
-    campaigns.tick("grade", cpu)
+    worker_pass.tick("grade", cpu)
     assert not cpu.submissions
 
     campaigns.configure({"max_active_tasks": 2, "max_active_gpus": 1})
-    campaigns.tick("grade", cpu)
+    worker_pass.tick("grade", cpu)
     assert len(cpu.submissions) == 1
     assert store.read("grade")["spec"]["backend"]["max_active_tasks"] == 1
-    campaigns.tick("study", gpu)
+    worker_pass.tick("study", gpu)
     assert len(gpu.submissions) == 1  # The GPU ceiling still applies.
     assert store.read("study")["tasks"][1]["state"] == "waiting"
 
@@ -810,9 +816,9 @@ def test_reduced_current_ceiling_applies_to_already_accepted_campaign(setup, cei
     campaigns.create(spec)
     store.record_transition("study", "model-b", "waiting", eligible_at=100)
     fake = FakeSlurm()
-    campaigns.tick("study", fake, clock=FakeClock(0))
+    worker_pass.tick("study", fake, clock=FakeClock(0))
     campaigns.configure({ceiling: 1, "remote_root": "/work/pi_test/new-location"})
-    campaigns.tick("study", fake, clock=FakeClock(200))
+    worker_pass.tick("study", fake, clock=FakeClock(200))
     assert len(fake.submissions) == 1
     assert store.read("study")["spec"]["backend"]["remote_root"] == "/work/pi_test/controller"
 
@@ -901,40 +907,17 @@ def test_routine_polls_refresh_measurements_without_repeated_running_events(setu
     spec, _ = setup
     campaigns.create(spec)
     fake = FakeSlurm()
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     name = fake.submissions[0][0]
     fake.observations[name] = {"job_id": "123", "state": "RUNNING", "node_list": "gpu013", "observed_at": "first", "elapsed_seconds": 10, "total_cpu": "00:00:01"}
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     cursor = store.results("study")["next_cursor"]
     fake.observations[name].update(observed_at="second", elapsed_seconds=40, total_cpu="00:00:30")
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     assert not store.results("study", cursor)["events"]
     latest = store.read("study")["tasks"][0]["observation"]
     assert latest["observed_at"] == "second" and latest["elapsed_seconds"] == 40
     assert latest["total_cpu"] == "00:00:30"
-
-
-def test_retrieves_older_completed_campaign_before_staging_newer_campaign(setup):
-    spec, _ = setup
-    calls = []
-    class OrderedSlurm(FakeSlurm):
-        def stage(self, campaign):
-            calls.append(("stage", campaign["id"]))
-            return super().stage(campaign)
-        def collect(self, campaign, task):
-            calls.append(("collect", campaign["id"]))
-            return super().collect(campaign, task)
-    fake = OrderedSlurm()
-    campaigns.create(spec)
-    campaigns.tick("study", fake)
-    fake.terminal()
-    newer = copy.deepcopy(spec)
-    newer["campaign_id"] = "new-study"
-    campaigns.create(newer)
-    calls.clear()
-    campaigns.tick(adapter=fake)
-    assert calls == [("collect", "study"), ("stage", "new-study")]
-    assert store.read("study")["state"] == "completed"
 
 
 def test_admission_count_bound_requests_immediate_reconciliation_until_no_eligible_work(setup):
@@ -947,11 +930,11 @@ def test_admission_count_bound_requests_immediate_reconciliation_until_no_eligib
     campaigns.configure({"max_new_tasks_per_pass": 1})
     campaigns.create(spec)
     fake = FakeSlurm()
-    first = campaigns.tick("study", fake)
+    first = worker_pass.tick("study", fake)
     assert len(fake.submissions) == 1 and first["continue_immediately"]
-    second = campaigns.tick("study", fake)
+    second = worker_pass.tick("study", fake)
     assert len(fake.submissions) == 2 and second["continue_immediately"]
-    final = campaigns.tick("study", fake)
+    final = worker_pass.tick("study", fake)
     assert len(fake.submissions) == 3 and not final["continue_immediately"]
 
 
@@ -963,21 +946,21 @@ def test_admission_time_budget_finishes_inflight_submission_then_reconciles_befo
     campaigns.create(another)
     clock = FakeClock()
     calls = []
-    class SlowStage(FakeSlurm):
-        def stage(self, campaign):
-            calls.append("stage")
+    class SlowSubmit(FakeSlurm):
+        def submit(self, campaign, task, placement):
+            calls.append("submit")
             clock.elapsed += 11
-            return super().stage(campaign)
+            return super().submit(campaign, task, placement)
         def observe(self, campaign, tasks):
             calls.append("observe")
             return super().observe(campaign, tasks)
-    fake = SlowStage()
-    report = campaigns.tick(adapter=fake, clock=clock)
+    fake = SlowSubmit()
+    report = worker_pass.tick(adapter=fake, clock=clock)
     assert len(fake.submissions) == 1 and report["continue_immediately"]
     assert report["admission_seconds"] == 11
     calls.clear()
-    campaigns.tick(adapter=fake, clock=clock)
-    assert calls == ["observe", "stage"] and len(fake.submissions) == 2
+    worker_pass.tick(adapter=fake, clock=clock)
+    assert calls == ["observe", "submit"] and len(fake.submissions) == 2
 
 
 def test_slow_placement_does_not_defer_its_own_submission(setup, monkeypatch):
@@ -995,9 +978,9 @@ def test_slow_placement_does_not_defer_its_own_submission(setup, monkeypatch):
 
     monkeypatch.setattr(campaigns.planner, "select", slow_select)
     fake = FakeSlurm()
-    report = campaigns.tick(adapter=fake, clock=clock)
+    report = worker_pass.tick(adapter=fake, clock=clock)
     assert len(fake.submissions) == 1 and report["continue_immediately"]
-    campaigns.tick(adapter=fake, clock=clock)
+    worker_pass.tick(adapter=fake, clock=clock)
     assert len(fake.submissions) == 2
 
 
@@ -1007,9 +990,9 @@ def test_full_capacity_and_no_progress_use_normal_polling(setup):
     campaigns.configure({"max_active_tasks": 1, "max_new_tasks_per_pass": 1})
     campaigns.create(spec)
     fake = FakeSlurm()
-    assert not campaigns.tick("study", fake)["continue_immediately"]
+    assert not worker_pass.tick("study", fake)["continue_immediately"]
     assert len(fake.submissions) == 1
-    assert not campaigns.tick("study", fake)["continue_immediately"]
+    assert not worker_pass.tick("study", fake)["continue_immediately"]
     assert len(fake.submissions) == 1
 
 
@@ -1017,9 +1000,9 @@ def test_admission_ignores_completed_bundles_and_preserves_global_capacity(setup
     spec, _ = setup
     fake = FakeSlurm()
     campaigns.create(spec)
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     fake.terminal()
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     assert store.read("study")["state"] == "completed"
     for identity in ("waiting-a", "waiting-b"):
         pending = copy.deepcopy(spec)
@@ -1045,14 +1028,14 @@ def test_admission_ignores_completed_bundles_and_preserves_global_capacity(setup
     monkeypatch.setattr(store, "worker_read", worker_read_active_only)
     monkeypatch.setattr(store, "listing", no_full_listing)
     fake.submissions.clear()
-    first = campaigns.tick(adapter=fake)
+    first = worker_pass.tick(adapter=fake)
     assert first["admission_progress"] == 1 and len(fake.submissions) == 1
     assert len(store.tasks_in_states(lifecycle.ACTIVE)) == 1
     assert set(store.identities_excluding(lifecycle.CAMPAIGN_TERMINAL)) == {"waiting-a", "waiting-b"}
     # An accepted task in another campaign still consumes the GPU ceiling.
     campaigns.Worker(adapter=fake, refresh_catalog=lambda: None).run_pass()
     assert len(fake.submissions) == 1
-    campaigns.tick(adapter=fake)
+    worker_pass.tick(adapter=fake)
     assert len(fake.submissions) == 1
 
 
@@ -1060,7 +1043,7 @@ def test_campaign_that_reconciliation_finishes_is_not_read_for_admission(setup, 
     spec, _ = setup
     fake = FakeSlurm()
     campaigns.create(spec)
-    campaigns.tick(adapter=fake)
+    worker_pass.tick(adapter=fake)
     fake.terminal()
     reads = []
     original = store.worker_read
@@ -1070,7 +1053,7 @@ def test_campaign_that_reconciliation_finishes_is_not_read_for_admission(setup, 
         return original(identity, **kwargs)
 
     monkeypatch.setattr(store, "worker_read", worker_read)
-    campaigns.tick(adapter=fake)
+    worker_pass.tick(adapter=fake)
     assert store.read("study")["state"] == "completed"
     assert reads == [("study", {"attempt_identities": True})]
 
@@ -1082,31 +1065,24 @@ def test_failed_staging_has_no_immediate_retry_loop(setup):
         def stage(self, campaign):
             raise RuntimeError("shared storage unavailable")
     fake = FailedStage()
-    report = campaigns.tick("study", fake)
+    report = worker_pass.tick("study", fake)
     assert report["admission_progress"] == 0 and not report["continue_immediately"]
     assert not fake.submissions
 
 
-def test_worker_skips_sleep_only_for_progress_with_deferred_eligible_admission(setup):
+def test_worker_skips_sleep_only_for_progress_with_deferred_eligible_admission(setup, monkeypatch):
     spec, _ = setup
     spec["tasks"].append({**copy.deepcopy(spec["tasks"][0]), "task_id": "model-b"})
     campaigns.configure({"max_new_tasks_per_pass": 1})
     campaigns.create(spec)
     fake = FakeSlurm()
 
-    class Stop:
-        stopped = False
-        waits = []
-        def is_set(self):
-            return self.stopped
-        def wait(self, duration):
-            self.waits.append(duration)
-            self.stopped = True
-
-    stop = Stop()
+    waits, stop = [], threading.Event()
+    monkeypatch.setattr(campaigns.pass_wanted, "wait", lambda seen, seconds: (waits.append(seconds), stop.set()))
+    staging.stage_next(adapter=fake)
     campaigns.Worker(clock=FakeClock(), adapter=fake, refresh_catalog=lambda: None, stop=stop).run()
     assert len(fake.submissions) == 2
-    assert stop.waits == [30]
+    assert waits == [30]
 
 
 @pytest.mark.parametrize("field,value", [
@@ -1197,21 +1173,21 @@ def test_pass_judges_catalog_age_by_its_clock(setup):
     spec, _ = setup
     campaigns.create(spec)
     fake = FakeSlurm()
-    campaigns.tick("study", fake, clock=FakeClock(time.time() + 7200))
+    worker_pass.tick("study", fake, clock=FakeClock(time.time() + 7200))
     assert fake.submissions == []
     assert "stale" in store.read("study")["tasks"][0]["error"]
-    campaigns.tick("study", fake, clock=FakeClock(time.time()))
+    worker_pass.tick("study", fake, clock=FakeClock(time.time()))
     assert len(fake.submissions) == 1
 
 
 def test_planner_failure_in_one_campaign_does_not_stop_the_pass(setup, monkeypatch):
     spec, _ = setup
-    campaigns.create(spec)
     pinned = copy.deepcopy(spec)
     pinned["campaign_id"] = "pinned"
     pinned["tasks"][0]["model_class"] = "pinned-a10080-v1"
     pinned["tasks"][0]["resources"]["nodelist"] = "gpu013"
     campaigns.create(pinned)
+    campaigns.create(spec)
     assert store.identities_excluding(lifecycle.CAMPAIGN_TERMINAL) == ["pinned", "study"]
     fake = FakeSlurm()
 
@@ -1222,11 +1198,10 @@ def test_planner_failure_in_one_campaign_does_not_stop_the_pass(setup, monkeypat
 
     with monkeypatch.context() as patch:
         patch.setattr(campaigns.planner, "expand_nodes", expand_nodes)
-        campaigns.tick(adapter=fake)
+        worker_pass.tick(adapter=fake)
         assert len(fake.submissions) == 1
         assert fake.submissions[0][0].startswith("study-")
-        assert fake.staged == 1
-        campaigns.tick(adapter=fake)
+        worker_pass.tick(adapter=fake)
         error = "placement: nodelist cannot be expanded: gpu013"
         campaign = store.read("pinned")
         assert campaign["error"] == error
@@ -1237,7 +1212,7 @@ def test_planner_failure_in_one_campaign_does_not_stop_the_pass(setup, monkeypat
                    if entry["kind"] == "campaign-error" and entry.get("campaign_id") == "pinned"]
         assert len(entries) == 1
         assert entries[0]["message"] == "pinned: placement: nodelist cannot be expanded: gpu013"
-    campaigns.tick(adapter=fake)
+    worker_pass.tick(adapter=fake)
     assert store.read("pinned")["error"] is None
     assert len(fake.submissions) == 2
 
@@ -1255,25 +1230,25 @@ def test_cancel_transport_failure_is_contained_to_its_campaign(setup, monkeypatc
 
     fake = FlakyCancel()
     campaigns.create(spec)
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     fake.receipt = {"outcome": "accepted", "job_id": "124"}
     newer = copy.deepcopy(spec)
     newer["campaign_id"] = "newer"
     campaigns.create(newer)
-    assert store.identities_excluding(lifecycle.CAMPAIGN_TERMINAL) == ["newer", "study"]
-    campaigns.tick("newer", fake)
+    assert store.identities_excluding(lifecycle.CAMPAIGN_TERMINAL) == ["study", "newer"]
+    worker_pass.tick("newer", fake)
     campaigns.cancel("newer", adapter=fake)
     fake.observations[fake.submissions[1][0]] = {"job_id": "124", "state": "RUNNING"}
     fake.observations[fake.submissions[0][0]] = {"job_id": "123", "state": "COMPLETED", "exit_code": "0:0"}
     fake.cancel_failure = True
-    campaigns.tick(adapter=fake)
+    worker_pass.tick(adapter=fake)
     assert store.read("study")["state"] == "completed"
     campaign = store.read("newer")
     assert campaign["tasks"][0]["state"] == "accepted"
     assert campaign["state"] == "cancelling"
     assert campaign["error"] == "reconcile: scancel: Unable to contact slurm controller"
     fake.cancel_failure = False
-    campaigns.tick(adapter=fake)
+    worker_pass.tick(adapter=fake)
     campaign = store.read("newer")
     assert campaign["tasks"][0]["state"] == "cancelling"
     assert campaign["error"] is None
@@ -1282,36 +1257,36 @@ def test_cancel_transport_failure_is_contained_to_its_campaign(setup, monkeypatc
 
 def test_failure_between_intent_and_outcome_stays_fenced_while_other_campaigns_advance(setup, monkeypatch):
     spec, _ = setup
+    first = copy.deepcopy(spec)
+    first["campaign_id"] = "first"
+    campaigns.create(first)
     campaigns.create(spec)
-    newer = copy.deepcopy(spec)
-    newer["campaign_id"] = "newer"
-    campaigns.create(newer)
-    assert store.identities_excluding(lifecycle.CAMPAIGN_TERMINAL) == ["newer", "study"]
+    assert store.identities_excluding(lifecycle.CAMPAIGN_TERMINAL) == ["first", "study"]
     fake = FakeSlurm()
     original = store.record_submission
 
     def record_submission(identity, *args):
-        if identity == "newer":
+        if identity == "first":
             raise RuntimeError("journal unavailable")
         return original(identity, *args)
 
     with monkeypatch.context() as patch:
         patch.setattr(store, "record_submission", record_submission)
-        campaigns.tick(adapter=fake)
+        worker_pass.tick(adapter=fake)
     assert len(fake.submissions) == 2
-    campaign = store.read("newer")
+    campaign = store.read("first")
     assert campaign["tasks"][0]["state"] == "submitting"
     assert campaign["attempts"][0]["state"] == "submitting"
     assert campaign["error"] == "admission: journal unavailable"
     assert store.read("study")["tasks"][0]["state"] == "accepted"
-    campaigns.tick(adapter=fake)
-    campaign = store.read("newer")
+    worker_pass.tick(adapter=fake)
+    campaign = store.read("first")
     assert campaign["tasks"][0]["state"] == "uncertain"
     assert len(fake.submissions) == 2
     assert campaign["error"] is None
     fake.observations[fake.submissions[0][0]] = {"job_id": "123", "state": "RUNNING"}
-    campaigns.tick(adapter=fake)
-    task = store.read("newer")["tasks"][0]
+    worker_pass.tick(adapter=fake)
+    task = store.read("first")["tasks"][0]
     assert task["state"] == "running"
     assert task["job_id"] == "123"
     assert len(fake.submissions) == 2
@@ -1320,26 +1295,26 @@ def test_failure_between_intent_and_outcome_stays_fenced_while_other_campaigns_a
 def test_failed_admission_keeps_its_submitting_task_in_the_capacity_count(setup, monkeypatch):
     spec, _ = setup
     campaigns.configure({"max_active_tasks": 1})
+    first = copy.deepcopy(spec)
+    first["campaign_id"] = "first"
+    campaigns.create(first)
     campaigns.create(spec)
-    newer = copy.deepcopy(spec)
-    newer["campaign_id"] = "newer"
-    campaigns.create(newer)
-    assert store.identities_excluding(lifecycle.CAMPAIGN_TERMINAL) == ["newer", "study"]
+    assert store.identities_excluding(lifecycle.CAMPAIGN_TERMINAL) == ["first", "study"]
     fake = FakeSlurm()
     original = store.record_submission
 
     def record_submission(identity, *args):
-        if identity == "newer":
+        if identity == "first":
             raise RuntimeError("journal unavailable")
         return original(identity, *args)
 
     with monkeypatch.context() as patch:
         patch.setattr(store, "record_submission", record_submission)
-        campaigns.tick(adapter=fake)
+        worker_pass.tick(adapter=fake)
     assert len(fake.submissions) == 1
-    assert fake.submissions[0][0].startswith("newer-")
+    assert fake.submissions[0][0].startswith("first-")
     assert store.read("study")["tasks"][0]["state"] == "waiting"
-    assert [task["campaign_id"] for task in store.tasks_in_states(lifecycle.ACTIVE)] == ["newer"]
+    assert [task["campaign_id"] for task in store.tasks_in_states(lifecycle.ACTIVE)] == ["first"]
 
 
 @pytest.mark.parametrize("ceiling", ["qos_cpu", "account_gpu", "controller_gpu"])
@@ -1352,38 +1327,38 @@ def test_failed_outcome_write_keeps_its_intent_in_every_capacity_total(setup, tm
     else:
         campaigns.configure({"max_active_gpus": 1})
     campaigns._write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
+    first = copy.deepcopy(spec)
+    first["campaign_id"] = "first"
+    campaigns.create(first)
     campaigns.create(spec)
-    newer = copy.deepcopy(spec)
-    newer["campaign_id"] = "newer"
-    campaigns.create(newer)
     fake = FakeSlurm()
     original = store.record_submission
 
     def record_submission(identity, *args):
-        if identity == "newer":
+        if identity == "first":
             raise RuntimeError("journal unavailable")  # after its intent committed
         return original(identity, *args)
 
     with monkeypatch.context() as patch:
         patch.setattr(store, "record_submission", record_submission)
-        report = campaigns.tick(adapter=fake)
-    assert [name.split("-")[0] for name, _ in fake.submissions] == ["newer"]
+        report = worker_pass.tick(adapter=fake)
+    assert [name.split("-")[0] for name, _ in fake.submissions] == ["first"]
     assert report["admission_attempts"] == 1 and report["admission_progress"] == 0
-    assert store.read("newer")["tasks"][0]["state"] == "submitting"
+    assert store.read("first")["tasks"][0]["state"] == "submitting"
     assert store.read("study")["tasks"][0]["state"] == "waiting"
 
 
-@pytest.mark.parametrize("outcome,admitted", [("accepted", ["newer"]), ("uncertain", ["newer"]), ("rejected", ["newer", "study"])])
+@pytest.mark.parametrize("outcome,admitted", [("accepted", ["first"]), ("uncertain", ["first"]), ("rejected", ["first", "study"])])
 def test_an_active_submit_outcome_occupies_capacity_in_the_same_pass(setup, outcome, admitted):
     spec, _ = setup
     campaigns.configure({"max_active_gpus": 1})
+    first = copy.deepcopy(spec)
+    first["campaign_id"] = "first"
+    campaigns.create(first)
     campaigns.create(spec)
-    newer = copy.deepcopy(spec)
-    newer["campaign_id"] = "newer"
-    campaigns.create(newer)
     fake = FakeSlurm()
     fake.receipt = {"outcome": outcome, "job_id": "123"} if outcome == "accepted" else {"outcome": outcome, "error": "sbatch"}
-    campaigns.tick(adapter=fake)
+    worker_pass.tick(adapter=fake)
     assert [name.split("-")[0] for name, _ in fake.submissions] == admitted
 
 
@@ -1397,7 +1372,7 @@ def test_active_task_counts_under_the_qos_it_runs_under(setup, tmp_data_dir, und
     spec["tasks"][0]["resources"].update(undeclared)
     campaigns.create(spec)
     fake = FakeSlurm()
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     assert len(fake.submissions) == 1 and fake.submissions[0][1]["qos"] == "normal"
 
     campaigns.configure({"qos": "long"})
@@ -1411,10 +1386,10 @@ def test_active_task_counts_under_the_qos_it_runs_under(setup, tmp_data_dir, und
     campaigns.create(long_explicit)
 
     # The study task runs under normal, so the long limit of one still has room.
-    campaigns.tick("long-default", fake)
+    worker_pass.tick("long-default", fake)
     assert len(fake.submissions) == 2 and fake.submissions[1][1]["qos"] == "long"
     # The long-default task runs under long without declaring it, so it fills that limit.
-    campaigns.tick("long-explicit", fake)
+    worker_pass.tick("long-explicit", fake)
     assert len(fake.submissions) == 2
     assert store.read("long-explicit")["tasks"][0]["state"] == "waiting"
 
@@ -1426,13 +1401,13 @@ def test_account_job_limit_counts_active_tasks_of_every_qos(setup, tmp_data_dir)
     campaigns._write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
     campaigns.create(spec)
     fake = FakeSlurm()
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     assert len(fake.submissions) == 1 and fake.submissions[0][1]["qos"] == "normal"
     other = copy.deepcopy(spec)
     other["campaign_id"] = "other-qos"
     other["tasks"][0]["resources"]["qos"] = "long"
     campaigns.create(other)
-    campaigns.tick("other-qos", fake)
+    worker_pass.tick("other-qos", fake)
     assert len(fake.submissions) == 1
     assert store.read("other-qos")["tasks"][0]["state"] == "waiting"
 
@@ -1450,12 +1425,12 @@ def test_observe_failure_is_shown_until_the_next_completed_reconcile(setup):
 
     campaigns.create(spec)
     fake = FlakyObserve()
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     fake.observe_failure = True
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     assert store.read("study")["error"] == "reconcile: scheduler observation failed: ssh timeout"
     fake.observe_failure = False
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     assert store.read("study")["error"] is None
 
 
@@ -1474,18 +1449,18 @@ def test_staging_error_stays_until_staging_succeeds(setup):
     other["campaign_id"] = "other"
     campaigns.create(other)
     fake = FlakyStage()
-    campaigns.tick("other", fake)
+    worker_pass.tick("other", fake)
     campaigns.create(spec)
     fake.stage_failure = True
-    campaigns.tick("study", fake)
+    clock = FakeClock(wall=time.time())
+    worker_pass.tick("study", fake, clock)
     assert store.read("study")["error"] == "stage: shared storage unavailable"
-    campaigns.configure({"max_active_tasks": 1})
-    campaigns.tick("study", fake)
+    fake.stage_failure = False
+    worker_pass.tick("study", fake, clock)  # its backoff runs: no new upload
     assert store.read("study")["error"] == "stage: shared storage unavailable"
     assert fake.staged == 1
-    campaigns.configure({"max_active_tasks": 32})
-    fake.stage_failure = False
-    campaigns.tick("study", fake)
+    clock.now += 2
+    worker_pass.tick("study", fake, clock)
     campaign = store.read("study")
     assert campaign["error"] is None
     assert campaign["tasks"][0]["state"] == "accepted"
@@ -1494,27 +1469,14 @@ def test_staging_error_stays_until_staging_succeeds(setup):
 def test_failure_that_the_journal_cannot_record_ends_the_pass(setup, monkeypatch):
     spec, _ = setup
     campaigns.create(spec)
-    newer = copy.deepcopy(spec)
-    newer["campaign_id"] = "newer"
-    campaigns.create(newer)
-    assert store.identities_excluding(lifecycle.CAMPAIGN_TERMINAL) == ["newer", "study"]
-
-    class FailedStage(FakeSlurm):
-        def stage(self, campaign):
-            if campaign["id"] == "newer":
-                raise RuntimeError("shared storage unavailable")
-            return super().stage(campaign)
-
-    def record_campaign_error(*args):
-        raise RuntimeError("journal is read-only")
-
-    fake = FailedStage()
-    monkeypatch.setattr(store, "record_campaign_error", record_campaign_error)
+    staging.stage_next(adapter=FakeSlurm())
+    monkeypatch.setattr(store, "record_campaign_error", unwritable := lambda *args: (_ for _ in ()).throw(RuntimeError("journal is read-only")))
+    monkeypatch.setattr(store, "record_intent", unwritable)
+    fake = FakeSlurm()
     with pytest.raises(RuntimeError, match="journal is read-only"):
         campaigns.tick(adapter=fake)
     assert fake.submissions == []
-    messages = [entry["message"] for entry in events.recent(50) if entry["kind"] == "campaign-error"]
-    assert "newer: stage: shared storage unavailable" in messages
+    assert "study: admission: journal is read-only" in [entry["message"] for entry in events.recent(50) if entry["kind"] == "campaign-error"]
 
 
 def test_slurm_cancel_runs_scancel_through_the_local_shell(tmp_path):
@@ -1657,10 +1619,10 @@ def test_pass_reads_the_catalog_once_and_keeps_it(setup, tmp_data_dir, monkeypat
             return receipt
 
     fake = ReplacingSlurm()
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     assert len(fake.submissions) == 2
     assert len(loads) == 1
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     assert len(fake.submissions) == 2
     task = next(task for task in store.read("study")["tasks"] if task["task_id"] == "model-c")
     assert task["state"] == "waiting"
@@ -1775,12 +1737,12 @@ def test_stale_catalog_blocks_submission_not_retrieval(setup, tmp_data_dir):
     spec["max_concurrent"] = 1
     campaigns.create(spec)
     fake = FakeSlurm()
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     assert len(fake.submissions) == 1
     catalog["observed_at"] = "2000-01-01T00:00:00+00:00"
     campaigns._write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
     fake.terminal()
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     tasks = store.read("study")["tasks"]
     assert tasks[0]["state"] == "completed"
     assert {row["path"] for row in tasks[0]["artifacts"]["files"]} == {"results.jsonl", "summary.json"}
@@ -1811,7 +1773,7 @@ def test_null_catalog_document_is_read_once_and_blocks_the_pass(setup, tmp_data_
 
     monkeypatch.setattr(catalog_module, "load", replacing_after_the_read)
     fake = FakeSlurm()
-    campaigns.tick("study", fake)
+    worker_pass.tick("study", fake)
     assert loads == [None]
     assert fake.submissions == []
     campaign = store.read("study")
