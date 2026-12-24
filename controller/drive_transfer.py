@@ -59,7 +59,6 @@ def _remote(adapter, operation, params, timeout):
     reply = _last_reply(getattr(result, "stdout", "") or "")
     if reply is None:
         status = getattr(result, "returncode", None)
-        # Never forward stderr: it can name paths. 126 and 127 mean no usable python3 there.
         raise DriveTransferError("unavailable" if status in (126, 127) else "transient",
                                  "the Unity transfer helper returned no reply (exit " + str(status) + ")",
                                  status not in (126, 127))

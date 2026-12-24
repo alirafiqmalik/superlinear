@@ -7,7 +7,7 @@ hpc-storage policy                show or edit managed storage limits and cleanu
 hpc-storage scan                  start a fresh scan of the approved roots of every pool
 hpc-storage reclaim               list unused controller source snapshots, for every pool
 hpc-storage reclaim --apply       remove them on the cluster
-hpc-storage reclaim --pool NAME   plan or apply for one pool; a controller that cannot scope to one pool is refused
+hpc-storage --pool NAME reclaim   plan or apply for one pool; a controller that cannot scope to one pool is refused
 
 A reclaim removes source snapshots only, never a result, and never without --apply.
 """
@@ -94,7 +94,6 @@ def main(argv=None):
         else:
             scope = {"pool": args.pool} if args.pool else {}
             if args.pool and args.apply:
-                # An older controller ignores the scope and would remove for every pool: plan first, and refuse unless it echoes the pool.
                 plan = request(args.url, "/api/v1/storage/reclaim", "POST", {"apply": False, **scope})
                 if plan.get("pool") != args.pool:
                     print("this controller cannot limit a reclaim to one pool; nothing was removed", file=sys.stderr)

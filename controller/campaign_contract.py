@@ -9,11 +9,9 @@ from __future__ import annotations
 import fnmatch
 import graphlib
 import hashlib
-import io
 import json
 import os
 import re
-import tarfile
 from pathlib import Path, PurePosixPath
 
 from controller import hardware_class, storage_scan
@@ -237,7 +235,7 @@ def validate(raw, *, check_storage=True):
             if dep not in graph:
                 raise CampaignError(f"unknown dependency: {dep}")
     try:
-        graphlib.TopologicalSorter(graph).prepare()  # iterative, so long chains do not exhaust the stack
+        graphlib.TopologicalSorter(graph).prepare()
     except graphlib.CycleError:
         raise CampaignError("task dependencies contain a cycle") from None
     value["max_concurrent"] = _positive(value.get("max_concurrent", 4), "max_concurrent", 128)
@@ -246,7 +244,6 @@ def validate(raw, *, check_storage=True):
         raise CampaignError("work_pool must be a boolean")
     if pool and any(graph.values()):
         raise CampaignError("work_pool tasks are interchangeable and cannot use depends_on")
-    # A pool task continues in a new attempt after a time limit or preemption, so it needs more of them.
     value["max_attempts"] = _positive(value.get("max_attempts", 2), "max_attempts", 100 if pool else 10)
     return value
 
@@ -284,16 +281,3 @@ def inventory(bundle):
     if not files:
         raise CampaignError("bundle has no files after exclusions")
     return {"sha256": digest(files), "files": files, "size_bytes": size, "exclusions": list(exclusions)}
-
-
-def snapshot(bundle, manifest, destination):
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(destination, "w:gz") as archive:
-        for entry in manifest["files"]:
-            path = Path(bundle["path"]) / entry["path"]
-            data = path.read_bytes()
-            if path.is_symlink() or hashlib.sha256(data).hexdigest() != entry["sha256"]:
-                raise Conflict("source changed during snapshot; retry the campaign request")
-            info = tarfile.TarInfo(entry["path"])
-            info.size, info.mode = len(data), entry["mode"]
-            archive.addfile(info, io.BytesIO(data))

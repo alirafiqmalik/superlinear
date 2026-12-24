@@ -77,7 +77,7 @@ def _record(root, monkeypatch, name, bundle, *, job_id, node, pending):
                "nodes": [{"name": "cpu001", "cpus": 64, "memory_mb": 256000, "features": [], "partitions": ["cpu", "cpu-preempt"], "gpus": {}}],
                "partitions": {"cpu": {"state": "UP", "allow_accounts": ["ALL"], "max_walltime_seconds": 86400, "preempt_mode": "OFF", "priority_tier": 1},
                               "cpu-preempt": {"state": "UP", "allow_accounts": ["ALL"], "max_walltime_seconds": 86400, "preempt_mode": "REQUEUE"}}}
-    campaigns._write_json(data / "controller" / "backend-catalog.json", catalog)
+    campaigns.paths.write_json(data / "controller" / "backend-catalog.json", catalog)
     declaration = root / "declarations" / f"{name}.json"
     assert verify.main(["declare", "--template", str(REPO / "examples" / "cpu-result" / "campaign.json"), "--bundle", str(bundle),
                         "--prefix", f"rt{name[0]}-", "--out", str(declaration)]) == 0
@@ -87,7 +87,7 @@ def _record(root, monkeypatch, name, bundle, *, job_id, node, pending):
         while not stop.is_set():
             try:
                 worker_pass.tick(adapter=cluster)
-            except Exception as exc:  # surfaced by the assertion below
+            except Exception as exc:
                 failures.append(exc)
             stop.wait(0.02)
 

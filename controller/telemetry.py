@@ -12,7 +12,7 @@ run is due, and a settings change wakes it. A due run samples in the cluster
 session, then pulls. ADR 0003 put the schedule here. ADR 0004 replaced the
 five-second poll and the resident collector.
 
-Stdlib only. No function here raises to an HTTP caller (I6).
+Stdlib only. No function here raises to an HTTP caller.
 """
 
 from __future__ import annotations
@@ -32,18 +32,12 @@ from lib import paths, telemetry_archive
 REPO = Path(__file__).resolve().parent.parent
 SYNC_SCRIPT = REPO / "scripts" / "hpc-sync-telemetry"
 
-#: Longest a single retrieval may take before it is killed.
 SYNC_TIMEOUT = 3600
-#: How long to wait after a missed sample or a busy lock before trying again.
 SAMPLE_BACKOFF_S = 30.0
-#: How long stop_scheduler waits for the thread to notice.
 SCHEDULER_JOIN_S = 2.0
-#: Bounds on the schedule interval an operator may set.
 MIN_INTERVAL_MINUTES = 5
 MAX_INTERVAL_MINUTES = 1440
-#: How much of a run's output is kept.
 OUTPUT_KEEP = 4000
-#: How many runs the history file keeps.
 HISTORY_KEEP = 50
 
 DEFAULTS = {
@@ -62,10 +56,6 @@ _in_flight: dict | None = None
 _scheduler: threading.Thread | None = None
 _scheduler_stop = threading.Event()
 _scheduler_wake = threading.Event()
-
-
-# --------------------------------------------------------------------------
-# time and paths
 
 
 def _now() -> datetime:
@@ -93,10 +83,6 @@ def settings_path() -> Path:
 
 def history_path() -> Path:
     return paths.controller_dir() / "telemetry-runs.jsonl"
-
-
-# --------------------------------------------------------------------------
-# settings
 
 
 def settings() -> dict:
@@ -180,8 +166,6 @@ def save_settings(**changes) -> dict:
     if "schedule_enabled" in changes:
         wanted = bool(changes["schedule_enabled"])
         if wanted and not current["schedule_enabled"]:
-            # The clock for the first scheduled run starts now, so switching the
-            # schedule on does not immediately pull.
             current["schedule_since_utc"] = _iso(_now())
         current["schedule_enabled"] = wanted
     if "schedule_since_utc" in changes:
@@ -196,19 +180,9 @@ def save_settings(**changes) -> dict:
         )
     if "session_name" in changes:
         current["session_name"] = cluster_session.clean_session_name(changes["session_name"])
-    path = settings_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(current, indent=2, sort_keys=True) + "\n")
-    os.replace(tmp, path)
-    # The schedule thread sleeps until the next due time. A write is the
-    # signal that the due time may have changed.
+    paths.write_json(settings_path(), current)
     _scheduler_wake.set()
     return current
-
-
-# --------------------------------------------------------------------------
-# source resolution
 
 
 def resolve_source() -> dict:
@@ -223,10 +197,6 @@ def resolve_source() -> dict:
     if from_env:
         return {"value": from_env, "origin": "environment", "configured": True}
     return {"value": "", "origin": "none", "configured": False}
-
-
-# --------------------------------------------------------------------------
-# state readers
 
 
 def sync_running() -> bool:
@@ -323,10 +293,6 @@ def _mark_current(rollup: dict, telemetry: dict) -> dict:
     return rollup
 
 
-# --------------------------------------------------------------------------
-# run history
-
-
 def _append_history(row: dict) -> None:
     path = history_path()
     try:
@@ -380,10 +346,6 @@ def last_success() -> dict | None:
     return None
 
 
-# --------------------------------------------------------------------------
-# running a retrieval
-
-
 def _classify(rc: int, output: str) -> str:
     if rc != 0:
         return "failed"
@@ -402,8 +364,6 @@ def _execute(run: dict, cfg: dict | None = None) -> dict:
         host = cluster_access.clean_ssh_host(cfg.get("ssh_host"))
         identity = cluster_access.clean_ssh_identity(cfg.get("ssh_identity"))
         cluster_access.restore_identity(host, identity)
-        # The sample and the pull must use the same SSH alias and identity.
-        # Keep the source path intact; only its host prefix changes.
         env["UNITY_TELEMETRY_SRC"] = host + ":" + run["source"].partition(":")[2]
         env["RSYNC_RSH"] = cluster_access.rsync_rsh(identity)
     started = _now()
@@ -442,11 +402,58 @@ def _execute(run: dict, cfg: dict | None = None) -> dict:
         f"telemetry retrieval {status} ({run['reason']})",
         status=status, rc=rc, run_id=run["id"],
     )
+    _end(run)
+    return run
+
+
+def _end(run):
     global _in_flight
     with _lock:
         if _in_flight is not None and _in_flight.get("id") == run["id"]:
             _in_flight = None
-    return run
+
+
+def _begin(what: str, reason: str, **details) -> tuple[dict | None, dict | None]:
+    """Claim the one retrieval slot. Returns the run, or the report that says why none started."""
+    global _in_flight
+    source = resolve_source()
+    if not source["configured"]:
+        return None, {
+            "ok": False, "started": False, "status": "unconfigured",
+            "message": "no telemetry source is configured",
+        }
+    with _lock:
+        if _in_flight is not None:
+            return None, {
+                "ok": True, "started": False, "status": "already-running",
+                "message": "a retrieval is already in flight",
+                "run": dict(_in_flight),
+            }
+        if sync_running():
+            return None, {
+                "ok": True, "started": False, "status": "already-running",
+                "message": "another process holds the sync lock",
+            }
+        run = {
+            "id": uuid.uuid4().hex[:12],
+            "reason": str(reason or "manual"),
+            **details,
+            "source": source["value"],
+            "origin": source["origin"],
+            "started_utc": _iso(_now()),
+            "status": "running",
+        }
+        _in_flight = run
+    events.record("sync", f"{what} started ({run['reason']})", run_id=run["id"], **details)
+    return run, None
+
+
+def _start_thread(work, run: dict) -> dict:
+    threading.Thread(
+        target=work, args=(dict(run),),
+        name=f"unity-telemetry-{run['id']}", daemon=True,
+    ).start()
+    return {"ok": True, "started": True, "status": "started", "run": run}
 
 
 def start_sync(reason: str = "manual", background: bool = True) -> dict:
@@ -455,46 +462,13 @@ def start_sync(reason: str = "manual", background: bool = True) -> dict:
     Returns at once. `started` is false when a retrieval is already in flight,
     or when no source is configured.
     """
-    global _in_flight
-    source = resolve_source()
-    if not source["configured"]:
-        return {
-            "ok": False, "started": False, "status": "unconfigured",
-            "message": "no telemetry source is configured",
-        }
-    with _lock:
-        if _in_flight is not None:
-            return {
-                "ok": True, "started": False, "status": "already-running",
-                "message": "a retrieval is already in flight",
-                "run": dict(_in_flight),
-            }
-        if sync_running():
-            return {
-                "ok": True, "started": False, "status": "already-running",
-                "message": "another process holds the sync lock",
-            }
-        run = {
-            "id": uuid.uuid4().hex[:12],
-            "reason": str(reason or "manual"),
-            "source": source["value"],
-            "origin": source["origin"],
-            "started_utc": _iso(_now()),
-            "status": "running",
-        }
-        _in_flight = run
-    events.record(
-        "sync", f"telemetry retrieval started ({run['reason']})", run_id=run["id"]
-    )
+    run, refused = _begin("telemetry retrieval", reason)
+    if refused:
+        return refused
     if not background:
         return {"ok": True, "started": True, "status": "done",
                 "run": _execute(dict(run))}
-    thread = threading.Thread(
-        target=_execute, args=(dict(run),),
-        name=f"unity-telemetry-{run['id']}", daemon=True,
-    )
-    thread.start()
-    return {"ok": True, "started": True, "status": "started", "run": run}
+    return _start_thread(_execute, run)
 
 
 def _finish_script(run: dict, report: dict) -> dict:
@@ -516,10 +490,7 @@ def _finish_script(run: dict, report: dict) -> dict:
         f"script {run.get('mode')} failed ({run['reason']})",
         status="failed", rc=run["rc"], run_id=run["id"],
     )
-    global _in_flight
-    with _lock:
-        if _in_flight is not None and _in_flight.get("id") == run["id"]:
-            _in_flight = None
+    _end(run)
     return run
 
 
@@ -531,7 +502,7 @@ def _execute_script(run: dict) -> dict:
         report = cluster_session.collect(
             cfg, run["source"], mode=run.get("mode") or "once",
         )
-    except Exception as exc:  # a script fault must not kill the caller (I6)
+    except Exception as exc:
         report = {"ok": False, "error": str(exc)}
     if not report.get("ok"):
         return _finish_script(run, report)
@@ -545,51 +516,16 @@ def start_script(mode: str | None = None, reason: str = "manual",
     `mode` defaults to the saved script. The schedule and the Run button
     share this path. Returns at once when `background` is set.
     """
-    global _in_flight
     chosen = cluster_session.clean_mode(mode or settings()["script_mode"])
-    source = resolve_source()
-    if not source["configured"]:
-        return {
-            "ok": False, "started": False, "status": "unconfigured",
-            "message": "no telemetry source is configured",
-        }
-    with _lock:
-        if _in_flight is not None:
-            return {
-                "ok": True, "started": False, "status": "already-running",
-                "message": "a retrieval is already in flight",
-                "run": dict(_in_flight),
-            }
-        if sync_running():
-            return {
-                "ok": True, "started": False, "status": "already-running",
-                "message": "another process holds the sync lock",
-            }
-        run = {
-            "id": uuid.uuid4().hex[:12],
-            "reason": str(reason or "manual"),
-            "mode": chosen,
-            "source": source["value"],
-            "origin": source["origin"],
-            "started_utc": _iso(_now()),
-            "status": "running",
-        }
-        _in_flight = run
-    events.record(
-        "sync", f"script {chosen} started ({run['reason']})",
-        run_id=run["id"], mode=chosen,
-    )
+    run, refused = _begin(f"script {chosen}", reason, mode=chosen)
+    if refused:
+        return refused
     if not background:
         finished = _execute_script(dict(run))
         ok = finished.get("status") != "failed"
         return {"ok": ok, "started": ok, "status": finished.get("status"),
                 "run": finished}
-    thread = threading.Thread(
-        target=_execute_script, args=(dict(run),),
-        name=f"unity-telemetry-{run['id']}", daemon=True,
-    )
-    thread.start()
-    return {"ok": True, "started": True, "status": "started", "run": run}
+    return _start_thread(_execute_script, run)
 
 
 def close_session() -> dict:
@@ -610,10 +546,6 @@ def close_session() -> dict:
     if report.get("ok") and not report.get("skipped"):
         events.record("sync", "cluster session closed", session=report.get("session"))
     return report
-
-
-# --------------------------------------------------------------------------
-# the schedule
 
 
 def next_run_utc(cfg: dict | None = None) -> str | None:
@@ -663,7 +595,7 @@ def _scheduler_loop() -> None:
     while not _scheduler_stop.is_set():
         try:
             delay = _seconds_until_due(settings())
-        except Exception:  # a schedule fault must not kill the thread (I6)
+        except Exception:
             delay = SAMPLE_BACKOFF_S
         if delay is None:
             _scheduler_wake.wait()
@@ -720,12 +652,8 @@ def scheduler_alive() -> bool:
     return _scheduler is not None and _scheduler.is_alive()
 
 
-# --------------------------------------------------------------------------
-# the one payload API clients read
-
-
 def status(limit: int = 10) -> dict:
-    """Everything the automation panel shows."""
+    """The settings, schedule, session, and last runs that the telemetry route returns."""
     cfg = settings()
     telemetry = _telemetry_state()
     rollup = _mark_current(rollup_state(), telemetry)
@@ -763,7 +691,7 @@ def status(limit: int = 10) -> dict:
 
 
 def probe_ssh() -> dict:
-    """Run the saved alias once so the panel can test access."""
+    """Run the saved alias once to test access."""
     cfg = settings()
     cluster_access.restore_identity(cfg["ssh_host"], cfg["ssh_identity"])
     return cluster_access.check_access(cfg["ssh_host"], cfg["ssh_identity"])

@@ -197,8 +197,6 @@ def test_absent_table_is_not_fully_summarised(tmp_data_dir):
 
 
 def test_corrupt_db_is_not_fully_summarised(tmp_data_dir):
-    # A truncated/garbage summaries.db (e.g. from a crashed rollup write) must
-    # fail safe to False, not raise — this helper gates raw deletion.
     db = paths.summaries_db()
     db.parent.mkdir(parents=True, exist_ok=True)
     db.write_bytes(b"this is not a valid sqlite database")

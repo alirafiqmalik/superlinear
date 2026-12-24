@@ -4,8 +4,8 @@ tests/formal/campaign_worker/CampaignWorker.tla.
 Each walk drives staging.stage_next, campaigns.tick, and campaigns.cancel through a fake Slurm.
 A pass or a cancel also runs in the middle of an upload, and a cancel in the middle of a Slurm query.
 The walk picks submit outcomes (accepted, reply lost after sbatch, reply lost
-while sbatch can still run, refused), job ends, controller crashes before and
-after journal writes and Slurm calls, and journal write errors. After every
+while sbatch can still run, refused, submit limit full), jobs that appear after Slurm answered,
+job ends, controller crashes before and after journal writes and Slurm calls, and journal write errors. After every
 step it checks the model's rules on the real journal and the fake Slurm.
 
 CAMPAIGN_WORKER_WALKS and CAMPAIGN_WORKER_STEPS make the run longer.
@@ -29,7 +29,6 @@ WALKS = int(os.environ.get("CAMPAIGN_WORKER_WALKS", "45"))
 STEPS = int(os.environ.get("CAMPAIGN_WORKER_STEPS", "24"))
 SEED = os.environ.get("CAMPAIGN_WORKER_SEED")
 
-# The model's constants (MCCampaignWorker.tla), and the two finding configs.
 PROFILES = {
     "model": {"max_active_tasks": 2, "max_active_gpus": 1, "qos_limits": {"normal": 2, "long": 1}, "account_limit": 2},
     "qos-finding": {"max_active_tasks": 3, "max_active_gpus": 1, "qos_limits": {"normal": 2, "long": 1}, "account_limit": 3},
@@ -62,10 +61,11 @@ class World:
 
     def __init__(self, rng):
         self.rng, self.jobs, self.inflight, self.names, self.next_id = rng, {}, set(), {}, 1000
+        self.withdrawn = set()
         self.faults = False
         self.log = []
-        self.writing = set()  # campaigns whose upload still writes on Unity
-        self.meanwhile = lambda actions: None  # what other threads do during a call that holds no lock
+        self.writing = set()
+        self.meanwhile = lambda actions: None
 
     def fault(self, rate=0.06):
         if self.faults and self.rng.random() < rate:
@@ -74,12 +74,34 @@ class World:
     def _job(self, name):
         self.next_id += 1
         self.jobs[name] = {"job_id": str(self.next_id), "state": self.rng.choice(["PENDING", "RUNNING"])}
+        self.jobs[name]["started"] = self.jobs[name]["state"] == "RUNNING"
 
-    # The SlurmAdapter interface used by campaigns.tick and campaigns.cancel.
+    def withdraw(self, campaign, tasks):
+        self.fault()
+        for name in sorted(self.inflight):
+            if self.rng.random() < 0.3:
+                self.inflight.discard(name)
+                self._job(name)
+        if self.faults and self.rng.random() < 0.15:
+            raise RuntimeError("ssh connection lost")
+        answers = {}
+        for task in tasks:
+            name, job = task["job_name"], self.jobs.get(task["job_name"])
+            if job and self.rng.random() < 0.5:
+                answers[name] = {"outcome": "accepted", "job_id": job["job_id"]}
+            elif job and job["started"] and name not in self.withdrawn or self.rng.random() < 0.2:
+                answers[name] = {"outcome": "uncertain", "error": "the job started, or its submission still runs"}
+            else:
+                self.withdrawn.add(name)
+                answers[name] = {"outcome": "withdrawn"}
+            self.log.append(f"    withdraw {task['task_id']}#{task['attempt']}: {answers[name]['outcome']}")
+        self.fault()
+        return answers
+
     def stage(self, campaign):
         identity = campaign["id"]
         self.writing.add(identity)
-        store.add_staging_process(identity, 2 ** 22 + 1, 1)  # a local writer that has already ended
+        store.add_staging_process(identity, 2 ** 22 + 1, 1)
         self.fault()
         self.meanwhile(["tick", "cancel"])
         if self.rng.random() < 0.3:
@@ -97,7 +119,7 @@ class World:
         name = task["job_name"]
         self.names[name] = (campaign["id"], task["task_id"], task["attempt"])
         self.fault()
-        outcome = self.rng.choice(["accepted", "accepted", "lost-after-sbatch", "lost-in-flight", "lost-before-sbatch", "refused"])
+        outcome = self.rng.choice(["accepted", "accepted", "lost-after-sbatch", "lost-in-flight", "lost-before-sbatch", "refused", "limit"])
         self.log.append(f"    submit {task['task_id']}#{task['attempt']}: {outcome}")
         if outcome in ("accepted", "lost-after-sbatch"):
             self._job(name)
@@ -108,6 +130,8 @@ class World:
             return {"outcome": "accepted", "job_id": self.jobs[name]["job_id"]}
         if outcome == "refused":
             return {"outcome": "rejected", "error": "HPC_SUBMISSION_REJECTED"}
+        if outcome == "limit":
+            return {"outcome": "waiting", "error": "QOSMaxSubmitJobPerUserLimit"}
         if self.rng.random() < 0.5:
             raise RuntimeError("ssh connection lost")
         return {"outcome": "uncertain", "error": "submission receipt missing"}
@@ -120,7 +144,9 @@ class World:
         found = {}
         for task in tasks:
             job = self.jobs.get(task["job_name"])
-            if job:
+            if self.faults and self.rng.random() < 0.05:
+                found[task["job_name"]] = RuntimeError("multiple scheduler jobs match one submission intent")
+            elif job:
                 exit_code = "1:0" if job["state"] == "FAILED" else "0:0"
                 found[task["job_name"]] = {"job_id": job["job_id"], "job_name": task["job_name"], "state": job["state"],
                                            "exit_code": exit_code, "node_list": "n1"}
@@ -128,6 +154,8 @@ class World:
 
     def cancel(self, job_ids):
         self.fault()
+        if self.faults and self.rng.random() < 0.15:
+            raise RuntimeError("scancel: Unable to contact slurm controller")
         for job in self.jobs.values():
             if job["job_id"] in job_ids and job["state"] in LIVE:
                 job["state"] = "CANCELLED"
@@ -145,12 +173,14 @@ class World:
         (local / "out.json").write_text("{}\n")
         return local
 
-    # Slurm moving on by itself between controller steps.
     def advance(self):
         self.writing = {identity for identity in self.writing if self.rng.random() < 0.5}
         for name, job in self.jobs.items():
             if job["state"] in LIVE and self.rng.random() < 0.5:
                 job["state"] = self.rng.choice(["COMPLETED", "FAILED", "NODE_FAIL", "PREEMPTED", "RUNNING"])
+                job["started"] = True
+                if name in self.withdrawn:
+                    job["state"] = "FAILED"
         for name in sorted(self.inflight):
             if self.rng.random() < 0.5:
                 self.inflight.discard(name)
@@ -184,30 +214,30 @@ def violations(world, profile, before, after):
     """The rules of CampaignWorker.tla, on the real journal after one step."""
     tasks, states, backends = after
     problems = []
-    active = [key for key, task in tasks.items() if task["state"] in lifecycle.ACTIVE]
+    active = [key for key, task in tasks.items() if task["state"] in lifecycle.IN_SLURM]
     for name, (identity, task_id, attempt) in world.names.items():
         task = tasks[(identity, task_id)]
         job = world.jobs.get(name)
         if (job or name in world.inflight) and attempt > task["attempt"]:
             problems.append(f"IntentBeforeSlurm: {name} has no recorded intent")
-        if (job and job["state"] in LIVE) or name in world.inflight:
-            if task["state"] not in lifecycle.ACTIVE or task["attempt"] != attempt:
+        if name not in world.withdrawn and (job and job["state"] in LIVE or name in world.inflight):
+            if task["state"] not in lifecycle.IN_SLURM or task["attempt"] != attempt:
                 problems.append(f"SlurmWorkCounted: {task_id} attempt {attempt} can run in Slurm while the journal says "
                                 f"{task['state']} attempt {task['attempt']}")
     gpus = sum(tasks[key]["spec"]["resources"]["gpu_count"] for key in active)
     if len(active) > profile["max_active_tasks"] or gpus > profile["max_active_gpus"]:
-        problems.append(f"CapacityHeld: {len(active)} active tasks and {gpus} GPUs")
+        problems.append(f"CapacityHeld: {len(active)} slots and {gpus} GPUs")
     for identity in ("c1", "c2"):
         mine = [key for key in active if key[0] == identity]
         limit = {"c1": 2, "c2": 1}[identity]
         if len(mine) > limit:
-            problems.append(f"CapacityHeld: {identity} has {len(mine)} active tasks, max_concurrent {limit}")
+            problems.append(f"CapacityHeld: {identity} has {len(mine)} slots, max_concurrent {limit}")
     for qos, limit in profile["qos_limits"].items():
         under = [key[1] for key in active if (tasks[key]["spec"]["resources"].get("qos") or backends[key[0]]["qos"]) == qos]
         if len(under) > limit:
-            problems.append(f"QosLimitHeld: {sorted(under)} active under QOS {qos}, limit {limit}")
+            problems.append(f"QosLimitHeld: {sorted(under)} hold slots under QOS {qos}, limit {limit}")
     if len(active) > profile["account_limit"]:
-        problems.append(f"AccountLimitHeld: {len(active)} active tasks, account job limit {profile['account_limit']}")
+        problems.append(f"AccountLimitHeld: {len(active)} slots, account job limit {profile['account_limit']}")
     old_tasks, old_states, _ = before
     for key, task in tasks.items():
         if task["attempt"] > old_tasks[key]["attempt"] and old_states[key[0]][0] not in ("accepted", "running"):
@@ -287,7 +317,7 @@ def walk(seed, profile_name, tmp_path, monkeypatch):
                 act(action, target)
         except Crash:
             world.log.append("    the controller crashed")
-        except Exception as exc:  # the Worker thread logs a failed pass and runs the next one
+        except Exception as exc:
             world.log.append(f"    the step raised {type(exc).__name__}: {exc}")
         finally:
             world.faults = False

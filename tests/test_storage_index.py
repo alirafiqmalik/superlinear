@@ -4,9 +4,9 @@ The cluster side runs for real through the local-shell transport: the
 detached scanner, the quota reading, and the snapshot removal."""
 
 import fcntl
-import gzip
 import json
 import os
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -39,7 +39,7 @@ def owned(tmp_path, tmp_data_dir, monkeypatch):
     (two / "adhoc-tmp").mkdir()
     (two / "adhoc-tmp" / "t.txt").write_bytes(b"t" * 4000)
     old = time.time() - 5 * 86400
-    for digest in SHA[:3]:  # SHA[3] stays recent
+    for digest in SHA[:3]:
         os.utime(cache / digest, (old, old))
     backend = {"ssh_host": "unity", "remote_root": str(remote)}
     cfg = storage.parse({"roots": [str(one), str(two)], "quota_path": str(tmp_path), "depth": 3, "threads": 4,
@@ -90,7 +90,7 @@ def test_settings_are_validated_and_stay_out_of_frozen_campaigns(tmp_data_dir):
 
 
 def test_scan_runs_detached_and_feeds_status(owned):
-    assert storage.read_quota()["total"] > 0
+    assert all(reading["total"] > 0 for reading in storage.read_quotas().values())
     started = storage.start_scan("test")
     assert started["started"] is True
     again = storage.start_scan("test")
@@ -123,7 +123,7 @@ def test_growth_compares_with_the_previous_scan(owned):
 
 def test_reclaim_removes_only_unpinned_old_snapshots_under_the_lock(owned):
     for digest in SHA[:4]:
-        os.chmod(owned["cache"] / digest / "source" / "pkg", 0o555)  # published snapshots are read-only
+        os.chmod(owned["cache"] / digest / "source" / "pkg", 0o555)
     plan = storage.reclaim(apply=False)
     assert plan["applied"] is False and plan["count"] == 2
     assert set(plan["snapshots"]) == {SHA[1], SHA[2]}
@@ -153,9 +153,22 @@ exit $code
         assert storage.reclaim(apply=True)["count"] == 2
         release = threading.Timer(0.5, fcntl.flock, (lock, fcntl.LOCK_UN))
         release.start()
-        first = storage.poll_reclaim()  # the last snapshot goes away while this poll runs
+        first = storage.poll_reclaim()
         release.join()
     assert (first or _wait(storage.poll_reclaim))["removed"] == 2
+
+
+@pytest.mark.parametrize("pool", ["pi", "removed-pool"])
+def test_a_removal_whose_process_died_does_not_run_forever(owned, pool):
+    """A running row holds the scratch lease, so it must end without a marker from the cluster."""
+    def running(hours):
+        with storage._db() as con:
+            con.execute("INSERT OR REPLACE INTO reclaims(id,started_at,status,count,bytes,pool) VALUES('lost',?,'running',1,1,?)",
+                        (time.time() - hours * 3600, pool))
+        storage.poll_reclaim()
+        return storage.busy()
+    assert running(hours=4)
+    assert not running(hours=6)
 
 
 def test_zero_grace_reclaims_fresh_snapshots_without_waiting_for_the_filesystem_clock(owned):
@@ -188,7 +201,7 @@ def test_zero_grace_preserves_a_snapshot_reused_while_reclaim_waits_for_staging(
     with (cache / "locks" / f"{SHA[1]}.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         assert storage.reclaim(apply=True)["count"] == 3
-        os.utime(cache / SHA[1])  # Staging refreshes a reused snapshot under this lock.
+        os.utime(cache / SHA[1])
     assert _wait(storage.poll_reclaim)["removed"] == 2
     assert (cache / SHA[1]).is_dir()
 
@@ -211,10 +224,25 @@ def test_managed_reclaim_requires_matching_source_markers(owned, hours):
     assert (cache / SHA[3]).is_dir()
 
 
+def test_a_scan_that_ends_during_the_poll_is_not_a_failed_scan(owned, monkeypatch, tmp_path):
+    scan = storage.start_scan()["running"]["id"]
+    index = next(owned["remote"].rglob("scan.id")).parent
+    result, held = index / f"scan-{scan}.json.gz", tmp_path / "held"
+    _wait(result.exists)
+    _wait(lambda: not Path(f"/proc/{(index / 'scan.pid').read_text().strip()}").exists())
+    result.rename(held)
+    shim = tmp_path / "bin" / "cat"
+    shim.parent.mkdir()
+    shim.write_text(f"#!/bin/sh\ntest -f {held} && mv {held} {result}\nexec {shutil.which('cat')} \"$@\"\n")
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shim.parent}:{os.environ['PATH']}")
+    assert storage.poll_scan()["status"] == "finished"
+
+
 def test_signal_warns_under_headroom(owned, monkeypatch):
     cfg = {**owned["cfg"], "headroom_bytes": 1 << 60}
     monkeypatch.setattr(storage, "_config", lambda: ({"ssh_host": "unity", "remote_root": str(owned["remote"])}, cfg))
-    storage.read_quota()
+    storage.read_quotas()
     assert "under the headroom" in storage.signal()["warning"]
 
 
@@ -276,3 +304,29 @@ def test_reclaim_tool_counts_protected_snapshots_without_listing_them(owned, mon
     assert "kept_for_unfinished_campaigns" not in plan
     assert plan["snapshots"] == SHA[1:3] and not plan["applied"]
     assert storage.reclaim()["kept_for_unfinished_campaigns"] == sorted(pinned)
+
+
+def test_a_failing_quota_reading_does_not_stop_the_scheduled_scan(owned):
+    owned["cfg"]["quota_path"] = str(owned["one"] / "missing")
+    with pytest.raises(RuntimeError):
+        storage.tick()
+    assert _wait(storage.poll_scan)["status"] == "finished"
+
+
+def test_a_fault_in_one_step_does_not_end_the_storage_index_thread(tmp_data_dir, monkeypatch):
+    again = threading.Event()
+    steps = []
+
+    def tick():
+        steps.append(1)
+        if len(steps) == 1:
+            raise OSError("cluster is away")
+        again.set()
+
+    monkeypatch.setattr(storage, "tick", tick)
+    monkeypatch.setattr(storage, "TICK_S", 0.01)
+    storage.start()
+    try:
+        assert again.wait(5)
+    finally:
+        storage.stop()

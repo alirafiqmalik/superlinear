@@ -8,11 +8,13 @@
 (* can lose or that cleanup removed, and every campaign keeps a readable   *)
 (* source: its legacy archive, or a committed bundle whose objects exist.  *)
 (*                                                                         *)
-(* One local lock (campaigns.lock) serializes import/publish/accept, the   *)
-(* reader, cleanup, and retirement.  A crash releases the lock and loses   *)
-(* process memory and unsynced file bytes.  Durable state: files, bundle,  *)
-(* legacy, terminal.  History (never reset, never read by actions'         *)
-(* guards): readFailed, served, unlinked.                                  *)
+(* One local lock (campaigns.lock) serializes import/publish/accept,       *)
+(* cleanup, and retirement.  The reader is a Stager: it works without the  *)
+(* lock and holds a staging claim (rdC), which only an open campaign can   *)
+(* get and which retirement respects.  A crash releases the lock and the   *)
+(* claim, and loses process memory and unsynced file bytes.  Durable       *)
+(* state: files, bundle, legacy, terminal.  History (never reset, never    *)
+(* read by actions' guards): readFailed, served, unlinked.                 *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -34,10 +36,10 @@ VARIABLES
     bundle,      \* journal (SQLite): campaign -> committed bundle reference
     legacy,      \* campaign -> "present" | "retired"
     terminal,    \* journal: campaign -> terminal state recorded
-    lock,        \* campaigns.lock: "free" | "pub" | "read" | "clean" | "retire"
+    lock,        \* campaigns.lock: "free" | "pub" | "clean" | "retire"
     pubC,        \* campaign under publication, or None
     pending,     \* objects the publisher still has to write
-    rdC,         \* campaign the reader materializes, or None
+    rdC,         \* campaign that holds the staging claim of the reader, or None
     rdTodo,      \* sources the reader still has to copy into its scratch archive
     clPc,        \* cleanup: "idle" | "locked" | "scanned" | "selected"
     doomed,      \* objects cleanup chose to unlink
@@ -102,15 +104,15 @@ Finish(c) ==
     /\ terminal' = [terminal EXCEPT ![c] = TRUE]
     /\ UNCHANGED <<files, bundle, legacy, cached, memory, budget, history>>
 
-(* Materializing reader: under the lock, copy the committed bundle's      *)
-(* canonical objects (or the legacy archive when no bundle is committed)  *)
-(* into a private scratch archive.  ReadOne opens one source.             *)
+(* Materializing reader: claim an open campaign, then copy the committed  *)
+(* bundle's canonical objects (or the legacy archive when no bundle is    *)
+(* committed) into a private scratch archive.  ReadOne opens one source.  *)
+(* A cancel can finish the campaign while the reader still works.         *)
 ReadBegin(c) ==
-    /\ lock = "free" /\ rdC = None /\ reads < MaxReads
-    /\ lock' = "read"
+    /\ rdC = None /\ ~terminal[c] /\ reads < MaxReads
     /\ rdC' = c /\ rdTodo' = IF bundle[c] THEN Need[c] ELSE {LegacySrc}
     /\ reads' = reads + 1
-    /\ UNCHANGED <<durable, cached, pubC, pending, clPc, doomed, rtC, rtPc, pubs, crashes, cleans, history>>
+    /\ UNCHANGED <<durable, cached, lock, pubC, pending, clPc, doomed, rtC, rtPc, pubs, crashes, cleans, history>>
 
 Opens(x) == IF x = LegacySrc THEN legacy[rdC] = "present" ELSE x \in Visible
 
@@ -123,9 +125,8 @@ ReadOne(x) ==
 ReadEnd ==
     /\ rdC # None /\ rdTodo = {}
     /\ served' = IF bundle[rdC] /\ ~readFailed THEN served \cup {rdC} ELSE served
-    /\ lock' = "free"
     /\ rdC' = None
-    /\ UNCHANGED <<durable, cached, pubC, pending, rdTodo, clPc, doomed, rtC, rtPc, budget, readFailed, unlinked>>
+    /\ UNCHANGED <<durable, cached, lock, pubC, pending, rdTodo, clPc, doomed, rtC, rtPc, budget, readFailed, unlinked>>
 
 (* Orphan cleanup: take the lock, select reachability from committed      *)
 (* bundles, then unlink what nothing references.                          *)
@@ -150,9 +151,10 @@ CleanEnd ==
     /\ lock' = "free" /\ clPc' = "idle"
     /\ UNCHANGED <<durable, cached, pubC, pending, rdC, rdTodo, doomed, rtC, rtPc, budget, history>>
 
-(* Legacy retirement: under the lock, re-read the journal and freshly     *)
-(* verify the bundle's objects; only then unlink the legacy archive.      *)
-RetireReady(c) == terminal[c] /\ bundle[c] /\ Need[c] \subseteq files
+(* Legacy retirement: under the lock, re-read the journal and the staging *)
+(* claims and freshly verify the bundle's objects; only then unlink the   *)
+(* legacy archive.                                                        *)
+RetireReady(c) == terminal[c] /\ rdC # c /\ bundle[c] /\ Need[c] \subseteq files
 
 RetireBegin(c) ==
     /\ lock = "free" /\ rtC = None /\ legacy[c] = "present"
@@ -203,7 +205,7 @@ TypeOK ==
     /\ files \subseteq Objects /\ cached \subseteq Objects /\ pending \subseteq Objects
     /\ bundle \in [Campaigns -> BOOLEAN] /\ terminal \in [Campaigns -> BOOLEAN]
     /\ legacy \in [Campaigns -> {"present", "retired"}]
-    /\ lock \in {"free", "pub", "read", "clean", "retire"}
+    /\ lock \in {"free", "pub", "clean", "retire"}
     /\ clPc \in {"idle", "locked", "scanned", "selected"} /\ rtPc \in {"idle", "locked", "verified"}
 
 (* A durable bundle reference protects the durable bytes it names.        *)

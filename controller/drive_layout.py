@@ -324,7 +324,6 @@ def _archive(remote, root_id, project_id, campaign_id, task_id, attempt, local, 
     original = (project_id, "campaigns", *attempt_path)
     layout = ("results", *attempt_path) if drive.controller_layout else original
     pinned = any("drive_id" in item or "drive_manifest_id" in item for item in manifest)
-    # Relocating an attempt preserves its immutable manifest and journal path strings.
     old_prefix = "/".join(("unity_experiments", *original))
     relocated = pinned and any(item.get("drive_path") == "/".join((old_prefix, *path))
                                for path, item in paths.items())
@@ -348,8 +347,6 @@ def _archive(remote, root_id, project_id, campaign_id, task_id, attempt, local, 
         if path in files:
             entry = files[path]
             _receipt(item, {"drive_id": entry["ID"], "verified": True}, required=not writable)
-            # Selective reads verify the exact manifest and inventory. A missing hash on a
-            # sibling must never trigger a second payload download.
             _check_file(drive, folders[path[:-1]], entry, item["sha256"], item["size_bytes"],
                         metadata_only=selected is not None)
         elif archive is not None or "drive_id" in item or item.get("verified"):

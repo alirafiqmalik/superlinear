@@ -247,7 +247,6 @@ def open_origin():
     return stream
 
 def evict(digest, size):
-    # The caller holds another verified copy. A file that no longer matches its stamp stays for review.
     try:
         os.stat(digest, dir_fd=cache, follow_symlinks=False)
     except FileNotFoundError:
@@ -403,7 +402,7 @@ def _save_verification(directory, digest, output):
                 receipt.write_bytes(line[len(prefix):].encode())
                 receipt.replace(directory / digest)
         except OSError:
-            pass  # An unavailable local cache only costs a full check next time.
+            pass
         return
 
 
@@ -569,7 +568,6 @@ def container_argv(argv, environment, assets, root, source, output, runtime, ima
         if set(":,\n\r") & set(mount):
             raise RuntimeError("managed container bind paths contain an unsupported character")
         command.extend(["--bind", f"{mount}:{mount}:{mode}"])
-    # A squashfs asset is one pinned file that the task reads as a directory, so no job extracts it.
     for asset in assets:
         if asset.get("format") == "squashfs":
             command.extend(["--bind", f"{path(root, asset)}:{_MOUNT}{asset['name']}:image-src=/"])

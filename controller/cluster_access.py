@@ -18,27 +18,16 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import BinaryIO, Protocol, Sequence
+from typing import Sequence
 
-#: Every unattended ssh: never prompt, bound the connect, notice a dead link.
 SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3")
-#: The panel's SSH test is a 15 second echo; it has never set keep-alive.
 _CONNECT_OPTIONS = SSH_OPTIONS[:4]
-#: How long the panel's SSH test may run.
 PROBE_WAIT_S = 15
-#: Base timeout for rsync. Known sizes get an additional second per MiB.
 TRANSFER_WAIT_S = 300
 
 
 def transfer_timeout(size_bytes):
     return min(7 * 86400, TRANSFER_WAIT_S + (size_bytes + 1048575) // 1048576)
-
-
-class Transport(Protocol):
-    """What the Slurm protocol and the Cluster session need from the cluster."""
-    def run(self, command: str, *, timeout: float, input: str | BinaryIO | None = None) -> subprocess.CompletedProcess: ...
-    def run_script(self, script: str, *, timeout: int) -> subprocess.CompletedProcess: ...
-    def transfer(self, local, remote: str, *, pull: bool = False, include: Sequence[str] = (), timeout: int = TRANSFER_WAIT_S) -> subprocess.CompletedProcess: ...
 
 
 _tracking = threading.local()
@@ -192,7 +181,7 @@ def clean_ssh_identity(value) -> str:
 
 
 def ssh_command(host: str, identity: str = "") -> str:
-    """The same command a person would type, for the panel to show."""
+    """The command that a person would type for the same access."""
     return " ".join(ssh_argv(host, identity))
 
 
@@ -239,8 +228,8 @@ def identity_status(host: str, identity: str = "") -> dict:
         "needs_passphrase": False, "agent": False,
     }
     try:
-        listed = subprocess.run(["ssh-add", "-l"], capture_output=True, text=True, env=env)
-    except OSError:
+        listed = subprocess.run(["ssh-add", "-l"], capture_output=True, text=True, env=env, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
         empty["needs_passphrase"] = exists
         return empty
     agent = listed.returncode in (0, 1)
@@ -253,10 +242,10 @@ def identity_status(host: str, identity: str = "") -> dict:
     unlocked = False
     if exists and loaded:
         try:
-            shown = subprocess.run(["ssh-keygen", "-l", "-f", path], capture_output=True, text=True)
+            shown = subprocess.run(["ssh-keygen", "-l", "-f", path], capture_output=True, text=True, timeout=5)
             key_fp = _first_fp(shown.stdout or "")
             unlocked = bool(key_fp) and key_fp in loaded
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             unlocked = False
     return {
         "key_path": path,
@@ -291,7 +280,6 @@ def _ensure_agent(env: dict[str, str] | None = None) -> bool:
     # ssh-add returns 1 when the agent is healthy but contains no keys.
     if listed is not None and listed.returncode in (0, 1):
         return True
-    # An explicit IdentityAgent cannot be replaced with a private process.
     if env.get("SSH_AUTH_SOCK") and env is not os.environ:
         return False
     try:
@@ -530,7 +518,7 @@ class LocalShell:
 
 
 def check_access(host: str, identity: str = "") -> dict:
-    """One `echo` on the alias, so the panel can test the saved access."""
+    """One `echo` on the alias, to test the saved access."""
     dest = clean_ssh_host(host)
     ident = clean_ssh_identity(identity)
     argv = [

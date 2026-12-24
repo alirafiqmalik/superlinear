@@ -28,7 +28,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 MANIFESTS = (".claude-plugin/plugin.json", ".codex-plugin/plugin.json")
 
-#: paths whose change cannot affect what a user runs
 _IGNORED_DIRS = ("tests/", ".github/")
 _IGNORED_FILES = {"scripts/release-check"}
 
@@ -45,7 +44,7 @@ def _version_at(ref: str, manifest: str) -> str | None:
     try:
         raw = _git("show", f"{ref}:{manifest}")
     except RuntimeError:
-        return None  # manifest absent at `ref`: new plugin, not stale
+        return None
     try:
         return json.loads(raw).get("version")
     except ValueError:

@@ -4,9 +4,9 @@
 Runs ON THE CLUSTER, invoked by collector.sh with recorded command output on
 files. Self-contained: stdlib only, NO import of the plugin's lib package (it is
 not shipped to the cluster). Every function is a pure transform so the logic is
-tested against fixtures without cluster access (§12).
+tested against fixtures without cluster access.
 
-DEFERRED / BEST-EFFORT §6.3 FIELDS — the parser itself never fabricates
+DEFERRED / BEST-EFFORT FIELDS — the parser itself never fabricates
 values; some fields below are now best-effort enriched by collector.sh
 (present when the underlying command yields them, ``None``/absent
 otherwise) rather than unconditionally deferred:
@@ -50,23 +50,14 @@ from pathlib import Path
 
 _GPU_IN_GRES = re.compile(r"gpu:([a-z0-9_]+):(\d+)", re.I)
 _GPU_LINE = re.compile(r"^\s*([a-z0-9_]+)\s+(\d+)\s*/\s*(\d+)", re.I)
-# The deployed `unity-slurm-gpu-usage` prints ONE entry per line:
-#   " h100         [##################] 8/8          1         80        9.0     "
-# The `[####...]` progress bar is OPTIONAL — the `unknown` pseudo-row has no
-# bar and no alloc/total either (a bare pending count), which is exactly why
-# it (and the `any` aggregate row) never match this pattern and are skipped.
 _GPU_ENTRY = re.compile(
     r"^\s*([a-z0-9][a-z0-9_]*)\s+(?:\[[#\s]*\]\s+)?(\d+)\s*/\s*(\d+)\s+"
     r"(\d+)\s+(\d+(?:,\d+)*)\s+(\d+(?:\.\d+)?)\s*$", re.I | re.M)
 _VRAM = re.compile(r"(\d+)\s*GB", re.I)
 _CC = re.compile(r"cc\s*([0-9.]+)", re.I)
 _PSEUDO_TYPES = frozenset({"any", "unknown"})
-# Kept in step with lib/cluster_config.canonical_gpu_type by
-# tests/test_collector_parse.py. This copy exists because the collector runs on
-# the cluster with no access to the plugin's lib/.
 _GPU_SEPARATOR = re.compile(r"[ _-]+")
 _GPU_SUFFIXES = frozenset({"ti", "x"})
-_GPU_ALIASES: dict[str, str] = {}
 _TRES_GPU = re.compile(r"gres/gpu:([a-z0-9_]+)=(\d+)", re.I)
 _TRES_GPU_PLAIN = re.compile(r"gres/gpu=(\d+)", re.I)
 _TRES_CPU = re.compile(r"(?:^|,)cpu=(\d+)")
@@ -85,7 +76,7 @@ def canonical_gpu_type(value: str) -> str:
     for part in parts[1:]:
         joiner = "" if (part.isdigit() or part in _GPU_SUFFIXES) else "_"
         folded += joiner + part
-    return _GPU_ALIASES.get(folded, folded)
+    return folded
 
 
 def _cpu_fields(c: str) -> tuple[int, int]:
@@ -164,14 +155,14 @@ def parse_gpu_types(text: str) -> list[dict]:
     types, and are always skipped — `unknown` has no alloc/total column at
     all so it never matches in the first place, and `any` is dropped by
     name. A data row's vram/cc are bare numerics; a `0` there means the
-    wrapper had no real reading, never a fabricated 0 GB / 0.0 CC (§8), so it
+    wrapper had no real reading, never a fabricated 0 GB / 0.0 CC, so it
     is recorded as no value rather than folded into the merge set.
 
     A type listed on more than one row (or with more than one comma-joined
     vram value on the SAME row) is merged: counts SUM, while
     vram/compute-capability are kept only when every value agrees — a
     disagreement (or an honest no-value) yields no field at all rather than
-    an invented representative value (§8 honesty).
+    an invented representative value.
     """
     acc: dict[str, dict] = {}
 
@@ -244,7 +235,7 @@ def gpu_types_from_nodes(nodes_text: str) -> list[dict]:
     alloc/total are the very GresUsed/Gres readings already recorded per node
     — measured, never derived from a total.
 
-    Honesty guard (§8), mirroring ``parse_nodes``: a node whose ``gres_alloc``
+    Honesty guard, mirroring ``parse_nodes``: a node whose ``gres_alloc``
     is EMPTY (no real GresUsed reading) contributes to NEITHER alloc nor
     total, so the ratio stays a true measurement over the measured subset
     instead of counting unknown nodes as 0-allocated. Types no node measured
@@ -276,7 +267,7 @@ def parse_nodes(text: str) -> list[dict]:
     giving configured vs. currently-allocated GRES per node, analogous to how
     ``cpu`` already reports alloc/idle/other/total.
 
-    Honesty contract (§8): ``mem_free``/``gres_alloc`` are MEASURED values,
+    Honesty contract: ``mem_free``/``gres_alloc`` are MEASURED values,
     never derived from the totals. When collector.sh could not source a real
     reading (sinfo's FreeMem prints "N/A", or GresUsed is blank/unparseable),
     it emits that field EMPTY rather than falling back to the total. An empty
@@ -378,12 +369,6 @@ def _parse_tres(tres: str) -> tuple[str | None, dict]:
     return gpu_type, req
 
 
-# Canonical terminal-state set (the single source of truth reused by
-# collector.sh's seff enrichment and rollup.py's terminal-wins upsert — do
-# NOT fork a second, subtly-different list). A state whose FIRST token is in
-# this set is terminal, so uid-suffixed rows (`CANCELLED by <uid>`) that
-# predate state normalization are still classified correctly.
-# tests/test_collector_parse.py holds this set equal to the controller's two copies.
 TERMINAL_STATES = frozenset({
     "BOOT_FAIL", "DEADLINE", "REVOKED",
     "COMPLETED", "FAILED", "CANCELLED", "TIMEOUT",
@@ -414,21 +399,14 @@ def _normalize_state(state: str) -> str:
     return state
 
 
-#: Used when a job held a GPU but sacct did not record which kind. Explicit, so
-#: it can never be mistaken for a real model name or silently ranked against one.
 GPU_UNSPECIFIED = "gpu:unspecified"
 
 
 def derive_hardware(gpu_type, req) -> str:
     """The hardware class a job actually ran on.
 
-    Deliberately NOT the partition. `hardware` used to fall back to the
-    partition string when the GPU type was unknown, which mixed two
-    taxonomies in one column: `a100` (a device) sat beside `gpu-preempt`
-    and `gpu,gpu-preempt` (queues, which may themselves be a100s). Anything
-    ranking by hardware -- recommend-hardware, task_profile -- was then
-    comparing buckets that are not comparable. The partition is still worth
-    keeping, in its own column.
+    Never the partition: a queue such as `gpu-preempt` is not a device, and its
+    nodes can hold several. The partition has its own column.
     """
     if gpu_type:
         return canonical_gpu_type(gpu_type)
@@ -499,12 +477,10 @@ def parse_task_runs(text: str, provenance_dir: str | None = None) -> list[dict]:
         if not line.strip():
             continue
         f = line.split("\t" if "\t" in line else "|")
-        if len(f) == 11:  # Old collector dumps omitted Timelimit and the pad.
+        if len(f) == 11:
             f.append("")
         if len(f) < 12 or not f[0] or not f[0][0].isdigit():
             continue
-        # 12 fields, or 13 with a trailing empty pad, is the pre-User format.
-        # 13 nonempty fields, or 14 with a pad, includes User after JobID.
         if len(f) >= 14 or (len(f) == 13 and f[-1] != ""):
             (job_id, user, account, part, state, submit, start, end,
              elapsed, tres, exit_code, max_rss, timelimit) = f[:13]
@@ -566,7 +542,6 @@ def parse_task_runs(text: str, provenance_dir: str | None = None) -> list[dict]:
         if used["max_rss_mb"] is not None:
             rss.append(used["max_rss_mb"])
         used["max_rss_mb"] = max(rss) if rss else None
-        # Allocation TotalCPU already aggregates its steps. Never add both.
         if used["total_cpu_s"] is None:
             cpu = [step["total_cpu_s"] for step in measured_steps
                    if step["total_cpu_s"] is not None and not step["job_id"].endswith(".extern")]
@@ -581,12 +556,6 @@ def build_resource_state(ts, partitions_text, pending_text, gpu_text, nodes_text
     partitions = parse_partitions(partitions_text)
     nodes = parse_nodes(nodes_text)
 
-    # Per-partition node-state tally and GPU totals, derived from the
-    # per-node records (this is the aggregation the rollup's util_mean /
-    # free_ratio needs — computed here, not in cluster-side bash). A node
-    # with unknown gpus_idle (honesty guard: no real GresUsed reading)
-    # simply doesn't contribute to gpus_alloc_by_part rather than being
-    # counted as 0 alloc — best-effort, never fabricated.
     node_states: dict[str, dict[str, int]] = {}
     gpus_total_by_part: dict[str, int] = {}
     gpus_alloc_by_part: dict[str, int] = {}
@@ -610,13 +579,6 @@ def build_resource_state(ts, partitions_text, pending_text, gpu_text, nodes_text
                      "gpus_total": gpus_total_by_part.get(name, 0),
                      "gpus_alloc": gpus_alloc_by_part.get(name, 0),
                      **base})
-    # gpu_type records: prefer the authoritative wrapper (it also carries
-    # pending/vram/compute-capability), but fall back to the measured
-    # per-node GRES already in `nodes` when the wrapper yields nothing —
-    # otherwise a silent wrapper leaves the whole gpu_type series empty and
-    # the usage readers answer no_data forever, which is
-    # exactly what the deployed collector produced. Neither branch invents a
-    # reading: with no source at all, no gpu_type record is emitted.
     gpu_recs = parse_gpu_types(gpu_text) or gpu_types_from_nodes(nodes_text)
     for g in gpu_recs:
         recs.append({"ts": ts, **g})
@@ -637,7 +599,6 @@ def main() -> int:
     ap.add_argument("--ts", required=True)
     ap.add_argument("--partitions", default="")
     ap.add_argument("--nodes", default="")
-    ap.add_argument("--gres", default="")  # reserved; gres also read from partitions
     ap.add_argument("--pending", default="")
     ap.add_argument("--gpu", default="")
     ap.add_argument("--sacct", default="")

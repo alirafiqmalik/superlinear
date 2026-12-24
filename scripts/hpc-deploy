@@ -1,12 +1,4 @@
 #!/usr/bin/env bash
-# Deploy this checkout to a user service: rsync a release, point `current` at it, restart, wait for health.
-#
-#   scripts/hpc-deploy SERVICE [--releases DIR] [--port PORT]
-#
-# The service's WorkingDirectory is <releases>/current, set by one drop-in
-# (release.conf). Each deploy is a new folder, so the previous release stays
-# for a rollback: point `current` back and restart. The data directory
-# (UNITY_HPC_DATA in the unit) is never touched.
 set -euo pipefail
 
 SERVICE="${1:-}"
@@ -37,7 +29,7 @@ mv -T "$RELEASES/current.new" "$RELEASES/current"
 
 DROPINS="$HOME/.config/systemd/user/$SERVICE.service.d"
 mkdir -p "$DROPINS"
-printf '[Service]\nWorkingDirectory=%s\n' "$RELEASES/current" > "$DROPINS/release.conf"
+printf '[Service]\nWorkingDirectory=%s\nKillMode=mixed\nTimeoutStopSec=220\n' "$RELEASES/current" > "$DROPINS/release.conf"
 for other in "$DROPINS"/*.conf; do
   [[ "$other" == "$DROPINS/release.conf" ]] && continue
   if grep -q '^WorkingDirectory=' "$other"; then

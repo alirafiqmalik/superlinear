@@ -25,14 +25,15 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 from controller import storage_index, telemetry
-from controller.http import DEFAULT_HOST, DEFAULT_PORT, Request, handle
+from controller.http import DEFAULT_HOST, DEFAULT_PORT, handle, parse_raw
 from lib import paths
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
+STOP_SECONDS = 220  # longer than campaigns.PASS_END_SECONDS
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
@@ -45,15 +46,9 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(length)
 
     def _dispatch(self, method: str) -> None:
-        req = Request(
-            method=method,
-            path=self.path.split("?", 1)[0],
-            query=parse_qs(self.path.split("?", 1)[1] if "?" in self.path else ""),
-            body=self._read_body() if method in ("POST", "PATCH", "PUT", "DELETE") else b"",
-            headers={key.lower(): value for key, value in self.headers.items()},
-            client=self.client_address[0],
-        )
-        resp = handle(req)
+        body = self._read_body() if method in ("POST", "PATCH", "PUT", "DELETE") else b""
+        headers = {key.lower(): value for key, value in self.headers.items()}
+        resp = handle(parse_raw(method, self.path, body, headers, self.client_address[0]))
         with contextlib.ExitStack() as stack:
             source = stack.enter_context(resp.file_path.open("rb")) if resp.file_path else None
             if resp.file_stream is not None:
@@ -83,7 +78,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         self._dispatch("DELETE")
-
 
 
 def _pid_alive(pid: int) -> bool:
@@ -124,8 +118,7 @@ def _clear_runtime() -> None:
         pass
 
 
-def _health_ok(host: str = "127.0.0.1", port: int = DEFAULT_PORT) -> bool:
-    del host  # health is always the loopback API, even when bind is 0.0.0.0
+def _health_ok(port: int = DEFAULT_PORT) -> bool:
     url = f"http://127.0.0.1:{port}/api/v1/health"
     try:
         with urllib.request.urlopen(url, timeout=0.4) as resp:
@@ -137,11 +130,10 @@ def _health_ok(host: str = "127.0.0.1", port: int = DEFAULT_PORT) -> bool:
     return body.get("ok") is True and body.get("service") == "unity-hpc-controller"
 
 
-def _wait_healthy(host: str = "127.0.0.1", port: int = DEFAULT_PORT,
-                  timeout: float = 5.0) -> bool:
+def _wait_healthy(port: int = DEFAULT_PORT, timeout: float = 5.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if _health_ok(host=host, port=port):
+        if _health_ok(port=port):
             return True
         time.sleep(0.1)
     return False
@@ -270,10 +262,11 @@ def _stop() -> int:
         print("controller is not running")
         return 0
     os.kill(pid, signal.SIGTERM)
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if not _pid_alive(pid):
-            break
+    deadline = time.monotonic() + STOP_SECONDS
+    while _pid_alive(pid):
+        if time.monotonic() > deadline:
+            print(f"pid {pid} did not stop in {STOP_SECONDS} s")
+            return 1
         time.sleep(0.05)
     _clear_runtime()
     print(f"stopped pid {pid}")
@@ -344,6 +337,8 @@ CPUSchedulingPolicy=other
 Nice=0
 Restart=on-failure
 RestartSec=5
+KillMode=mixed
+TimeoutStopSec={STOP_SECONDS}
 
 [Install]
 WantedBy=default.target
@@ -432,7 +427,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             _clear_runtime()
             return 1
-        if not _wait_healthy(host=host, port=port):
+        if not _wait_healthy(port=port):
             print(
                 f"controller started (pid {proc.pid}) but is not healthy yet; "
                 f"see {paths.controller_log()}",
@@ -456,9 +451,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         raise
 
+    stopping = []
+    signal.signal(signal.SIGTERM, lambda *_: stopping.append(True))
     _write_runtime(os.getpid(), host, port)
-    # The schedule sleeps in this process until a run is due. It does nothing
-    # until an operator switches it on. ADR 0004.
     telemetry.start_scheduler()
     campaigns.start()
     storage_index.start()
@@ -466,6 +461,11 @@ def main(argv: list[str] | None = None) -> int:
     _print_urls(host, port, ts_url=ts_url, pid=os.getpid())
     print("  Ctrl-C to stop.")
 
+    def end_after_sigterm():
+        if stopping:
+            raise KeyboardInterrupt
+
+    srv.service_actions = end_after_sigterm
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

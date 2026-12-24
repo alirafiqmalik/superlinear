@@ -101,3 +101,17 @@ def test_mismatched_manifest_versions_name_each_manifest(release_repo):
     assert "manifest versions differ" in result.stderr
     for manifest in MANIFESTS:
         assert manifest in result.stderr
+
+
+def test_manifests_absent_at_the_base_make_a_new_plugin_not_a_stale_one(release_repo):
+    _git(release_repo, "rm", "-rq", *MANIFESTS)
+    _commit(release_repo)
+    for manifest in MANIFESTS:
+        (release_repo / manifest).parent.mkdir(exist_ok=True)
+        _version(release_repo, manifest, "0.13.0")
+    _commit(release_repo)
+
+    result = _check(release_repo)
+
+    assert result.returncode == 0, result.stderr
+    assert "new version" in result.stdout

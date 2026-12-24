@@ -48,12 +48,10 @@ CREATE TABLE IF NOT EXISTS day_index(
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 """
 
-# Covers completed_runs, so a placement never scans task_run.
 HISTORY_INDEX = ("CREATE INDEX IF NOT EXISTS task_run_history"
                  " ON task_run(partition, hardware, day_utc, wait_s, elapsed_s, max_rss_mb) WHERE state='COMPLETED'")
 
 
-# The dated tables and the column that holds each row's UTC day.
 DATED_TABLES = {
     "hourly_resource": "hour_utc",
     "daily_resource": "day_utc",
@@ -75,7 +73,7 @@ def ensure(conn) -> None:
         conn.execute("ALTER TABLE task_run ADD COLUMN partition TEXT")
     if "campaign" not in have:
         conn.execute("ALTER TABLE task_run ADD COLUMN campaign TEXT")
-    conn.execute(HISTORY_INDEX)  # after the columns it names exist
+    conn.execute(HISTORY_INDEX)
 
 
 def pctl(values: list[float], q: float) -> float | None:
@@ -187,7 +185,6 @@ def prune_days(con, days: list[str], orphan_ids=()) -> None:
         batch = days[batch_start:batch_start + 500]
         marks = ",".join("?" * len(batch))
         if accounting:
-            # Before task_run: the selection needs that day's task rows.
             con.execute(f"DELETE FROM task_accounting WHERE {_accounting_of_days(len(batch))}", batch)
         for table, column in DATED_TABLES.items():
             con.execute(
@@ -214,8 +211,6 @@ def is_fully_summarised(day: str) -> bool:
         finally:
             con.close()
     except sqlite3.Error:
-        # Missing table, corrupt/truncated DB, or any open failure: this helper
-        # gates deletion, so fail safe to "not summarised" rather than raise.
         return False
     return bool(row and row[0])
 

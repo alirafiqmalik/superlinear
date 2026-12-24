@@ -6,7 +6,11 @@ import os
 import signal
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
+
+import pytest
 
 from controller import serve
 from lib import paths
@@ -163,6 +167,7 @@ def test_stop_ends_a_background_controller(tmp_data_dir):
         [sys.executable, "-c", "import time; time.sleep(30)"],
         start_new_session=True,
     )
+    threading.Thread(target=proc.wait, daemon=True).start()
     paths.controller_dir().mkdir(parents=True, exist_ok=True)
     paths.controller_runtime().write_text(json.dumps({
         "pid": proc.pid, "port": 8300, "host": "127.0.0.1",
@@ -176,6 +181,61 @@ def test_stop_ends_a_background_controller(tmp_data_dir):
         if proc.poll() is None:
             os.kill(proc.pid, signal.SIGKILL)
             proc.wait(timeout=2)
+
+
+def test_stop_reports_a_controller_that_does_not_end(tmp_data_dir, monkeypatch, capsys):
+    paths.controller_dir().mkdir(parents=True, exist_ok=True)
+    paths.controller_runtime().write_text(json.dumps({"pid": 4242, "port": 8300, "host": "127.0.0.1"}))
+    monkeypatch.setattr(serve, "STOP_SECONDS", 0.2)
+    monkeypatch.setattr(serve, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(serve.os, "kill", lambda pid, sig: None)
+    assert serve.main(["--stop"]) == 1
+    assert "did not stop" in capsys.readouterr().out
+    assert paths.controller_runtime().exists()
+
+
+@pytest.mark.parametrize("moment", ["serving", "threads started", "thread not started"])
+def test_sigterm_ends_the_worker_pass_before_the_process(tmp_data_dir, tmp_path, moment):
+    """A service restart during a submission must not lose the reply of sbatch, also after a second SIGTERM."""
+    done = tmp_path / "pass-ended"
+    program = f"""
+import os, signal, socket, sys, threading, time
+from pathlib import Path
+from controller import campaigns, serve
+class Slow:
+    def __init__(self): self.stop = threading.Event()
+    def run(self):
+        print("in a pass", flush=True)
+        time.sleep(1.5)
+        Path({str(done)!r}).write_text("ended")
+campaigns.Worker = Slow
+if {moment!r} == "threads started":
+    serve._print_urls = lambda *args, **kwargs: os.kill(os.getpid(), signal.SIGTERM)
+elif {moment!r} == "thread not started":
+    class Thread(threading.Thread):
+        def start(self):
+            if self._target.__name__ == "run":
+                os.kill(os.getpid(), signal.SIGTERM)
+            super().start()
+    campaigns.threading.Thread = Thread
+with socket.socket() as free:
+    free.bind(("127.0.0.1", 0))
+    port = free.getsockname()[1]
+sys.exit(serve.main(["--fg", "--port", str(port)]))
+"""
+    proc = subprocess.Popen([sys.executable, "-u", "-c", program], stdout=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        for line in proc.stdout:
+            if "Ctrl-C" in line:
+                proc.send_signal(signal.SIGTERM)
+                break
+        time.sleep(0.3)
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=20) == 0
+        assert done.read_text() == "ended" and not paths.controller_runtime().exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
 
 
 def test_status_when_not_running(tmp_data_dir, capsys):

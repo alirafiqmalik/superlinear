@@ -10,9 +10,9 @@ from controller import campaign_store, hardware_class, unity_usage_email, usage
 from controller.http import handle, parse_raw
 
 
-def _attempt(project, campaign, attempt, job_id, now, gpu_count=1):
+def _attempt(project, campaign, attempt, job_id, now, gpu_count=1, gpu=None):
     task = {"argv": ["train", "--batch-size", "8"], "model_class": "fixture-gpu",
-            "resources": {"gpu_count": gpu_count, "expected_gpu_memory_mb": 49152,
+            "resources": {"gpu_count": gpu_count, **(gpu or {"expected_gpu_memory_mb": 49152}),
                           "memory_mb": 32768, "walltime_seconds": 28800}}
     spec = {"bundle": {"path": project}, "bundle_manifest": {"sha256": "digest"},
             "backend": {"ssh_host": "unity", "account": "example"}}
@@ -95,6 +95,30 @@ def test_multi_gpu_high_water_can_exceed_100_without_becoming_a_percentage(tmp_d
     job, = usage.report(project)["jobs"]
     assert job["step_gpu_compute_high_water"] == 375
     assert job["metrics"]["single_gpu_vram_step_peak_mib"] is None
+
+
+@pytest.mark.parametrize("attested, used_pct", [(True, 50.0), (False, None)])
+def test_usage_of_a_task_with_gpu_options_takes_the_vram_size_from_the_attested_gpu(
+        tmp_data_dir, monkeypatch, attested, used_pct):
+    now = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    project = "/projects/options"
+    _attempt(project, "options", 1, "100", now, gpu={"gpu_options": [
+        {"gpu_type": "a40", "expected_gpu_name": "NVIDIA A40", "expected_gpu_memory_mb": 46068, "feature": "a40"},
+        {"gpu_type": "a100", "expected_gpu_name": "NVIDIA A100", "expected_gpu_memory_mb": 81920, "feature": "a100"}]})
+    if attested:
+        base = campaign_store.root("options") / "results" / "train"
+        evidence = base / hardware_class.hardware_evidence(1)
+        evidence.parent.mkdir(parents=True)
+        evidence.write_text(json.dumps({"verified": True, "job_id": "100",
+                                        "gpus": [{"uuid": "GPU-example", "memory_mb": 81920}]}))
+        (base / hardware_class.gpu_samples(1)).write_text(
+            "timestamp, index, uuid, utilization.gpu [%], memory.used [MiB], power.draw [W]\n")
+    step = _accounting("100", now, ".batch", **{"TRESUsageInMax%1024": "gres/gpumem=40960M"})
+    monkeypatch.setattr(usage.SlurmAdapter, "command", lambda *_a, **_kw:
+                        CompletedProcess("", 0, _accounting("100", now) + "\n" + step, ""))
+    job, = usage.report(project)["jobs"]
+    vram = job["metrics"]["single_gpu_vram_step_peak_mib"]
+    assert (vram["used"], vram["used_pct"]) == (40960, used_pct)
 
 
 @pytest.mark.parametrize("html", [False, True])

@@ -10,9 +10,7 @@ bounded Slurm queries over Cluster access.
 from __future__ import annotations
 
 import json
-import os
 import re
-import uuid
 from datetime import datetime, timezone
 
 from lib import paths
@@ -49,7 +47,6 @@ def parse(text, account):
         if line in ("NODES", "PARTITIONS", "QOS", "ASSOCIATIONS", "ACCOUNT_LIMITS", "GROUPS", "FAIRSHARE"):
             section = line
             continue
-        # NODES and PARTITIONS lines are key=value words; the other sections are '|' rows.
         fields = dict(re.findall(r"(?:^|\s)([A-Za-z][A-Za-z0-9_]*)=([^\s]*)", line)) if section in ("NODES", "PARTITIONS") else {}
         row = line.split("|")
         if section == "NODES" and "NodeName" in fields:
@@ -76,7 +73,7 @@ def refresh(adapter):
     """Survey the cluster through the adapter, store the Catalog, and return it.
     A failed survey raises and leaves the stored Catalog as it was."""
     value = adapter.probe()
-    _save(value)
+    paths.write_json(path(), value)
     return value
 
 
@@ -122,17 +119,3 @@ class RefreshSchedule:
             return False
         self.due = now + REFRESH_SECONDS
         return True
-
-
-def _save(value):
-    """Atomic write: same bytes, mode, and temp-name pattern as campaigns._write_json."""
-    target = path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temp = target.with_name(target.name + "." + uuid.uuid4().hex + ".tmp")
-    try:
-        temp.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
-        temp.chmod(0o600)
-        os.replace(temp, target)
-    except BaseException:
-        temp.unlink(missing_ok=True)
-        raise

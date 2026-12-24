@@ -69,7 +69,7 @@ def retire_campaign(identity):
             return {"outcome": "already_absent", "bytes": 0}
         campaign = store.read(identity, include_files=True)
         reference = store.bundle_reference(identity)
-        if identity in store.staging_claims():  # the upload may still read the legacy archive
+        if identity in store.staging_claims():
             raise contract.Conflict("legacy files are in use by an upload in progress")
         if campaign["state"] not in lifecycle.CAMPAIGN_TERMINAL or not reference or not reference["legacy_archive_sha"]:
             raise contract.Conflict("legacy files require a terminal campaign and a verified import")
@@ -93,7 +93,6 @@ def retire_campaign(identity):
 
 
 def retire_preview(identity):
-    # A preview never opens a writable connection. The apply path rechecks all evidence.
     rows = store.storage_page(1, identity=identity)
     if not rows:
         raise FileNotFoundError(f"unknown campaign: {identity}")

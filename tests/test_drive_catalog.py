@@ -1,4 +1,6 @@
+import csv
 import hashlib
+import io
 import json
 import os
 import sys
@@ -8,6 +10,14 @@ import pytest
 from controller import drive_catalog as catalog
 from controller import drive_layout as layout
 from test_drive_layout import FakeDrive, ROOT
+
+
+def inventory_csv(rows):
+    stream = io.StringIO(newline="")
+    writer = csv.DictWriter(stream, catalog.COLUMNS)
+    writer.writeheader()
+    writer.writerows(sorted(rows, key=lambda row: (row["project_id"], row["source_path"], row["source_id"])))
+    return stream.getvalue().encode()
 
 
 def digest(data):
@@ -83,8 +93,8 @@ def test_distinct_sources_may_have_the_same_path_and_bytes(archive):
     drive, remote = archive
     row = receipt(drive)
     alias = dict(row, source_id="original-002", project_id="other")
-    data = catalog.inventory([alias, row])
-    assert catalog.inventory([row, alias]) == data
+    data = inventory_csv([alias, row])
+    assert inventory_csv([row, alias]) == data
     drive.write("_catalog/inventory.csv", data)
     loaded = catalog.parse_inventory(drive.read("_catalog/inventory.csv"))
     assert list(loaded.values()) == [row, alias]
@@ -106,7 +116,7 @@ def test_distinct_sources_may_have_the_same_path_and_bytes(archive):
 def test_reject_bad_receipts(archive, changes):
     row = receipt(archive[0])
     with pytest.raises(ValueError):
-        catalog.parse_inventory(catalog.inventory([dict(row, **changes)]))
+        catalog.parse_inventory(inventory_csv([dict(row, **changes)]))
 
 
 def test_repeated_source_or_conflicting_receipt(archive):
@@ -114,7 +124,7 @@ def test_repeated_source_or_conflicting_receipt(archive):
     for changes in ({}, {"source_id": "original-002", "sha256": digest(b"evil")},
                     {"source_id": "original-002", "drive_path": "other/assets/blob"}):
         with pytest.raises(ValueError):
-            catalog.parse_inventory(catalog.inventory([row, dict(row, **changes)]))
+            catalog.parse_inventory(inventory_csv([row, dict(row, **changes)]))
 
 
 @pytest.mark.parametrize("change", ["duplicate", "replacement", "shared", "shortcut"])
@@ -179,7 +189,7 @@ def test_moved_projects_initialization_and_historical_aliases(archive):
                     project_id=project, role=role)
     campaign = extra("example/campaigns/test/task/a1/files/result", "campaign-file", "example", "campaigns")
     unmapped = extra("_unmapped/legacy/pack.tar", "unknown-file", "_unmapped", "legacy")
-    snapshot = catalog.inventory([pack, alias, campaign, unmapped])
+    snapshot = inventory_csv([pack, alias, campaign, unmapped])
     drive.write("_catalog/inventory.csv", snapshot)
     remote.migrate()
     current = catalog.Catalog("fixture", ROOT)
@@ -200,7 +210,7 @@ def test_cli_verifies_inventory_and_lists_references(archive, tmp_data_dir, monk
     drive, remote = archive
     row = receipt(drive)
     alias = dict(row, project_id="other", source_id="original-002")
-    inventory = catalog.inventory([row, alias])
+    inventory = inventory_csv([row, alias])
     drive.write("_catalog/inventory.csv", inventory)
     monkeypatch.setattr(campaigns, "settings", lambda: {"managed_storage": {
         "drive": {"folder_id": ROOT, "rclone_remote": "fixture"}}})

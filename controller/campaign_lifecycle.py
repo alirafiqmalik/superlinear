@@ -25,9 +25,9 @@ CANCELLED = "cancelled"
 BLOCKED = "blocked"
 
 ACTIVE = frozenset({SUBMITTING, UNCERTAIN, ACCEPTED, RUNNING, FETCHING, CANCELLING})
+IN_SLURM = ACTIVE - {FETCHING}
 TERMINAL = frozenset({COMPLETED, FAILED, REJECTED, CANCELLED, BLOCKED})
 TASK_STATES = ACTIVE | TERMINAL | {WAITING}
-# Campaign states reuse task state names: accepted, running, cancelling, and these.
 CAMPAIGN_TERMINAL = frozenset({COMPLETED, FAILED, CANCELLED})
 CAMPAIGN_STATES = CAMPAIGN_TERMINAL | {ACCEPTED, RUNNING, CANCELLING}
 
@@ -35,17 +35,21 @@ SLURM_TERMINAL = frozenset({"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "NODE
                             "BOOT_FAIL", "OUT_OF_MEMORY", "DEADLINE", "REVOKED"})
 SLURM_RETRYABLE = frozenset({"NODE_FAIL", "PREEMPTED", "BOOT_FAIL"})
 SLURM_RUNNING = frozenset({"RUNNING", "COMPLETING"})
-POOL_CONTINUE = "75:0"  # EX_TEMPFAIL: a work pool task stopped in good order and work remains
+POOL_CONTINUE = "75:0"
 
-# Effects the worker performs for a Decision.
-CANCEL_JOB = "cancel_job"  # cancel the Slurm job, then record the step
-SALVAGE = "salvage"        # record the step, collect evidence best-effort, then record salvaged()
-RETRIEVE = "retrieve"      # record the step, retrieve outputs, then record delivered() or undelivered()
-HOLD = "hold"              # record the step if there is one; nothing more in this pass
-ADMIT = "admit"            # the task may be submitted if capacity allows
+CANCEL_JOB = "cancel_job"
+SALVAGE = "salvage"
+RETRIEVE = "retrieve"
+WITHDRAW = "withdraw"
+HOLD = "hold"
+ADMIT = "admit"
+
+WITHDRAWN = "withdrawn"
+WITHDRAW_SECONDS = 600
 
 INTERRUPTED = "interrupted submission; reconcile by unique job name before any retry"
 INCOMPLETE = "scheduler failed or required outputs missing"
+NEVER_STARTED = "the submission gave no job; the controller withdrew the attempt"
 DEPENDENCY_FAILED = "a required task did not complete"
 
 
@@ -79,16 +83,19 @@ def uncertain_receipt(error):
     return {"outcome": UNCERTAIN, "error": error}
 
 
-def submitted(receipt):
+def submitted(receipt, *, now, retry_backoff_seconds):
     """Only a numeric job id proves acceptance; only an explicit refusal proves rejection.
-    Receipt outcomes use the task state names."""
+    A waiting outcome proves that no job exists and that a later try can succeed.
+    An uncertain task becomes eligible for withdrawal. Receipt outcomes use the task state names."""
     outcome = receipt.get("outcome", UNCERTAIN)
     if outcome == ACCEPTED and str(receipt.get("job_id", "")).isdigit():
         state = ACCEPTED
     elif outcome == REJECTED:
         state = REJECTED
+    elif outcome == WAITING:
+        return Step(WAITING, {"job_id": None, "error": receipt["error"], "eligible_at": now + retry_backoff_seconds})
     else:
-        state = UNCERTAIN
+        return Step(UNCERTAIN, {"job_id": receipt.get("job_id"), "error": receipt.get("error"), "eligible_at": now + WITHDRAW_SECONDS})
     return Step(state, {"job_id": receipt.get("job_id"), "error": receipt.get("error")})
 
 
@@ -104,12 +111,14 @@ def observed(task, observation, *, cancelling, max_attempts, now, pool=False):
     task is the record from before this pass. pool marks a task of a work pool."""
     if not observation:
         if task["state"] == SUBMITTING:
-            return Decision(Step(UNCERTAIN, {"error": INTERRUPTED}), None)
-        return Decision(None, None)
+            return Decision(Step(UNCERTAIN, {"error": INTERRUPTED, "eligible_at": now + WITHDRAW_SECONDS}), None)
+        return Decision(None, WITHDRAW if task["state"] == UNCERTAIN and task["eligible_at"] <= now else None)
     carried = (task.get("observation") or {}).get("fetch_attempts", 0)
     observation = {**observation, "fetch_attempts": carried}
     state = observation["state"]
     job = {"job_id": observation["job_id"], "observation": observation}
+    if task["state"] == UNCERTAIN:
+        job["eligible_at"] = 0
     if cancelling and state not in SLURM_TERMINAL:
         return Decision(Step(CANCELLING, job), CANCEL_JOB)
     if state not in SLURM_TERMINAL:
@@ -122,6 +131,16 @@ def observed(task, observation, *, cancelling, max_attempts, now, pool=False):
     return Decision(fetching, RETRIEVE)
 
 
+def withdrawn(receipt, *, cancelling, now):
+    """The answer about an uncertain attempt that Slurm does not show. Only the withdrawal marker on Unity
+    proves that the attempt never does any work, so only then can the task start a new attempt."""
+    if receipt["outcome"] == WITHDRAWN:
+        return Step(CANCELLED if cancelling else WAITING, {"error": NEVER_STARTED, "eligible_at": now})
+    if receipt["outcome"] == ACCEPTED:
+        return Step(ACCEPTED, {"job_id": receipt["job_id"], "error": None, "eligible_at": 0})
+    return Step(UNCERTAIN, {"error": receipt["error"], "eligible_at": now + WITHDRAW_SECONDS})
+
+
 def salvaged(task, observation, *, cancelling, retry_backoff_seconds, now, failure_reason=None, pool=False):
     """After best-effort evidence collection: cancellation, idle failure, or a bounded retry."""
     if failure_reason and not cancelling:
@@ -129,7 +148,6 @@ def salvaged(task, observation, *, cancelling, retry_backoff_seconds, now, failu
     if _ends_in_cancellation(observation, cancelling):
         return Step(CANCELLED, {"observation": observation})
     if pool:
-        # Each attempt keeps the finished blocks, so a repeated stop is normal and needs no longer delay.
         return Step(WAITING, {"eligible_at": now + retry_backoff_seconds, "observation": observation,
                               "error": f"work pool task stopped: {observation['state']}; it continues in a new attempt"})
     return Step(WAITING, {"eligible_at": now + _retry_delay(retry_backoff_seconds, task["attempt"]),
@@ -200,10 +218,11 @@ def cancel_campaign(current):
 
 def attempt_outcome(task_state, observation):
     """An attempt records its task's state. The infrastructure failure that sent the task back
-    to waiting stays on the finished attempt, also when the task is then cancelled or blocked."""
+    to waiting stays on the finished attempt, also when the task is then cancelled or blocked.
+    A task that went back without a job withdrew its attempt."""
     scheduler_state = (observation or {}).get("state")
-    if task_state == WAITING and scheduler_state in SLURM_TERMINAL:
-        return scheduler_state
-    if task_state in (WAITING, CANCELLED, BLOCKED) and scheduler_state in SLURM_RETRYABLE:
+    if task_state == WAITING:
+        return scheduler_state if scheduler_state in SLURM_TERMINAL else CANCELLED
+    if task_state in (CANCELLED, BLOCKED) and scheduler_state in SLURM_RETRYABLE:
         return scheduler_state
     return task_state

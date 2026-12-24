@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cluster-intel"))
 import collector_parse as parser
 import rollup
-from lib import paths, queries
+from lib import paths
 
 
 def row(job="123", state="COMPLETED", cpu="00:04:00.500", rss="", usage=""):
@@ -63,6 +63,12 @@ def test_constraint_or_expression_survives_tab_separated_collection():
     assert record["constraints"] == "a100-80g|l40s"
 
 
+def accounting():
+    with sqlite3.connect(paths.summaries_db()) as connection:
+        (record,), = connection.execute("SELECT details_json FROM task_accounting WHERE job_id='123'")
+    return json.loads(record)
+
+
 def test_richer_accounting_survives_rollup_and_legacy_reobservations(tmp_data_dir):
     day = paths.telemetry_dir() / "2026-10-05"
     day.mkdir(parents=True)
@@ -70,7 +76,7 @@ def test_richer_accounting_survives_rollup_and_legacy_reobservations(tmp_data_di
     raw = day / "task_runs.jsonl"
     raw.write_text(json.dumps(record) + "\n")
     rollup.run()
-    found = queries.job_accounting_for_jobs(["123"])[0]
+    found = accounting()
     assert found["user"] == "alice"
     assert found["node_list"] == "gpu013"
     assert found["req"]["cpus"] == 2
@@ -81,6 +87,4 @@ def test_richer_accounting_survives_rollup_and_legacy_reobservations(tmp_data_di
     )[0]
     raw.write_text(json.dumps(legacy) + "\n")
     rollup.run()
-    assert queries.job_accounting_for_jobs(["123"])[0]["node_list"] == "gpu013"
-    with sqlite3.connect(paths.summaries_db()) as connection:
-        assert connection.execute("SELECT COUNT(*) FROM task_accounting").fetchone()[0] == 1
+    assert accounting()["node_list"] == "gpu013"

@@ -22,7 +22,6 @@ from controller.campaign_contract import CampaignError
 from controller.campaign_slurm import stage_fences
 
 BACKOFF_CAP_SECONDS = 600
-#: The public reasons of a staging backoff. The full detail stays in the campaign error.
 REASONS = ("scratch capacity", "upload timed out", "asset verification failed", "lease unavailable", "upload failed")
 
 
@@ -63,13 +62,13 @@ def _recover(slot, adapter):
             store.abandon_staging(identity)
     if not any(claim["slot"] == store.ABANDONED for claim in store.staging_claims().values()):
         return
-    with _owned("recovery") as owned:  # one check at a time, so nobody releases a later claim of the campaign
+    with _owned("recovery") as owned:
         for identity, claim in store.staging_claims().items() if owned else ():
             if claim["slot"] != store.ABANDONED:
                 continue
             try:
                 stopped = (adapter or campaigns.slurm_adapter(store.read(identity))).writers_stopped(claim["fences"])
-            except Exception as exc:  # it must not keep this Stager from its own uploads
+            except Exception as exc:
                 events.record("campaign-error", f"{identity}: staging claim: {exc}", ok=False, campaign_id=identity)
                 continue
             if stopped:
@@ -87,7 +86,6 @@ def _next(slot, live, now):
         try:
             managed_storage.refresh_lease(campaign["spec"]["backend"], live["managed_storage"], now, min(walltimes))
         except CampaignError as exc:
-            # A local check of the current lease. It needs no backoff, so a renewed lease works at once.
             campaigns._campaign_failed(identity, "stage", exc)
             continue
         if store.claim_staging(identity, slot, now, stage_fences(campaign)):
@@ -144,6 +142,6 @@ def run(stop, slot):
             events.record("campaign-error", f"staging: {exc}", ok=False)
             uploaded = None
         if uploaded:
-            campaigns.upload_wanted.set()  # another campaign can have waited for the same remote files
+            campaigns.upload_wanted.set()
         else:
             campaigns.upload_wanted.wait(seen, campaigns.settings()["poll_seconds"])

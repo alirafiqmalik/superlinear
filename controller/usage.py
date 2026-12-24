@@ -152,8 +152,8 @@ def _job(row, backend, jobs, steps, availability):
     vram_peak = _peak(_mib(tres.get("gres/gpumem"), default_unit="M") for tres in step_tres)
     gpu_peak = _peak(_number(tres.get("gres/gpuutil")) for tres in step_tres)
     gpu_count = resources["gpu_count"]
-    vram_capacity = resources["expected_gpu_memory_mb"] if gpu_count else None
     devices = _gpu_samples(row, gpu_count)
+    vram_capacity = resources.get("expected_gpu_memory_mb") or (devices[0]["capacity_mib"] if devices else None)
     # A multi-GPU step high-water mark cannot establish the peak for each GPU.
     metrics = {
         "runtime_seconds": _ratio(elapsed, limit * 60 if limit else resources["walltime_seconds"]),

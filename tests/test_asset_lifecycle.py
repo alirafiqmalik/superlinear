@@ -3,8 +3,6 @@
 The cluster is a set of temporary directories (see test_runner_contract). Drive is a fake.
 """
 import hashlib
-import json
-import subprocess
 import time
 from pathlib import Path
 
@@ -192,7 +190,7 @@ def test_automatic_reclaim_removes_delivered_unity_copies(cluster, monkeypatch):
     assert (output / "receipt.json").is_file(), "the setting is off by default"
     campaigns.configure({"automatic_reclaim": True})
     live = campaigns.settings()
-    for role in ("scratch", "home", "pi"):  # reclamation compares the frozen paths with the approved ones
+    for role in ("scratch", "home", "pi"):
         live["managed_storage"][role].update(path=str(cluster.root / "roots" / role / "controller"),
                                              quota_anchor=str(cluster.root / "roots" / role))
     monkeypatch.setattr(campaigns, "settings", lambda: live)
@@ -222,4 +220,17 @@ def test_evict_and_copy_check_the_pin(cluster):
     assert managed_assets.publish(adapter, root, asset, upload=no_upload) == "present"
     managed_assets.evict(adapter, root, asset)
     assert not managed_assets.present(adapter, root, asset)
-    managed_assets.evict(adapter, root, asset)  # a repeated removal is not an error
+    managed_assets.evict(adapter, root, asset)
+
+
+def test_the_drive_backup_is_recorded_before_the_unity_copy_is_removed(cluster, drive, monkeypatch):
+    asset_store.publish([IMAGE], activate=True)
+    campaigns.configure({"asset_idle_seconds": DAY})
+
+    def crash(*args):
+        raise RuntimeError("lost the cluster during the removal")
+
+    monkeypatch.setattr(managed_assets, "evict", crash)
+    asset_store.maintain(time.time() + 5 * DAY)
+    assert cached(cluster, "home").is_file() and "retired_at" not in entry()
+    assert entry()["backup"]["file_id"] in drive.content

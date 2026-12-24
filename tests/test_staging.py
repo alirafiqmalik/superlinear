@@ -13,6 +13,7 @@ import pytest
 
 import worker_pass
 from controller import campaign_lifecycle as lifecycle, campaign_store as store, campaigns, cluster_access, events, managed_storage, staging
+from controller.campaign_contract import CampaignError
 from controller.campaign_slurm import SlurmAdapter
 from controller.http import Request, handle
 from test_campaigns import FakeClock, FakeSlurm, setup  # noqa: F401
@@ -33,7 +34,7 @@ class Upload(FakeSlurm):
         if campaign["id"] in self.blocked:
             assert self.release.wait(30)
         if campaign["id"] in self.failing:
-            cluster_access.LocalShell().run("true", timeout=10)  # a local writer started
+            cluster_access.LocalShell().run("true", timeout=10)
             raise RuntimeError("remote bundle verification failed: tar: private-data.tar: Cannot open")
         return super().stage(campaign)
 
@@ -92,7 +93,6 @@ def test_nothing_waits_for_an_upload(uploading):
     spec, fake, thread = uploading
     other = {**copy.deepcopy(spec), "campaign_id": "other"}
     assert promptly(lambda: handle(Request("POST", "/api/v1/campaigns", body=json.dumps(other).encode())).status) == 202
-    # The rest of the pass also goes on: another campaign submits, runs, and returns its results.
     store.record_staged("other", {})
     promptly(lambda: campaigns.tick(adapter=fake))
     fake.terminal()
@@ -152,7 +152,7 @@ def test_the_queue_is_first_ready_first_served(setup):
     fake = Upload(failing=["failing"])
     assert [staging.stage_next(adapter=fake, clock=clock) for _ in range(3)] == ["failing", "healthy", None]
     accept(spec, "late")
-    with store._write() as con:  # accepted after the backoff ended
+    with store._write() as con:
         con.execute("UPDATE campaigns SET created_at=? WHERE id='late'",
                     (datetime.fromtimestamp(clock.now + 90, timezone.utc).isoformat(),))
     clock.now += 100
@@ -183,6 +183,8 @@ def test_the_reply_shows_an_active_backoff_without_the_detail(setup):
     assert shown()["failures"] == 1 and shown()["reason"] == "upload failed" and "private-data" not in json.dumps(shown())
     campaigns.cancel("study", adapter=FakeSlurm())
     assert shown() is None
+    study = store.read("study")
+    assert (study["stage_retry_at"], study["stage_failures"]) == (0, 0)
 
 
 @pytest.mark.parametrize("error,public", [
@@ -209,7 +211,7 @@ def test_a_failed_upload_keeps_its_claim_while_a_remote_writer_runs(setup):
     digest = store.read("study")["spec"]["bundle_manifest"]["sha256"]
     assert fake.checks[-1] == [f"/work/pi_test/controller/source-cache/locks/{digest}.lock"]
     fake.writing = False
-    staging.stage_next(adapter=fake, clock=clock)  # no campaign is open any more
+    staging.stage_next(adapter=fake, clock=clock)
     assert store.staging_claims() == {} and not store.storage_reservations().get("pool")
 
 
@@ -217,7 +219,7 @@ def test_a_crash_leaves_a_claim_that_the_next_owner_of_the_slot_ends(setup):
     spec, _ = setup
     accept(spec, "study")
     writer = subprocess.Popen(["sleep", "60"], start_new_session=True)
-    threading.Thread(target=writer.wait, daemon=True).start()  # init reaps the orphan of a crashed controller
+    threading.Thread(target=writer.wait, daemon=True).start()
     assert store.claim_staging("study", 2, 1.0, ["/remote/lock"])
     store.add_staging_process("study", writer.pid, cluster_access.process_start(writer.pid))
     fake = Upload()
@@ -257,6 +259,38 @@ def test_a_claim_that_cannot_be_checked_does_not_stop_other_uploads(setup):
     assert list(store.staging_claims()) == ["first"]
 
 
+def test_only_one_stager_checks_abandoned_claims_at_a_time(setup):
+    spec, _ = setup
+    accept(spec, "study")
+    assert store.claim_staging("study", 0, 1.0)
+    store.abandon_staging("study")
+    fake = Upload()
+    with staging._owned("recovery") as owned:
+        assert owned
+        assert staging.stage_next(1, fake) is None
+        assert list(store.staging_claims()) == ["study"]
+        assert fake.checks == []
+    assert staging.stage_next(1, fake) == "study"
+    assert store.staging_claims() == {}
+
+
+def test_a_renewed_lease_can_stage_without_waiting_for_backoff(setup, monkeypatch):
+    spec, _ = setup
+    accept(spec, "study")
+    fake, clock = Upload(), FakeClock(wall=time.time())
+
+    def refuse(*args):
+        raise CampaignError("scratch lease does not cover the attempt")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(managed_storage, "refresh_lease", refuse)
+        assert staging.stage_next(adapter=fake, clock=clock) is None
+    assert fake.order == []
+    assert store.read("study")["stage_retry_at"] == 0
+    assert staging.stage_next(adapter=fake, clock=clock) == "study"
+    assert fake.order == ["study"]
+
+
 def test_a_lowered_setting_still_recovers_the_claims_of_the_slots_above_it(setup):
     spec, _ = setup
     campaigns.configure({"max_concurrent_stagings": 1})
@@ -287,11 +321,10 @@ def test_an_asset_replacement_is_reserved_under_the_lock_and_uploaded_without_it
                     (json.dumps([{**asset, "cache_hit": True}]), json.dumps({"results": {"quota_pool": "results"}})))
     assert store.storage_reservations()["pool"] == 1000 and store.active_assets("/scratch") == set()
     managed_storage.reserve_asset_replacement("study", scratch, asset, "/scratch/lock", None)
-    with campaigns.lock():  # free again
+    with campaigns.lock():
         pass
     campaigns.cancel("study", adapter=fake)
     assert store.storage_reservations()["pool"] == 1500
-    # Every other campaign now shares this reservation, so it must not depend on the size that was missing here.
     assert store.active_assets("/scratch") == {"d" * 64}
     assert "/scratch/lock" in store.staging_claims()["study"]["fences"]
 
@@ -327,7 +360,7 @@ def test_one_slurm_query_serves_every_campaign_and_holds_no_lock(setup):
 
     def observe(since, tasks):
         queries.append(sorted(task["campaign_id"] for task in tasks))
-        campaigns.cancel("c", adapter=fake)  # needs the campaign lock while the query runs
+        campaigns.cancel("c", adapter=fake)
         return {task["job_name"]: {"job_id": "123", "state": "RUNNING"} for task in tasks}
 
     accept(spec, "a", "b", "c")
@@ -345,7 +378,7 @@ def test_an_answer_for_an_earlier_record_of_the_task_is_not_used(setup):
     worker_pass.tick(adapter=fake)
 
     def observe(since, tasks):
-        store.record_transition("study", "model-a", lifecycle.RUNNING, job_id="123", error=None)  # another pass got there first
+        store.record_transition("study", "model-a", lifecycle.RUNNING, job_id="123", error=None)
         return {}
 
     fake.observe = observe

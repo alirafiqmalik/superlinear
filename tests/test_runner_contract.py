@@ -132,7 +132,7 @@ class Cluster:
         self.fixture = root / "fixture"
         shutil.copytree(FIXTURE, self.fixture)
         for path in [self.fixture, *self.fixture.rglob("*")]:
-            path.chmod(0o755 if path.is_dir() else 0o644)  # the bundle digest includes file modes
+            path.chmod(0o755 if path.is_dir() else 0o644)
         self.quota = {"scratch": QUOTA, "home": QUOTA, "pi": QUOTA}
         self.shell = Shell([self.bin])
         shell = self.shell
@@ -202,8 +202,6 @@ class Cluster:
 
 @pytest.fixture
 def cluster(tmp_data_dir, tmp_path, monkeypatch):
-    # Drive credentials come from the account's password-database home, not from $HOME, so stop every
-    # Drive entry point here. The result archive catches exceptions, so the check is at teardown.
     drive_calls = []
 
     def no_drive(name):
@@ -276,8 +274,6 @@ class Advancing:
         return time.monotonic()
 
 
-# 1 ------------------------------------------------------------------------------------------------
-
 def test_fixture_copy_matches_its_manifest():
     manifest = FIXTURE / "MANIFEST.sha256"
     assert sha256(manifest.read_bytes()) == MANIFEST_SHA256
@@ -292,8 +288,6 @@ def test_fixture_copy_matches_its_manifest():
         assert declaration["asset_sha256"] == {IMAGE: catalog["sha256"]}
         assert not Path(declaration["bundle"]["path"]).is_absolute()
 
-
-# 2, 3, 12, 13 -------------------------------------------------------------------------------------
 
 def test_two_campaign_pipeline_runs_once_with_pinned_assets_and_verified_receipts(cluster):
     accepted = {}
@@ -333,7 +327,6 @@ def test_two_campaign_pipeline_runs_once_with_pinned_assets_and_verified_receipt
     assert len(cluster.calls("sbatch")) == 2
     assert not cluster.calls("ssh") + cluster.calls("scp") + cluster.calls("sftp") + cluster.calls("rclone")
 
-    # 12: managed container mode, as the recording apptainer shim saw it.
     argv = cluster.apptainer()[0]
     assert argv[:7] == ["exec", "--containall", "--cleanenv", "--no-eval", "--no-mount", "home,cwd,hostfs,bind-paths", "--pwd"]
     source = argv[7]
@@ -345,11 +338,9 @@ def test_two_campaign_pipeline_runs_once_with_pinned_assets_and_verified_receipt
     assert image.endswith("/asset-cache/" + pin(cluster)) and f"{image}:{image}:ro" in binds
     command = argv[argv.index("env") + 2:]
     names = [word.split("=", 1)[0] for word in command if re.fullmatch(r"[A-Z_][A-Z0-9_]*=.*", word)]
-    assert names.index("PYTHONHASHSEED") < names.index("HPC_OUTPUT_DIR")  # controller values win
+    assert names.index("PYTHONHASHSEED") < names.index("HPC_OUTPUT_DIR")
     assert f"HPC_OUTPUT_DIR={output}" in command and command[-4:] == ["python3", "task.py", "prepare", output]
 
-
-# 4 ------------------------------------------------------------------------------------------------
 
 def test_catalog_entry_replaced_under_the_same_name(cluster):
     old = pin(cluster)
@@ -386,8 +377,6 @@ def test_mcp_tools_carry_status_and_path_free_assets(cluster, tmp_path):
     status, body = mcp_tools.call("unity_campaign_plan", {"specification_path": "relative.json"})
     assert (status, json.loads(body)["status"]) == (400, 400)
 
-
-# 5, 6, 7 ------------------------------------------------------------------------------------------
 
 def _with_env(cluster, name, value):
     declaration = cluster.declaration("prepare")
@@ -434,8 +423,6 @@ def test_unsafe_output_path_is_400(cluster, output):
     assert cluster.calls() == []
     assert submit(_with_output(cluster, "prepared/chunks.jsonl"))[0] == 202
 
-
-# 8, 9 ---------------------------------------------------------------------------------------------
 
 def _refused(cluster, routes=(plan, submit)):
     for route in routes:
@@ -498,8 +485,6 @@ def test_ordered_location_refusal_is_503(cluster, monkeypatch):
     assert submit(_older_mode(cluster, cluster.declaration("prepare")))[0] == 202
 
 
-# 10 -----------------------------------------------------------------------------------------------
-
 @pytest.mark.parametrize("field", ["assets", "asset_sha256", "container"])
 def test_older_mode_rejects_asset_fields(cluster, field):
     campaigns.configure({"managed_storage": {}, "remote_root": "/work/allocation/operator/controller"})
@@ -514,8 +499,6 @@ def test_older_mode_rejects_asset_fields(cluster, field):
     assert plan(_older_mode(cluster, cluster.declaration("prepare")))[0] == 200
     assert submit(_older_mode(cluster, cluster.declaration("prepare")))[0] == 202
 
-
-# 11 -----------------------------------------------------------------------------------------------
 
 def test_shell_mode_job_gets_bindings_and_literal_task_env(cluster):
     bundle = cluster.root / "probe"
@@ -547,8 +530,6 @@ def test_shell_mode_job_gets_bindings_and_literal_task_env(cluster):
     assert cluster.apptainer() == []
 
 
-# 13 (paired failures) -----------------------------------------------------------------------------
-
 def test_missing_output_fails_the_task_with_missing(cluster):
     declaration = cluster.declaration("prepare")
     declaration["tasks"][0]["outputs"].append("prepared/absent.jsonl")
@@ -574,8 +555,6 @@ def test_changed_local_result_is_a_conflict(cluster):
     assert len(cluster.calls("sbatch")) == 1
 
 
-# 14, 15, 16 ---------------------------------------------------------------------------------------
-
 def _output_dir(job):
     script = Path(job["script"]).read_text()
     return re.search(r"HPC_OUTPUT_DIR=(\S+)", script)[1]
@@ -598,7 +577,7 @@ def test_uncertain_submission_is_not_submitted_again_after_a_restart(cluster):
     cluster.shell.lose_reply_of = "sbatch --parsable"
     worker_pass.tick("synthetic-prepare-v1")
     assert store.read("synthetic-prepare-v1")["tasks"][0]["state"] == "uncertain"
-    final = run("synthetic-prepare-v1")  # a new Worker pass reads only the durable records
+    final = run("synthetic-prepare-v1")
     assert final["state"] == "completed", final.get("error")
     assert len(cluster.calls("sbatch")) == 1 and [a["attempt"] for a in final["attempts"]] == [1]
 
@@ -615,8 +594,6 @@ def test_cancellation_ends_the_live_job_through_the_controller(cluster):
     assert final["state"] == "cancelled" and final["tasks"][0]["state"] == "cancelled"
     assert len(cluster.calls("sbatch")) == 1
 
-
-# 17 -----------------------------------------------------------------------------------------------
 
 def _closed_port():
     with socket.socket() as probe:
@@ -863,7 +840,6 @@ def test_asset_copy_does_not_hold_campaign_lock_or_spend_result_capacity(cluster
         try:
             assert started.wait(timeout=5)
             assert submit(cluster.declaration("prepare"))[0] == 202
-            # The running copy keeps its 4096 bytes in home, so the next result reservation does not fit there.
             search = cluster.declaration("search")
             cluster.quota["home"] = (10_000_000, 0, 2 * search["result_bytes"] + 4095)
             cluster.quota["pi"] = (100, 80, 20)

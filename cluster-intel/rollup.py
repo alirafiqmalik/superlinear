@@ -2,7 +2,7 @@
 """rollup.py — cumulative raw-telemetry -> summaries.db.
 
 Reads telemetry/ AND telemetry-imported/ (mirror wins on whole-day overlap) and
-UPSERTS summaries.db. A routine run never DELETEs (I9); --full-rebuild discards
+UPSERTS summaries.db. A routine run never DELETEs; --full-rebuild discards
 prior summaries and is migration-only. Builds summaries.db.tmp then os.replace()
 (I3). Serialised by flock on locks/sync.lock unless --no-lock (the sync driver
 holds the lock for us). Stdlib only for byte-level determinism.
@@ -26,7 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib import paths, telemetry_archive  # noqa: E402
-from lib.cluster_config import canonical_gpu_type  # noqa: E402
+from lib.gpu_types import canonical_gpu_type  # noqa: E402
 from lib.telemetry_archive import pctl  # noqa: E402
 from collector_parse import derive_hardware, is_terminal  # noqa: E402
 
@@ -107,7 +107,7 @@ def _day_sources() -> tuple[dict[str, Path], list[str]]:
                 mirror[d.name] = d
     overlap = sorted(set(mirror) & set(imported))
     sources.update(imported)
-    sources.update(mirror)  # mirror overrides imported for overlapping days
+    sources.update(mirror)
     return sources, overlap
 
 
@@ -116,7 +116,6 @@ def _process_day(conn, day: str, src: Path) -> None:
     events = _read_jsonl(src / "events.jsonl")
     task_runs = _iter_jsonl(src / "task_runs.jsonl")
 
-    # ---- resource: hourly + daily ----
     all_slots: set[str] = set()
     per_res: dict[tuple[str, str], dict[str, list[float]]] = {}
     for rec in resource:
@@ -162,7 +161,6 @@ def _process_day(conn, day: str, src: Path) -> None:
                  pctl(utils, 0.95),
                  round(statistics.fmean([1 - u for u in utils]), 6), len(utils)))
 
-        # daily
         slots_sorted = sorted(per_slot)
         free_seconds = round(sum((1 - per_slot[s]) * SLOT_SECONDS for s in slots_sorted), 3)
         longest = cur = 0
@@ -183,12 +181,6 @@ def _process_day(conn, day: str, src: Path) -> None:
         outages = sum(1 for e in res_events
                       if e.get("event") == "node_state_change"
                       and e.get("to") in ("down", "drain", "fail", "fail*"))
-        # preemption events carry no resource_id in the current schema (spec
-        # example keys them by job_id/partition only, and collector_parse does
-        # not emit them yet), so they cannot be attributed to this specific
-        # (resource_kind, resource_id) row. Leave this row's preemption_count
-        # at 0 rather than stamping every resource with the day-wide total;
-        # the day-wide total is recorded once below as a cluster-level row.
         conn.execute(
             "INSERT INTO daily_resource VALUES(?,?,?,?,?,?,?,?) "
             "ON CONFLICT(resource_kind,resource_id,day_utc) DO UPDATE SET "
@@ -200,17 +192,12 @@ def _process_day(conn, day: str, src: Path) -> None:
              outages, 0, len(slots_sorted)))
 
     if preemptions:
-        # Day-wide preemption total, unattributable to a single resource
-        # (see comment above). Recorded once as a synthetic cluster-level
-        # row rather than duplicated onto every per-resource row, so readers
-        # never mistake it for a per-resource count.
         conn.execute(
             "INSERT INTO daily_resource VALUES(?,?,?,?,?,?,?,?) "
             "ON CONFLICT(resource_kind,resource_id,day_utc) DO UPDATE SET "
             "preemption_count=excluded.preemption_count",
             ("cluster", "ALL", day, None, None, 0, preemptions, None))
 
-    # ---- events promotion (dedup via PK, NULLs coerced to "") ----
     for e in events:
         conn.execute(
             "INSERT OR IGNORE INTO events VALUES(?,?,?,?,?)",
@@ -220,23 +207,6 @@ def _process_day(conn, day: str, src: Path) -> None:
                          if k not in ("ts", "event", "resource_id", "job_id")},
                         sort_keys=True)))
 
-    # ---- task_runs promotion into durable task_run table ----
-    #
-    # Terminal-wins upsert (was INSERT OR IGNORE, which froze a job at its
-    # first-seen state forever — a job first sampled RUNNING stayed RUNNING
-    # even after it completed). Semantics, keyed on job_id:
-    #   - new job_id                       -> insert
-    #   - existing NON-terminal, incoming  -> UPDATE all telemetry fields
-    #   - existing terminal, incoming NON-terminal -> NO-OP (never downgrade)
-    #   - existing terminal, incoming terminal     -> UPDATE (a later
-    #     observation can carry seff enrichment the first lacked)
-    # day_utc is deliberately NOT in the SET list: it is the record's
-    # first-seen day-dir (submission-derived) and must not drift to a later
-    # re-observation's day-dir. This is still upsert-with-upgrade, NEVER
-    # DELETE (I9). is_terminal is registered as a SQL function so the guard
-    # can read both the existing row's state and the incoming (excluded)
-    # state; the shared predicate is collector_parse.is_terminal (same set
-    # the seff enrichment uses — not a second, forkable list).
     for t in task_runs:
         used = t.get("used") or {}
         submit, start = _parse_ts(t.get("submit")), _parse_ts(t.get("start"))
@@ -265,9 +235,6 @@ def _process_day(conn, day: str, src: Path) -> None:
              used.get("elapsed_s"), wait, used.get("cpu_eff_pct"),
              used.get("mem_eff_pct"), used.get("max_rss_mb"),
              t.get("state"), t.get("exit_code"), day, t.get("partition")))
-        # Keep the existing task_run schema compatible with old readers, while
-        # retaining every richer field for planning and historical analysis.
-        # Sparse legacy observations cannot erase a newer accounting format.
         current = conn.execute("SELECT state FROM task_run WHERE job_id=?", (t.get("job_id"),)).fetchone()
         if current and current[0] == t.get("state"):
             conn.execute(
@@ -282,7 +249,6 @@ def _process_day(conn, day: str, src: Path) -> None:
                  t.get("accounting_version", 1), json.dumps(t, sort_keys=True)),
             )
 
-    # ---- day_index (monotonic slots_ingested AND rows_emitted) ----
     observed = len(all_slots)
     row = conn.execute("SELECT slots_ingested, rows_emitted, first_seen_utc "
                        "FROM day_index WHERE day_utc=?", (day,)).fetchone()
@@ -290,35 +256,9 @@ def _process_day(conn, day: str, src: Path) -> None:
     prev_rows = row[1] if row else 0
     first_seen = row[2] if row else _now_iso()
     slots_ingested = max(prev_slots, observed)
-    # rows_emitted is monotonic for the same reason slots_ingested is: a later
-    # re-observation of the day through a SPARSER source (e.g. a catchup that
-    # re-emits only task_runs, making a mirror day shadow a fuller imported
-    # day) must never un-summarise a day that was already fully processed —
-    # that would flip fully_summarised to 0 and wedge the retention gate.
-    # "Fully summarised" means "has ever been fully summarised".
     rows_emitted = max(prev_rows, len(emitted_slots))
-    # BOOLEAN promotion flags (0/1), not counts: promotion is synchronous in
-    # this function, so a processed day's events/task_runs have, by
-    # definition, already been written above (vacuously true if the day has
-    # zero events/runs). Kept as explicit flags — rather than inlined
-    # literals — and folded into `fully` via AND so the day_index gate
-    # matches the three-part spec contract and the Task 9 retention gate
-    # keeps reading them as booleans, not counts, even if promotion ever
-    # becomes conditional.
     events_promoted = 1
     task_runs_promoted = 1
-    # "Fully summarised" = "the retention gate may let this day's raw go".
-    # Two independent ways to earn it, either sufficient:
-    #   current-run completeness -- THIS run processed everything the day's
-    #     current sources contain (vacuously true for a task_runs-only day
-    #     with zero resource slots: its runs/events were just promoted, so
-    #     deleting the raw loses nothing unsummarised). Also covers a
-    #     sparser re-observation shadowing a fuller historical source: the
-    #     monotonic slots_ingested then records debt no raw still holds, and
-    #     without this term such days could never settle and would wedge the
-    #     gate (I8) as they age out.
-    #   monotonic completeness -- the day met the ratio against the largest
-    #     ingest ever observed (the original three-part contract).
     current_ok = observed == 0 or len(emitted_slots) >= FULLY_RATIO * observed
     monotonic_ok = slots_ingested > 0 and rows_emitted >= FULLY_RATIO * slots_ingested
     fully = int((current_ok or monotonic_ok)
@@ -359,8 +299,6 @@ def run(*, full_rebuild: bool = False) -> None:
         shutil.copy2(db, tmp)
 
     conn = sqlite3.connect(tmp)
-    # SQL-visible terminal predicate for the task_run upsert guard. Returns
-    # 1/0 so the ON CONFLICT ... WHERE clause can compare against it.
     conn.create_function("is_terminal", 1, lambda s: 1 if is_terminal(s) else 0)
     try:
         telemetry_archive.ensure(conn)

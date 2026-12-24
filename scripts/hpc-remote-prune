@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Remove cluster telemetry days that are already archived locally (I8).
+"""Remove cluster telemetry days that are already archived locally.
 
 The local tree is the archive. After a successful pull and rollup, days that
 are present locally, fully summarised, and not today may leave the cluster.

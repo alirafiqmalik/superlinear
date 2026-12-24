@@ -1,8 +1,6 @@
 """One job accepts several GPU models, and interchangeable tasks share one work pool."""
 import copy
 import json
-import re
-from types import SimpleNamespace
 
 import pytest
 
@@ -68,7 +66,7 @@ def test_placement_accepts_any_option_and_refuses_a_mixed_node(setup):
     chosen = select()
     assert chosen["selected_partitions"] == ["gpu"]
     assert next(p for p in chosen["partitions"] if p["partition"] == "gpu")["matching_nodes"] == ["gpu1"]
-    catalog["nodes"] = [node("gpu1", [], {"l40s": 4})]  # the job names the model as a node feature
+    catalog["nodes"] = [node("gpu1", [], {"l40s": 4})]
     assert not select()["selected_partitions"]
     catalog["nodes"] = [node("gpu1", ["l40s"], {"l40s": 4, "a100": 4})]
     assert not select()["selected_partitions"]
@@ -121,8 +119,6 @@ def test_the_job_attests_one_accepted_model(tmp_path, rows, error):
     assert (hardware_class.devices_mismatch(REQUEST, gpus) is None) == (error is None)
 
 
-# The work pool -----------------------------------------------------------------------------------
-
 class PoolSlurm:
     def __init__(self):
         self.jobs, self.observations, self.cancelled, self.refuse = {}, {}, [], set()
@@ -170,7 +166,7 @@ def placed(setup):
     spec, catalog = setup
     catalog["nodes"] = [node("gpu1", ["l40s"], {"l40s": 4})]
     from lib import paths
-    campaigns._write_json(paths.controller_dir() / "backend-catalog.json", catalog)
+    campaigns.paths.write_json(paths.controller_dir() / "backend-catalog.json", catalog)
     return spec
 
 
@@ -184,7 +180,7 @@ def test_the_first_finished_task_completes_the_pool_and_stops_the_rest(placed):
     worker_pass.tick("study", slurm)
     assert len(slurm.jobs) == 2
     slurm.end(names(store.read("study"))["lane-0"], "COMPLETED")
-    worker_pass.tick("study", slurm)  # collect lane-0, then the pool stops
+    worker_pass.tick("study", slurm)
     value = store.read("study")
     assert value["state"] == "cancelling"
     assert {t["task_id"]: t["state"] for t in value["tasks"]} == {
@@ -203,7 +199,7 @@ def test_the_first_finished_task_completes_the_pool_and_stops_the_rest(placed):
 def test_a_pool_task_continues_in_a_new_attempt(placed, state, code, recorded):
     campaigns.create(pool(placed, tasks=1))
     slurm, clock = PoolSlurm(), FakeClock(0)
-    for attempt in range(1, 5):  # more attempts than a normal exponential delay would allow in this time
+    for attempt in range(1, 5):
         worker_pass.tick("study", slurm, clock=clock)
         task = store.read("study")["tasks"][0]
         assert (task["state"], task["attempt"]) == ("accepted", attempt)

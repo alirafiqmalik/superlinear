@@ -1,8 +1,10 @@
 """Portable campaign seam: faults and restarts must not duplicate compute."""
 import collections
 import copy
+import fcntl
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -28,7 +30,7 @@ def setup(tmp_data_dir, tmp_path, monkeypatch):
     campaigns.configure({"account": "pi_test", "remote_root": "/work/pi_test/controller", "retry_backoff_seconds": 1})
     catalog = {"observed_at": store.now(), "nodes": [{"name": "gpu013", "cpus": 112, "memory_mb": 2000000, "features": ["a100-80g", "sapphirerapids"], "partitions": ["gpu", "gpu-preempt"], "gpus": {"a100": 8}}],
                "partitions": {"gpu": {"state": "UP", "allow_accounts": ["ALL"], "max_walltime_seconds": 86400, "preempt_mode": "OFF"}, "gpu-preempt": {"state": "UP", "allow_accounts": ["ALL"], "max_walltime_seconds": 86400, "preempt_mode": "REQUEUE"}}, "account": {"qos": ["normal"]}, "qos": {"normal": {}}}
-    campaigns._write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
+    campaigns.paths.write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
     spec = {"schema_version": 1, "campaign_id": "study", "bundle": {"path": str(source)}, "max_concurrent": 2, "max_attempts": 2,
             "tasks": [{"task_id": "model-a", "model_class": "small-a10080-v1", "argv": ["python3", "run.py", "{output_dir}"], "env": {},
                        "resources": {"gpu_type": "a100", "gpu_count": 1, "cpus": 4, "memory_mb": 32768, "walltime_seconds": 3600, "constraint": "a100-80g&sapphirerapids", "expected_gpu_name": "NVIDIA A100-SXM4-80GB", "expected_gpu_memory_mb": 81151}, "outputs": ["results.jsonl", "summary.json"]}]}
@@ -332,9 +334,8 @@ def test_worker_pass_reads_no_result_cursor_and_admission_reads_no_attempts(setu
     worker_pass.tick(adapter=fake)
     assert len(fake.submissions) == 1
     assert not [s for s in statements if "MAX(cursor)" in s]
-    # Reconciliation reads attempt identities once; admission reads no attempt rows.
     assert [s for s in statements if s.startswith("SELECT") and "FROM attempts WHERE" in s] == [
-        "SELECT task_id,attempt,job_name FROM attempts WHERE campaign_id='study' ORDER BY task_id,attempt"]
+        "SELECT task_id,attempt,job_name,job_id,state FROM attempts WHERE campaign_id='study' ORDER BY task_id,attempt"]
 
 
 def test_detail_resend_and_cancel_keep_the_full_snapshot(setup):
@@ -394,7 +395,7 @@ def test_placement_enforces_access_walltime_constraint_nodelist_and_staleness(se
     assert not campaigns.planner.select(resources, campaigns.settings(), catalog)["selected_partitions"]
     resources.pop("nodelist")
     catalog["observed_at"] = "2000-01-01T00:00:00+00:00"
-    campaigns._write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
+    campaigns.paths.write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
     campaigns.create(spec)
     fake = FakeSlurm()
     worker_pass.tick("study", fake)
@@ -453,6 +454,8 @@ def test_gpu_idle_script_settings(setup, gpu_count, limit, persist, sampler, gua
     assert ('trap ' in text) == sampler
     assert (gpu_idle.evidence(task["attempt"]) in text) == guard
     assert ('gpu-samples-1.csv' in text) == (sampler and persist)
+    if guard:
+        assert text.index("\n: >") < text.index(gpu_idle.evidence(task["attempt"]))
 
 
 @pytest.mark.parametrize("limit", [-1, True, 1.5, 86401])
@@ -472,8 +475,8 @@ def test_generated_gpu_guard_runs_and_stops_descendants(setup, tmp_path, monkeyp
     base = remote / "campaigns/study"
     source = base / "source"
     source.mkdir(parents=True)
+    (base / "receipts").mkdir()
     child_pid = tmp_path / "child.pid"
-    # Verify escalation: the direct child reaps nothing and its descendant ignores TERM.
     program = """
 import signal, subprocess, sys
 if sys.argv[1] == "idle":
@@ -711,7 +714,6 @@ def test_download_tells_an_unknown_campaign_from_an_unknown_task(setup):
     assert download("study", "model-z") == (404, "artifact is not a declared output or retrieved controller diagnostic")
     assert download("study", "model-a", "run.py") == (404, "artifact is not a declared output or retrieved controller diagnostic")
     assert download("study", "model-a") == (404, "artifact has not been retrieved")
-    # The task, then the path, are checked before the campaign is looked up.
     assert download("missing", "../model-a") == (400, "task_id must contain letters, digits, '.', '_', or '-'")
     assert download("missing", "model-a", "../summary.json") == (400, "output paths must stay inside the task output directory")
     assert download("bad$id", "model-a") == (400, "campaign_id must contain letters, digits, '.', '_', or '-'")
@@ -732,7 +734,6 @@ def test_bundle_rejects_symlink_and_dependency_cycle(setup):
 def test_catalog_probe_failure_still_reconciles_tasks(setup):
     spec, _ = setup
     probes = []
-    # A newly booted host can have less than 15 minutes of monotonic uptime.
     clock = FakeClock(monotonic=100.0)
     fake = FakeSlurm()
 
@@ -764,7 +765,7 @@ def test_known_qos_submit_limit_caps_admission(setup, tmp_data_dir):
     second["task_id"] = "model-b"
     spec["tasks"].append(second)
     catalog["qos"]["normal"]["max_submit_jobs"] = 1
-    campaigns._write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
+    campaigns.paths.write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
     campaigns.create(spec)
     fake = FakeSlurm()
     worker_pass.tick("study", fake)
@@ -785,7 +786,7 @@ def test_current_controller_capacity_releases_cpu_without_raising_gpu_cap(setup,
 
     catalog["partitions"]["cpu"] = {"state": "UP", "allow_accounts": ["ALL"], "max_walltime_seconds": 86400}
     catalog["nodes"].append({"name": "cpu001", "cpus": 32, "memory_mb": 131072, "partitions": ["cpu"], "features": [], "gpus": {}})
-    campaigns._write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
+    campaigns.paths.write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
     cpu_spec = copy.deepcopy(spec)
     cpu_spec["campaign_id"] = "grade"
     cpu_spec["tasks"] = [{"task_id": "checker", "argv": ["python3", "run.py"], "env": {},
@@ -802,7 +803,7 @@ def test_current_controller_capacity_releases_cpu_without_raising_gpu_cap(setup,
     assert len(cpu.submissions) == 1
     assert store.read("grade")["spec"]["backend"]["max_active_tasks"] == 1
     worker_pass.tick("study", gpu)
-    assert len(gpu.submissions) == 1  # The GPU ceiling still applies.
+    assert len(gpu.submissions) == 1
     assert store.read("study")["tasks"][1]["state"] == "waiting"
 
 
@@ -858,8 +859,10 @@ def test_live_queue_owns_state_and_keeps_accounting_details(setup, live_state, a
     task = campaigns._intent(campaign, campaign["tasks"][0])
     live_node = "(null)" if live_state == "PENDING" else "gpu019"
     output = f"QUEUE\n123|{task['job_name']}|{live_state}|{reason}|{live_node}|{estimate}\nACCOUNTING\n123|{task['job_name']}|{accounting_state}|0:0|None assigned|300|2026-10-06T00:05:01|Unknown|Unknown|gres/gpu:a100=1|128M|00:04:00|gres/gpuutil=42\n"
+    output += f"123.batch|{task['job_name']}|FAILED|1:0|gpu019\n"
     transport = Canned(output)
     record = SlurmAdapter(campaign["spec"]["backend"], transport=transport).observe(campaign, [task])[task["job_name"]]
+    assert isinstance(record, dict) and record["job_id"] == "123", record
     assert record["state"] == live_state
     assert record["node_list"] == live_node
     assert record["accounting_state"] == accounting_state
@@ -1032,7 +1035,6 @@ def test_admission_ignores_completed_bundles_and_preserves_global_capacity(setup
     assert first["admission_progress"] == 1 and len(fake.submissions) == 1
     assert len(store.tasks_in_states(lifecycle.ACTIVE)) == 1
     assert set(store.identities_excluding(lifecycle.CAMPAIGN_TERMINAL)) == {"waiting-a", "waiting-b"}
-    # An accepted task in another campaign still consumes the GPU ceiling.
     campaigns.Worker(adapter=fake, refresh_catalog=lambda: None).run_pass()
     assert len(fake.submissions) == 1
     worker_pass.tick(adapter=fake)
@@ -1129,6 +1131,441 @@ def test_replaying_remote_submit_intent_consumes_one_sbatch(setup, tmp_path):
     assert counter.read_text().splitlines() == ["accepted"]
 
 
+@pytest.mark.parametrize("stderr, outcome", [
+    ("sbatch: request refused\nHPC_SUBMISSION_REJECTED\n", "rejected"),
+    ("sbatch: error: Batch job submission failed: Invalid generic resource (gres) specification\nHPC_SUBMISSION_REJECTED\n", "rejected"),
+    ("sbatch: error: Batch job submission failed: Connection reset by peer\nHPC_SUBMISSION_REJECTED\n", "uncertain"),
+    ("sbatch: error: Batch job submission failed: Socket timed out on send/recv operation\nHPC_SUBMISSION_REJECTED\n", "uncertain"),
+    ("sbatch: error: Batch job submission failed: Zero Bytes were transmitted or received\nHPC_SUBMISSION_REJECTED\n", "uncertain"),
+    ("sbatch: error: Batch job submission failed: Unable to contact slurm controller (receive failure)\nHPC_SUBMISSION_REJECTED\n", "uncertain"),
+    ("sbatch: error: QOSMaxSubmitJobPerUserLimit\nsbatch: error: Batch job submission failed: Job violates accounting/QOS policy "
+     "(job submit limit, user's size and/or time limits)\nHPC_SUBMISSION_REJECTED\n", "waiting"),
+    ("sbatch: error: AssocMaxSubmitJobLimit\nHPC_SUBMISSION_REJECTED\n", "waiting"),
+    ("sbatch: error: AssocMaxSubmitJobLimit\nHPC_QUEUE_UNREAD\nHPC_SUBMISSION_REJECTED\n", "waiting"),
+    ("sbatch: error: Batch job submission failed: Socket timed out on send/recv operation\nHPC_QUEUE_UNREAD\nHPC_SUBMISSION_REJECTED\n", "uncertain"),
+    ("sbatch: error: Batch job submission failed: Unable to contact slurm controller (connect failure)\nHPC_SUBMISSION_REJECTED\n", "waiting"),
+    ("sbatch: error: QOSMaxSubmitJobPerUserLimit\n", "uncertain"),
+    ("connection lost\n", "uncertain"),
+])
+def test_failed_submit_needs_an_explicit_refusal_to_be_rejected(setup, monkeypatch, stderr, outcome):
+    spec, _ = setup
+    campaign = campaigns.create(spec)
+    task = campaigns._intent(campaign, campaign["tasks"][0])
+    adapter = SlurmAdapter(campaign["spec"]["backend"], transport=Canned(""))
+    replies = iter([subprocess.CompletedProcess([], 0, "", ""), subprocess.CompletedProcess([], 1, "", stderr)])
+    monkeypatch.setattr(adapter.transport, "run", lambda *args, **kwargs: next(replies))
+    placement = campaigns.planner.select(task["spec"]["resources"], campaigns.settings())
+    assert adapter.submit(campaign, task, placement)["outcome"] == outcome
+
+
+@pytest.mark.parametrize("reply", [subprocess.CompletedProcess([], 255, "", "ssh: connection timed out"), subprocess.TimeoutExpired("ssh", 60)])
+def test_a_lost_job_script_upload_is_tried_again(setup, monkeypatch, reply):
+    """sbatch did not run, so no job can exist."""
+    spec, _ = setup
+    campaign = campaigns.create(spec)
+    task = campaigns._intent(campaign, campaign["tasks"][0])
+    adapter = SlurmAdapter(campaign["spec"]["backend"], transport=Canned(""))
+    def run(*args, **kwargs):
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+    monkeypatch.setattr(adapter.transport, "run", run)
+    placement = campaigns.planner.select(task["spec"]["resources"], campaigns.settings())
+    assert adapter.submit(campaign, task, placement)["outcome"] == "waiting"
+
+
+def test_a_full_submit_limit_keeps_the_task_and_its_attempt_budget(setup):
+    spec, _ = setup
+    spec["tasks"].append(dict(copy.deepcopy(spec["tasks"][0]), task_id="model-b"))
+    campaigns.create(spec)
+    fake, clock = FakeSlurm(), FakeClock(wall=1000.0)
+    fake.receipt = {"outcome": "waiting", "error": "sbatch: error: QOSMaxSubmitJobPerUserLimit"}
+    worker_pass.tick("study", fake, clock)
+    assert len(fake.submissions) == 1, "one refusal ends the admission of this campaign for the pass"
+    for _ in range(4):
+        clock.now += 1000
+        worker_pass.tick("study", fake, clock)
+    campaign = store.read("study")
+    first = campaign["tasks"][0]
+    assert campaign["state"] == "running" and first["state"] == "waiting" and first["attempt"] == 0
+    assert "QOSMaxSubmitJobPerUserLimit" in first["error"] and first["eligible_at"] > clock.now
+    refused = [a for a in campaign["attempts"] if a["task_id"] == "model-a"]
+    assert [(a["attempt"], a["state"], a["job_id"]) for a in refused] == [(1, "rejected", None)]
+    fake.receipt = {"outcome": "accepted", "job_id": "123"}
+    campaigns.cancel("study", adapter=fake)
+    assert store.read("study")["state"] == "cancelled" and fake.cancelled == [[]]
+
+
+def test_a_refused_attempt_is_submitted_again_and_can_still_retry_after_preemption(setup):
+    spec, _ = setup
+    campaigns.create(spec)
+    fake, clock = FakeSlurm(), FakeClock(wall=1000.0)
+    outcomes = iter([{"outcome": "waiting", "error": "limit"}, {"outcome": "accepted", "job_id": "123"},
+                     {"outcome": "waiting", "error": "limit"}, {"outcome": "accepted", "job_id": "124"}])
+    fake.submit = lambda campaign, task, placement: (fake.submissions.append((task["job_name"], placement)), next(outcomes))[1]
+    def step():
+        clock.now += 1000
+        worker_pass.tick("study", fake, clock)
+        return store.read("study")
+    step()
+    campaign = step()
+    assert campaign["tasks"][0]["state"] == "accepted" and campaign["tasks"][0]["attempt"] == 1
+    assert campaign["attempts"][0]["receipt"]["outcome"] == "accepted" and campaign["tasks"][0]["error"] is None
+    assert fake.submissions[0][0] == fake.submissions[1][0]
+    fake.terminal("NODE_FAIL")
+    campaign = step()
+    campaign = step() if campaign["tasks"][0]["attempt"] == 1 and len(fake.submissions) == 2 else campaign
+    assert campaign["tasks"][0]["state"] == "waiting" and campaign["tasks"][0]["attempt"] == 1
+    assert [(a["attempt"], a["state"], a["job_id"]) for a in campaign["attempts"]] == [(1, "NODE_FAIL", "123"), (2, "rejected", None)]
+    campaign = step()
+    assert campaign["tasks"][0]["attempt"] == 2 and campaign["tasks"][0]["job_id"] == "124"
+    fake.terminal(job_id="124")
+    assert step()["state"] == "completed"
+
+
+def test_a_refusal_keeps_the_record_of_the_attempt_before_it(setup):
+    spec, _ = setup
+    campaigns.create(spec)
+    fake, clock = FakeSlurm(), FakeClock(wall=1000.0)
+    worker_pass.tick("study", fake, clock)
+    fake.terminal("NODE_FAIL")
+    fake.receipt = {"outcome": "waiting", "error": "limit"}
+    for _ in range(3):
+        clock.now += 1000
+        worker_pass.tick("study", fake, clock)
+    task, = store.read("study")["tasks"]
+    assert (task["state"], task["attempt"], task["job_id"], task["error"]) == ("waiting", 1, "123", "limit")
+    campaigns.cancel("study", adapter=fake)
+    campaign = store.read("study")
+    assert campaign["state"] == "cancelled"
+    assert [(a["attempt"], a["state"], a["job_id"]) for a in campaign["attempts"]] == [(1, "NODE_FAIL", "123"), (2, "rejected", None)]
+
+
+def test_a_full_qos_does_not_hold_back_the_tasks_of_another_qos(setup, monkeypatch):
+    spec, _ = setup
+    spec["tasks"] += [dict(copy.deepcopy(spec["tasks"][0]), task_id="model-b"), dict(copy.deepcopy(spec["tasks"][0]), task_id="model-c")]
+    campaigns.create(spec)
+    qos = iter(["short", "short", "normal"])
+    monkeypatch.setattr(campaigns.planner, "select", lambda *a, **k: {
+        "warnings": [], "selected_partitions": ["gpu"], "partitions": [], "qos": next(qos), "qos_limits": {}, "account_limits": {}})
+    fake = FakeSlurm()
+    fake.submit = lambda campaign, task, placement: (fake.submissions.append((task["task_id"], placement["qos"])),
+        {"outcome": "waiting", "error": "limit"} if placement["qos"] == "short" else {"outcome": "accepted", "job_id": "123"})[1]
+    worker_pass.tick("study", fake, FakeClock(wall=1000.0))
+    assert fake.submissions == [("model-a", "short"), ("model-c", "normal")]
+
+
+def test_a_stopping_worker_submits_nothing_more(setup):
+    spec, _ = setup
+    spec["tasks"].append(dict(copy.deepcopy(spec["tasks"][0]), task_id="model-b"))
+    campaigns.create(spec)
+    fake, stop = FakeSlurm(), threading.Event()
+    while staging.stage_next(adapter=fake):
+        pass
+    submit = fake.submit
+    def last(*args):
+        stop.set()
+        return submit(*args)
+    fake.submit = last
+    campaigns.tick(adapter=fake, stop=stop)
+    assert len(fake.submissions) == 1
+    assert [t["state"] for t in store.read("study")["tasks"]] == ["accepted", "waiting"]
+
+
+def test_an_attempt_with_a_job_never_gets_a_second_intent(setup):
+    spec, _ = setup
+    campaign = campaigns.create(spec)
+    fake = FakeSlurm()
+    worker_pass.tick("study", fake)
+    with pytest.raises(store.Conflict, match="submission intent"):
+        campaigns._intent(campaign, campaign["tasks"][0])
+
+
+def test_a_job_that_slurm_created_before_the_connection_broke_is_found(setup, tmp_path):
+    """sbatch reported a failure, but Slurm knows the unique job name."""
+    spec, _ = setup
+    campaign = campaigns.create(spec)
+    task = campaigns._intent(campaign, campaign["tasks"][0])
+    remote = tmp_path / "remote"
+    (remote / "campaigns/study/jobs").mkdir(parents=True)
+    (remote / "campaigns/study/receipts").mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "sbatch").write_text("#!/bin/sh\necho 'sbatch: error: Batch job submission failed: Connection reset by peer' >&2\nexit 1\n")
+    (bin_dir / "squeue").write_text('#!/bin/sh\n[ "$5" = "' + task["job_name"] + '" ] && cat "' + str(tmp_path / "queue") + '"\n')
+    for tool in bin_dir.iterdir():
+        tool.chmod(0o755)
+    adapter = SlurmAdapter({**campaign["spec"]["backend"], "remote_root": str(remote)}, transport=cluster_access.LocalShell(path=[bin_dir]))
+    placement = campaigns.planner.select(task["spec"]["resources"], campaigns.settings())
+    assert adapter.submit(campaign, task, placement)["outcome"] == "uncertain", "squeue failed, so nothing proves a refusal"
+    (tmp_path / "queue").write_text("")
+    assert adapter.submit(campaign, task, placement)["outcome"] == "uncertain", "Slurm can still create the job"
+    (tmp_path / "queue").write_text("987\n")
+    assert adapter.submit(campaign, task, placement) == {"outcome": "accepted", "job_id": "987"}
+    (tmp_path / "queue").write_text("")
+    assert adapter.submit(campaign, task, placement) == {"outcome": "accepted", "job_id": "987"}
+
+
+@pytest.fixture
+def lost(setup, tmp_path):
+    """An attempt with a recorded intent, its adapter over a local shell, and its files on Unity."""
+    spec, _ = setup
+    spec["tasks"][0].update(argv=["sh", "-c", "echo ran >>" + str(tmp_path / "work")],
+                            resources={"gpu_count": 0, "cpus": 1, "memory_mb": 1024, "walltime_seconds": 600})
+    spec["tasks"][0].pop("model_class")
+    campaign = campaigns.create(spec)
+    task = campaigns._intent(campaign, campaign["tasks"][0])
+    remote, bin_dir = tmp_path / "remote site", tmp_path / "bin"
+    base = remote / "campaigns/study"
+    for name in ("jobs", "logs", "receipts", "outputs", "source"):
+        (base / name).mkdir(parents=True)
+    bin_dir.mkdir()
+    (bin_dir / "sbatch").write_text('#!/bin/sh\nfor last; do :; done\necho "$last" >>"' + str(tmp_path / "queue") + '"\necho 123\n')
+    (bin_dir / "sbatch").chmod(0o755)
+    settings = {**campaign["spec"]["backend"], "remote_root": str(remote)}
+    adapter = SlurmAdapter(settings, transport=cluster_access.LocalShell(path=[bin_dir]))
+    placement = {"selected_partitions": ["cpu"], "qos": "normal"}
+    job = base / "jobs" / (task["job_name"] + ".sh")
+
+    class Lost:
+        receipt = base / "receipts" / task["job_name"]
+        def submit(self):
+            return adapter.submit(campaign, task, placement)
+        def upload(self):
+            job.write_text(script(settings, campaign, task, placement))
+        def upload_command(self):
+            sent = []
+            class Recorder:
+                def run(self, command, *, timeout, input=None):
+                    sent.append(command)
+                    return subprocess.CompletedProcess([], 1, "", "recorded only")
+            SlurmAdapter(settings, transport=Recorder()).submit(campaign, task, placement)
+            return sent[0]
+        def withdraw(self):
+            return adapter.withdraw(campaign, [task])[task["job_name"]]
+        def run(self):
+            return subprocess.run(["bash", str(job)], capture_output=True, text=True, timeout=20).returncode
+        def worked(self):
+            return (tmp_path / "work").exists()
+        def queued(self):
+            return (tmp_path / "queue").exists()
+    Lost.job = job
+    return Lost()
+
+
+def test_a_withdrawn_attempt_does_no_work_when_its_job_starts_late(lost):
+    lost.upload()
+    assert lost.withdraw() == {"outcome": "withdrawn"}
+    assert lost.withdraw() == {"outcome": "withdrawn"}, "a repeated call gives the same answer"
+    assert lost.run() == 1 and not lost.worked()
+
+
+def test_a_late_submission_shell_does_not_submit_a_withdrawn_attempt(lost):
+    assert lost.withdraw() == {"outcome": "withdrawn"}, "no job script arrived, so no job can exist"
+    assert lost.submit()["outcome"] == "uncertain"
+    assert not lost.queued()
+
+
+def test_an_attempt_whose_job_started_cannot_be_withdrawn(lost):
+    lost.upload()
+    assert lost.run() == 0 and lost.worked()
+    answer = lost.withdraw()
+    assert answer["outcome"] == "uncertain" and "started" in answer["error"]
+    assert lost.run() == 0, "a job that Slurm starts again keeps its attempt"
+
+
+def test_a_receipt_answers_a_lost_submission(lost):
+    assert lost.submit() == {"outcome": "accepted", "job_id": "123"}
+    assert lost.withdraw() == {"outcome": "accepted", "job_id": "123"}
+    assert lost.run() == 0 and lost.worked()
+
+
+def test_a_running_submission_shell_holds_off_the_withdrawal(lost):
+    lost.upload()
+    with open(str(lost.receipt) + ".lock", "w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        assert lost.withdraw() == {"outcome": "uncertain", "error": "the submission command still runs on Unity"}
+    assert lost.withdraw() == {"outcome": "withdrawn"}
+
+
+def test_a_job_script_without_the_start_guard_is_never_withdrawn(lost):
+    lost.upload()
+    lost.job.write_text("".join(line for line in lost.job.read_text().splitlines(True) if ".start" not in line))
+    answer = lost.withdraw()
+    assert answer["outcome"] == "uncertain" and "before 0.33.0" in answer["error"]
+    assert not os.path.lexists(str(lost.receipt) + ".start")
+
+
+def test_a_marker_name_in_the_task_command_is_no_start_guard(lost):
+    lost.upload()
+    unguarded = "".join(line for line in lost.job.read_text().splitlines(True) if ".start" not in line)
+    lost.job.write_text(unguarded + "# receipts/" + lost.receipt.name + ".start\n")
+    assert lost.withdraw()["outcome"] == "uncertain"
+
+
+def test_a_late_partial_upload_cannot_damage_the_job_script(lost):
+    lost.upload()
+    whole = lost.job.read_text()
+    late = lost.upload_command()
+    result = subprocess.run(["bash", "-c", late], input=whole[:40], capture_output=True, text=True)
+    assert result.returncode != 0 and lost.job.read_text() == whole
+    assert subprocess.run(["bash", "-c", late], input=whole, capture_output=True, text=True).returncode == 0
+    assert lost.job.read_text() == whole and sorted(p.name for p in lost.job.parent.iterdir()) == [lost.job.name]
+
+
+def test_an_unreadable_campaign_directory_proves_nothing(lost):
+    lost.receipt.parent.rmdir()
+    with pytest.raises(RuntimeError, match="lost submission"):
+        lost.withdraw()
+
+
+def test_a_lost_submission_starts_a_new_attempt_only_after_its_withdrawal(setup):
+    spec, _ = setup
+    campaigns.create(spec)
+    fake, clock, asked = FakeSlurm(), FakeClock(wall=1000.0), []
+    answer = {"outcome": "uncertain", "error": "the submission command still runs on Unity"}
+    fake.receipt = {"outcome": "uncertain", "error": "ssh connection lost"}
+    fake.withdraw = lambda campaign, tasks: asked.append([t["job_name"] for t in tasks]) or {t["job_name"]: answer for t in tasks}
+    def passes(seconds):
+        clock.now += seconds
+        worker_pass.tick(adapter=fake, clock=clock)
+        return store.read("study")["tasks"][0]
+    assert passes(0)["state"] == "uncertain"
+    assert passes(599)["state"] == "uncertain" and not asked
+    task = passes(1)
+    assert (task["state"], task["error"], len(asked)) == ("uncertain", answer["error"], 1)
+    passes(599)
+    assert len(asked) == 1
+    answer = {"outcome": "withdrawn"}
+    fake.receipt = {"outcome": "accepted", "job_id": "124"}
+    task = passes(1)
+    assert (task["state"], task["attempt"], task["job_id"]) == ("accepted", 2, "124")
+    names = [name for name, _ in fake.submissions]
+    assert len(set(names)) == 2 and asked == [[names[0]]] * 2
+    assert [(a["attempt"], a["state"], a["job_id"]) for a in store.read("study")["attempts"]] == [(1, "cancelled", None), (2, "accepted", "124")]
+
+
+def test_a_withdrawn_attempt_uses_nothing_of_the_attempt_budget(setup):
+    spec, _ = setup
+    campaigns.create(spec)
+    fake, clock = FakeSlurm(), FakeClock(wall=1000.0)
+    fake.receipt = {"outcome": "uncertain", "error": "ssh connection lost"}
+    fake.withdraw = lambda campaign, tasks: {t["job_name"]: {"outcome": "withdrawn"} for t in tasks}
+    worker_pass.tick(adapter=fake, clock=clock)
+    fake.receipt = {"outcome": "accepted", "job_id": "124"}
+    for state in (None, "NODE_FAIL", "NODE_FAIL"):
+        if state:
+            fake.terminal(state, "124")
+        clock.now += 600
+        worker_pass.tick(adapter=fake, clock=clock)
+        clock.now += 600
+        worker_pass.tick(adapter=fake, clock=clock)
+    assert [a["state"] for a in store.read("study")["attempts"]] == ["cancelled", "NODE_FAIL", "failed"]
+
+
+def test_a_cancelled_campaign_ends_after_the_withdrawal_of_its_lost_submission(setup):
+    spec, _ = setup
+    campaigns.create(spec)
+    fake, clock = FakeSlurm(), FakeClock(wall=1000.0)
+    fake.receipt = {"outcome": "uncertain", "error": "ssh connection lost"}
+    fake.withdraw = lambda campaign, tasks: {t["job_name"]: {"outcome": "withdrawn"} for t in tasks}
+    worker_pass.tick(adapter=fake, clock=clock)
+    campaigns.cancel("study", adapter=fake)
+    clock.now += 600
+    worker_pass.tick(adapter=fake, clock=clock)
+    campaign = store.read("study")
+    assert (campaign["state"], campaign["tasks"][0]["state"], len(fake.submissions)) == ("cancelled", "cancelled", 1)
+
+
+@pytest.mark.parametrize("found", [None, {"outcome": "accepted", "job_id": "123"}])
+def test_a_failed_check_or_a_receipt_never_starts_a_second_attempt(setup, found):
+    spec, _ = setup
+    campaigns.create(spec)
+    fake, clock = FakeSlurm(), FakeClock(wall=1000.0)
+    fake.receipt = {"outcome": "uncertain", "error": "ssh connection lost"}
+    def withdraw(campaign, tasks):
+        if found is None:
+            raise RuntimeError("ssh: connection timed out")
+        return {tasks[0]["job_name"]: found}
+    fake.withdraw = withdraw
+    worker_pass.tick(adapter=fake, clock=clock)
+    clock.now += 600
+    worker_pass.tick(adapter=fake, clock=clock)
+    campaign = store.read("study")
+    task = campaign["tasks"][0]
+    assert len(fake.submissions) == 1 and campaign["error"] is None
+    assert (task["state"], task["job_id"]) == (("uncertain", None) if found is None else ("accepted", "123"))
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_one_ambiguous_attempt_does_not_stop_its_siblings(setup, cancelled):
+    spec, _ = setup
+    spec["tasks"].append(dict(copy.deepcopy(spec["tasks"][0]), task_id="model-b"))
+    campaigns.create(spec)
+    fake = FakeSlurm()
+    ids = iter(("123", "124"))
+    fake.submit = lambda campaign, task, placement: (fake.submissions.append((task["job_name"], placement)), {"outcome": "accepted", "job_id": next(ids)})[1]
+    worker_pass.tick(adapter=fake)
+    if cancelled:
+        campaigns.cancel("study", adapter=fake)
+    (a, _), (b, _) = fake.submissions
+    fake.observations = {a: RuntimeError("multiple scheduler jobs match one submission intent"),
+                         b: {"job_id": "124", "state": "CANCELLED" if cancelled else "COMPLETED", "exit_code": "0:0"}}
+    for _ in range(3):
+        worker_pass.tick(adapter=fake)
+    campaign = store.read("study")
+    assert [t["state"] for t in campaign["tasks"]] == ["accepted", "cancelled" if cancelled else "completed"]
+    assert campaign["error"] == "reconcile: multiple scheduler jobs match one submission intent"
+
+
+def test_a_failed_scancel_is_recorded_and_sent_again(setup):
+    spec, _ = setup
+    campaigns.create(spec)
+    fake = FakeSlurm()
+    worker_pass.tick(adapter=fake)
+    works = fake.cancel
+    def gone(jobs):
+        raise RuntimeError("scancel: Unable to contact slurm controller")
+    fake.cancel = gone
+    campaign = campaigns.cancel("study", adapter=fake)
+    assert campaign["state"] == "cancelling" and "Unable to contact" in campaign["error"]
+    fake.cancel = works
+    fake.observations = {fake.submissions[0][0]: {"job_id": "123", "state": "RUNNING"}}
+    worker_pass.tick(adapter=fake)
+    assert fake.cancelled == [["123"]] and store.read("study")["error"] is None
+
+
+def test_cancel_sends_no_job_that_already_ended(setup):
+    spec, _ = setup
+    campaigns.create(spec)
+    fake = FakeSlurm()
+    worker_pass.tick(adapter=fake)
+    fake.terminal()
+    fake.fetch_failure = True
+    worker_pass.tick(adapter=fake)
+    assert store.read("study")["tasks"][0]["state"] == "fetching"
+    campaigns.cancel("study", adapter=fake)
+    assert fake.cancelled == [[]]
+
+
+def test_each_slurm_query_contains_at_most_two_hundred_job_names(setup):
+    spec, _ = setup
+    spec["tasks"] = [dict(spec["tasks"][0], task_id=f"trial-{index}") for index in range(201)]
+    campaign = campaigns.create(spec)
+    names = [campaigns._intent(campaign, task)["job_name"] for task in campaign["tasks"]]
+    queries = []
+    adapter = FakeSlurm()
+
+    def observe(since, tasks):
+        queries.append([task["job_name"] for task in tasks])
+        return {}
+
+    adapter.observe = observe
+    campaigns.tick(adapter=adapter)
+    assert sorted(map(len, queries)) == [1, 200]
+    assert sorted(name for query in queries for name in query) == sorted(names)
+
+
 def test_scheduler_name_keeps_configuration_and_unique_attempt(setup):
     spec, _ = setup
     spec['campaign_id'] = 'sg-q9-l40s-bf16-c32k-p4-1g-' + 'x' * 65
@@ -1150,8 +1587,6 @@ def test_identical_retry_does_not_wait_for_worker_lock(setup, monkeypatch):
     changed = copy.deepcopy(spec)
     changed['tasks'][0]['argv'] = ['python3', 'different.py']
     with pytest.raises(Conflict): campaigns.create(changed)
-
-
 
 
 @pytest.mark.parametrize("nodelist", ["gpu[5-1]", "gpu[1-a]"])
@@ -1326,7 +1761,7 @@ def test_failed_outcome_write_keeps_its_intent_in_every_capacity_total(setup, tm
         catalog["account"]["grp_tres"] = "gres/gpu=1"
     else:
         campaigns.configure({"max_active_gpus": 1})
-    campaigns._write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
+    campaigns.paths.write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
     first = copy.deepcopy(spec)
     first["campaign_id"] = "first"
     campaigns.create(first)
@@ -1336,7 +1771,7 @@ def test_failed_outcome_write_keeps_its_intent_in_every_capacity_total(setup, tm
 
     def record_submission(identity, *args):
         if identity == "first":
-            raise RuntimeError("journal unavailable")  # after its intent committed
+            raise RuntimeError("journal unavailable")
         return original(identity, *args)
 
     with monkeypatch.context() as patch:
@@ -1362,13 +1797,36 @@ def test_an_active_submit_outcome_occupies_capacity_in_the_same_pass(setup, outc
     assert [name.split("-")[0] for name, _ in fake.submissions] == admitted
 
 
+@pytest.mark.parametrize("limit", ["max_concurrent", "max_active_tasks", "max_active_gpus", "qos"])
+def test_a_job_that_ended_frees_its_slot_before_its_results_arrive(setup, tmp_data_dir, limit):
+    spec, catalog = setup
+    spec["tasks"].append(dict(copy.deepcopy(spec["tasks"][0]), task_id="model-b"))
+    if limit == "max_concurrent":
+        spec["max_concurrent"] = 1
+    elif limit == "qos":
+        catalog["qos"]["normal"] = {"max_submit_jobs": 1}
+        campaigns.paths.write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
+    else:
+        campaigns.configure({limit: 1})
+    campaigns.create(spec)
+    fake = FakeSlurm()
+    worker_pass.tick(adapter=fake)
+    fake.observations[fake.submissions[0][0]] = {"job_id": "123", "state": "COMPLETING"}
+    worker_pass.tick(adapter=fake)
+    assert len(fake.submissions) == 1, "the job still runs"
+    fake.terminal()
+    fake.fetch_failure = True
+    worker_pass.tick(adapter=fake)
+    assert [t["state"] for t in store.read("study")["tasks"]] == ["fetching", "accepted"]
+
+
 @pytest.mark.parametrize("undeclared", [{}, {"qos": ""}])
 def test_active_task_counts_under_the_qos_it_runs_under(setup, tmp_data_dir, undeclared):
     """A task without resources.qos runs under its own campaign's frozen default QOS, and counts there."""
     spec, catalog = setup
     catalog["account"]["qos"] = ["normal", "long"]
     catalog["qos"]["long"] = {"max_submit_jobs": 1}
-    campaigns._write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
+    campaigns.paths.write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
     spec["tasks"][0]["resources"].update(undeclared)
     campaigns.create(spec)
     fake = FakeSlurm()
@@ -1385,10 +1843,8 @@ def test_active_task_counts_under_the_qos_it_runs_under(setup, tmp_data_dir, und
     long_explicit["tasks"][0]["resources"]["qos"] = "long"
     campaigns.create(long_explicit)
 
-    # The study task runs under normal, so the long limit of one still has room.
     worker_pass.tick("long-default", fake)
     assert len(fake.submissions) == 2 and fake.submissions[1][1]["qos"] == "long"
-    # The long-default task runs under long without declaring it, so it fills that limit.
     worker_pass.tick("long-explicit", fake)
     assert len(fake.submissions) == 2
     assert store.read("long-explicit")["tasks"][0]["state"] == "waiting"
@@ -1398,7 +1854,7 @@ def test_account_job_limit_counts_active_tasks_of_every_qos(setup, tmp_data_dir)
     spec, catalog = setup
     catalog["account"].update(qos=["normal", "long"], max_submit_jobs=1)
     catalog["qos"]["long"] = {"max_submit_jobs": 5}
-    campaigns._write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
+    campaigns.paths.write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
     campaigns.create(spec)
     fake = FakeSlurm()
     worker_pass.tick("study", fake)
@@ -1456,7 +1912,7 @@ def test_staging_error_stays_until_staging_succeeds(setup):
     worker_pass.tick("study", fake, clock)
     assert store.read("study")["error"] == "stage: shared storage unavailable"
     fake.stage_failure = False
-    worker_pass.tick("study", fake, clock)  # its backoff runs: no new upload
+    worker_pass.tick("study", fake, clock)
     assert store.read("study")["error"] == "stage: shared storage unavailable"
     assert fake.staged == 1
     clock.now += 2
@@ -1579,7 +2035,7 @@ def test_plan_reads_history_once_per_partition_and_hardware(setup, tmp_data_dir,
         task.update(task_id=task_id, model_class=f"class-{task_id}")
         task["resources"]["gpu_type"] = gpu_type
         spec["tasks"].append(task)
-    for task_id in ("cpu-a", "cpu-b"):  # a CPU task's gpu_type is not validated
+    for task_id in ("cpu-a", "cpu-b"):
         spec["tasks"].append({**copy.deepcopy(base), "task_id": task_id, "resources": {"gpu_type": ["odd"], "partitions": ["cpu"]}})
     reads = []
     original = telemetry_archive.completed_runs
@@ -1614,7 +2070,7 @@ def test_pass_reads_the_catalog_once_and_keeps_it(setup, tmp_data_dir, monkeypat
         def submit(self, campaign, task, placement):
             receipt = super().submit(campaign, task, placement)
             if len(self.submissions) == 1:
-                campaigns._write_json(tmp_data_dir / "controller/backend-catalog.json",
+                campaigns.paths.write_json(tmp_data_dir / "controller/backend-catalog.json",
                                       {**catalog, "observed_at": "2000-01-01T00:00:00+00:00"})
             return receipt
 
@@ -1668,10 +2124,10 @@ def test_plan_lists_a_node_under_each_of_its_partitions(setup, tmp_data_dir, mon
     catalog["partitions"]["gpu"]["priority_tier"] = 1
     catalog["partitions"]["gpu-preempt"]["priority_tier"] = 2
     catalog["partitions"]["gpu-empty"] = {"state": "UP", "allow_accounts": ["ALL"], "max_walltime_seconds": 86400, "preempt_mode": "OFF"}
-    campaigns._write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
+    campaigns.paths.write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
     campaigns.configure({"allowed_partitions": ["gpu", "gpu-preempt", "gpu-empty"]})
     fixed = time.time()
-    monkeypatch.setattr(campaigns.planner, "time", SimpleNamespace(time=lambda: fixed))  # one clock for both paths
+    monkeypatch.setattr(campaigns.planner, "time", SimpleNamespace(time=lambda: fixed))
     base, spec["tasks"] = spec["tasks"][0], []
     for task_id, nodelist in (("absent", None), ("null", None), ("empty", ""), ("listed", "gpu[002-004]")):
         task = copy.deepcopy(base)
@@ -1686,14 +2142,14 @@ def test_plan_lists_a_node_under_each_of_its_partitions(setup, tmp_data_dir, mon
     assert {task["task_id"]: ranked(task["placement"]) for task in value["tasks"]} == {"absent": every, "null": every, "empty": every, "listed": listed}
     assert {tuple(task["placement"]["selected_partitions"]) for task in value["tasks"]} == {("gpu-preempt", "gpu")}
     assert value["ready"]
-    for task in value["tasks"]:  # the Worker calls select without a grouping
+    for task in value["tasks"]:
         assert campaigns.planner.select(task["resources"], campaigns.settings(), catalog) == task["placement"]
 
 
 def test_plan_keeps_candidate_partitions_when_the_catalog_lists_no_nodes(setup, tmp_data_dir):
     spec, catalog = setup
     del catalog["nodes"]
-    campaigns._write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
+    campaigns.paths.write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
     value = campaigns.plan(spec)
     assert ranked(value["tasks"][0]["placement"]) == [("gpu", False, [NO_FIT], []), ("gpu-preempt", False, [NO_FIT], [])]
     assert not value["ready"]
@@ -1724,8 +2180,8 @@ def test_plan_groups_catalog_nodes_once_and_visits_only_candidate_partitions(set
         spec["tasks"].append(task)
     value = campaigns.plan(spec)
     assert [task["placement"]["selected_partitions"] for task in value["tasks"]] == [["gpu", "gpu-preempt", "gpu-long"]] * 4
-    assert reads["partitions"] == 12  # each Catalog node once, to group it
-    assert reads["features"] == 4 * 9  # each task visits the nine nodes of its three candidate partitions
+    assert reads["partitions"] == 12
+    assert reads["features"] == 4 * 9
     assert len(expansions) == 4
 
 
@@ -1740,7 +2196,7 @@ def test_stale_catalog_blocks_submission_not_retrieval(setup, tmp_data_dir):
     worker_pass.tick("study", fake)
     assert len(fake.submissions) == 1
     catalog["observed_at"] = "2000-01-01T00:00:00+00:00"
-    campaigns._write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
+    campaigns.paths.write_json(tmp_data_dir / "controller/backend-catalog.json", catalog)
     fake.terminal()
     worker_pass.tick("study", fake)
     tasks = store.read("study")["tasks"]
@@ -1767,8 +2223,7 @@ def test_null_catalog_document_is_read_once_and_blocks_the_pass(setup, tmp_data_
     def replacing_after_the_read():
         value = original()
         loads.append(value)
-        # Another writer stores a complete, fresh Catalog right after this read.
-        campaigns._write_json(stored, catalog)
+        campaigns.paths.write_json(stored, catalog)
         return value
 
     monkeypatch.setattr(catalog_module, "load", replacing_after_the_read)
@@ -1792,10 +2247,31 @@ def test_null_catalog_document_fails_a_plan_after_one_read(setup, tmp_data_dir, 
     def replacing_after_the_read():
         value = original()
         loads.append(value)
-        campaigns._write_json(stored, catalog)
+        campaigns.paths.write_json(stored, catalog)
         return value
 
     monkeypatch.setattr(catalog_module, "load", replacing_after_the_read)
     response = handle(Request("POST", "/api/v1/campaigns/plan", body=json.dumps(spec).encode()))
     assert response.status == 500
     assert loads == [None]
+
+
+def test_watch_prints_the_event_that_ended_the_campaign(monkeypatch, capsys):
+    """The campaign ends between two requests of the watch loop."""
+    from controller import campaign_cli
+    log, state = [{"cursor": 1, "kind": "running"}], ["running"]
+
+    def request(url, route, method="GET", payload=None):
+        if "/results" in route:
+            after = int(route.rpartition("=")[2])
+            page = [event for event in log if event["cursor"] > after]
+            if state == ["running"]:
+                log.append({"cursor": 2, "kind": "completed"})
+                state[0] = "completed"
+            return {"events": page, "next_cursor": page[-1]["cursor"] if page else after}
+        return {"campaign": {"state": state[0]}}
+
+    monkeypatch.setattr(campaign_cli, "request", request)
+    monkeypatch.setattr("sys.argv", ["hpc-campaign", "watch", "study"])
+    assert campaign_cli.main() == 0
+    assert [json.loads(line)["kind"] for line in capsys.readouterr().out.splitlines()] == ["running", "completed"]

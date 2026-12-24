@@ -112,8 +112,6 @@ def write_raw_b(data: Path) -> None:
     shutil.rmtree(mirror / "2026-07-17")
 
 
-# An archive written by a rollup before `partition`, `campaign`, and
-# `task_accounting` existed. Hand-written on purpose: it is old data.
 LEGACY_ARCHIVE = """
 CREATE TABLE hourly_resource(resource_kind TEXT, resource_id TEXT, hour_utc TEXT, util_min REAL, util_mean REAL, util_max REAL, util_p95 REAL, free_ratio REAL, samples INTEGER, PRIMARY KEY(resource_kind, resource_id, hour_utc));
 CREATE TABLE daily_resource(resource_kind TEXT, resource_id TEXT, day_utc TEXT, free_seconds_total REAL, longest_free_window_s INTEGER, outage_count INTEGER, preemption_count INTEGER, samples INTEGER, PRIMARY KEY(resource_kind, resource_id, day_utc));

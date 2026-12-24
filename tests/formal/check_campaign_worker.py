@@ -35,7 +35,6 @@ TLC_URL = f"https://github.com/tlaplus/tlaplus/releases/download/v{TLC_VERSION}/
 TLC_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 CAPACITY = ("CapacityHeld", "QosLimitHeld", "AccountLimitHeld")
 
-# name, why it must fail, config changes, spec edits (old, new), rules it may break
 CHECKS = [
     ("model", "the code's design", {}, [], ()),
     ("ad4db80-qos-rule",
@@ -47,7 +46,7 @@ CHECKS = [
      ("AccountLimitHeld",)),
     ("no-rebuild-after-error",
      "admission keeps its totals after record_submission raised",
-     {}, [("    /\\ counted' = ActiveTasks\n    /\\ todo' = Tail(todo)", "    /\\ UNCHANGED counted\n    /\\ todo' = Tail(todo)")],
+     {}, [("    /\\ counted' = SlotTasks\n    /\\ todo' = Tail(todo)", "    /\\ UNCHANGED counted\n    /\\ todo' = Tail(todo)")],
      CAPACITY),
     ("count-accepted-only",
      "an uncertain submission does not join the totals",
@@ -58,13 +57,25 @@ CHECKS = [
            "THEN /\\ task[t].state \\in {\"submitting\", \"uncertain\"}\n"
            "              /\\ task' = [task EXCEPT ![t].state = IF task[t].state = \"uncertain\" THEN \"waiting\" ELSE \"uncertain\"]")],
      ("SlurmWorkCounted",)),
+    ("retry-lost-reply",
+     "a submission whose reply was lost goes back to waiting, as a full submit limit does",
+     {}, [('[] reply = "lost" -> "uncertain"', '[] reply = "lost" -> "waiting"')], ("SlurmWorkCounted", "IntentBeforeSlurm")),
+    ("withdraw-without-start-marker",
+     "the controller gives an uncertain attempt up, and a job that starts later still does its work",
+     {}, [("             /\\ jobs' = jobs \\ mine\n             /\\ inflight' = inflight \\ {<<t, task[t].attempt>>}\n",
+           "             /\\ UNCHANGED <<jobs, inflight>>\n")],
+     ("SlurmWorkCounted",)),
+    ("free-the-slot-of-a-cancelling-job",
+     "a task whose job got scancel frees its slot before Slurm reports that the job ended",
+     {}, [('InSlurm == Active \\ {"fetching"}', 'InSlurm == Active \\ {"fetching", "cancelling"}')],
+     ("SlurmWorkCounted",)),
     ("submit-before-intent",
      "sbatch runs before the journal records the attempt",
      {}, [("    /\\ task' = [task EXCEPT ![t] = [state |-> \"submitting\", attempt |-> @.attempt + 1, jobKnown |-> FALSE]]\n",
            "    /\\ UNCHANGED task\n"),
           ("NewJob(t) == [task |-> t, attempt |-> task[t].attempt, status", "NewJob(t) == [task |-> t, attempt |-> task[t].attempt + 1, status"),
           ("inflight \\cup {<<cand, task[cand].attempt>>}", "inflight \\cup {<<cand, task[cand].attempt + 1>>}"),
-          ("task' = [task EXCEPT ![cand].state = next,", "task' = [task EXCEPT ![cand].attempt = @ + 1, ![cand].state = next,")],
+          ('IF next = "waiting" THEN @ - 1 ELSE @]', 'IF next = "waiting" THEN @ ELSE @ + 1]')],
      ("IntentBeforeSlurm", "SlurmWorkCounted")),
     ("cancel-without-lock",
      "an HTTP cancel runs while the Worker pass holds campaigns.lock()",
@@ -178,7 +189,6 @@ def main():
         shutil.rmtree(work)
     work.mkdir(parents=True, exist_ok=True)
     failures = 0
-    # The model needs every core. A broken variant ends at its first counterexample, so they run side by side.
     cores = os.cpu_count() or 1
     with ThreadPoolExecutor(4) as pool:
         results = [run(java, jar, work, *CHECKS[0][:1], *CHECKS[0][2:4], cores)]

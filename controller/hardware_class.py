@@ -14,8 +14,6 @@ from pathlib import Path
 from controller import attestation
 from controller.attestation import EVIDENCE_DIR, devices_mismatch, gpu_samples, hardware_evidence
 
-# The text the job script carries, read once so that the program sent to jobs
-# and the match rule imported above come from the same file version.
 ATTESTATION_PROGRAM = Path(attestation.__file__).read_text(encoding="utf-8").strip()
 
 FINGERPRINT_KEYS = ("gpu_type", "gpu_count", "constraint", "expected_gpu_name", "expected_gpu_memory_mb",

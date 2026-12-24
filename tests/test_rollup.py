@@ -71,16 +71,13 @@ def test_rollup_folds_legacy_gpu_aliases_at_ingest(tmp_data_dir):
 
 
 def test_rollup_is_deterministic_via_copy_base_and_upsert(tmp_data_dir):
-    # Production path: roll up once (creates the DB), then roll up the SAME
-    # raw again WITHOUT deleting the DB, exercising the copy-base +
-    # ON CONFLICT DO UPDATE path production actually runs every 15 min.
     _write_day(paths.telemetry_dir(), "2026-07-20", resource=_slots_for_day("2026-07-20", 96))
     rollup.run()
     first_hourly = _dump("hourly_resource")
     first_daily = _dump("daily_resource")
     assert paths.summaries_db().exists(), "sanity: DB persisted after first run"
 
-    rollup.run()  # same raw, DB left in place: copy-base + upsert path
+    rollup.run()
     assert _dump("hourly_resource") == first_hourly, \
         "copy-base + upsert re-run must be byte-identical to the first run"
     assert _dump("daily_resource") == first_daily, \
@@ -98,7 +95,6 @@ def test_full_day_is_marked_fully_summarised(tmp_data_dir):
 
 
 def test_short_day_is_fully_summarised_once_processed(tmp_data_dir):
-    # 12 slots (collector started mid-day). Denominator is observed, not 96.
     _write_day(paths.telemetry_dir(), "2026-07-20", resource=_slots_for_day("2026-07-20", 12))
     rollup.run()
     con = sqlite3.connect(paths.summaries_db())
@@ -127,16 +123,12 @@ def test_cumulative_rows_survive_raw_deletion_and_no_delete_issued(tmp_data_dir)
     _write_day(paths.telemetry_dir(), "2026-07-20", resource=_slots_for_day("2026-07-20", 96))
     rollup.run()
 
-    # snapshot the soon-to-age-out day's summary rows BEFORE deleting its raw
     before_hourly = _rows_for_day("hourly_resource", "2026-07-19")
     before_daily = _rows_for_day("daily_resource", "2026-07-19")
     assert before_hourly != "[]" and before_daily != "[]", "sanity: rows exist before deletion"
 
-    # age out the oldest day's raw
     shutil.rmtree(paths.telemetry_dir() / "2026-07-19")
 
-    # Capture every SQL statement the next rollup issues, in-process, by wrapping
-    # sqlite3.connect with a trace callback. A routine rollup must issue no DELETE.
     issued = []
     monkey = sqlite3.connect
 
@@ -151,13 +143,10 @@ def test_cumulative_rows_survive_raw_deletion_and_no_delete_issued(tmp_data_dir)
     finally:
         sqlite3.connect = monkey
 
-    # 2026-07-19 rows persist unchanged even though its raw is gone (I9)
     assert '"day_utc": "2026-07-19"' in _dump("daily_resource")
     assert not any(s.strip().upper().startswith("DELETE") for s in issued), \
         "a routine rollup must never DELETE summary rows"
 
-    # the aged-out day's rows are still present AND byte-identical (proves
-    # I9 persistence, not merely "some rows exist")
     after_hourly = _rows_for_day("hourly_resource", "2026-07-19")
     after_daily = _rows_for_day("daily_resource", "2026-07-19")
     assert after_hourly == before_hourly, \
@@ -177,7 +166,7 @@ def test_no_deadlock_aged_out_day_stays_fully_summarised(tmp_data_dir):
     _write_day(paths.telemetry_dir(), "2026-06-01", resource=_slots_for_day("2026-06-01", 96))
     rollup.run()
     shutil.rmtree(paths.telemetry_dir() / "2026-06-01")
-    rollup.run()  # its raw is gone; day_index must still say fully_summarised
+    rollup.run()
     con = sqlite3.connect(paths.summaries_db())
     fs = con.execute("SELECT fully_summarised FROM day_index "
                      "WHERE day_utc='2026-06-01'").fetchone()[0]
@@ -188,7 +177,6 @@ def test_no_deadlock_aged_out_day_stays_fully_summarised(tmp_data_dir):
 
 
 def test_import_overlap_uses_mirror_ignores_imported_whole(tmp_data_dir, capsys):
-    # same day in both trees: mirror wins entirely
     _write_day(paths.telemetry_dir(), "2026-07-20",
                resource=_slots_for_day("2026-07-20", 96, rid="a100"))
     _write_day(paths.telemetry_imported_dir(), "2026-07-20",
@@ -242,8 +230,6 @@ def _task_row(job_id="62145001"):
 
 
 def test_upsert_upgrades_non_terminal_row_to_terminal(tmp_data_dir):
-    # Job first seen RUNNING, later observed COMPLETED with enrichment. The
-    # stale non-terminal row must be upgraded, not frozen at first sight.
     _write_day(paths.telemetry_dir(), "2026-07-20",
                resource=_slots_for_day("2026-07-20", 4), task_runs=[_one_run()])
     rollup.run()
@@ -269,7 +255,6 @@ def test_upsert_never_downgrades_terminal_to_non_terminal(tmp_data_dir, state):
                task_runs=[_one_run(state=state, end="2026-07-20T03:40:00Z",
                                    exit_code=0)])
     rollup.run()
-    # A stale/out-of-order RUNNING re-observation must NOT clobber the terminal row.
     _write_day(paths.telemetry_dir(), "2026-07-20",
                resource=_slots_for_day("2026-07-20", 4), task_runs=[_one_run()])
     rollup.run()
@@ -277,8 +262,6 @@ def test_upsert_never_downgrades_terminal_to_non_terminal(tmp_data_dir, state):
 
 
 def test_upsert_terminal_to_terminal_keeps_fresh_seff_enrichment(tmp_data_dir):
-    # First terminal observation lacked seff (cpu_eff None); a later terminal
-    # observation carries it. Keep the freshest terminal observation.
     _write_day(paths.telemetry_dir(), "2026-07-20",
                resource=_slots_for_day("2026-07-20", 4),
                task_runs=[_one_run(state="COMPLETED", end="2026-07-20T03:40:00Z",
@@ -297,9 +280,6 @@ def test_upsert_terminal_to_terminal_keeps_fresh_seff_enrichment(tmp_data_dir):
 
 
 def test_upsert_keeps_original_day_utc_when_job_spans_day_dirs(tmp_data_dir):
-    # RUNNING sample lands in the 07-20 day-dir; the COMPLETED sample lands in
-    # the 07-21 day-dir. day_utc must stay the ORIGINAL (07-20) day and not
-    # drift to the later observation's day-dir.
     _write_day(paths.telemetry_dir(), "2026-07-20",
                resource=_slots_for_day("2026-07-20", 4), task_runs=[_one_run()])
     _write_day(paths.telemetry_dir(), "2026-07-21",
@@ -313,8 +293,6 @@ def test_upsert_keeps_original_day_utc_when_job_spans_day_dirs(tmp_data_dir):
 
 
 def test_upsert_of_identical_terminal_row_is_byte_stable(tmp_data_dir):
-    # The determinism contract: re-rolling identical raw must yield
-    # byte-identical rows even through the terminal->terminal update path.
     runs = [_one_run(state="COMPLETED", end="2026-07-20T03:40:00Z",
                      used={"elapsed_s": 2340, "max_rss_mb": 1002,
                            "cpu_eff_pct": 55.0, "mem_eff_pct": 12.0}, exit_code=0)]
@@ -322,7 +300,7 @@ def test_upsert_of_identical_terminal_row_is_byte_stable(tmp_data_dir):
                resource=_slots_for_day("2026-07-20", 4), task_runs=runs)
     rollup.run()
     first = _dump("task_run")
-    rollup.run()  # copy-base + upsert of identical data
+    rollup.run()
     assert _dump("task_run") == first, "identical re-upsert must be byte-stable"
 
 
@@ -343,12 +321,6 @@ def test_concurrent_invocation_exits_cleanly(tmp_data_dir):
 
 
 def test_sparse_reobservation_never_unsummarises_a_day(tmp_data_dir):
-    # The catchup-heal scenario: a day fully summarised from the imported tree
-    # is later shadowed by a SPARSER mirror copy (mirror wins whole-day, but
-    # the mirror day carries only re-emitted task_runs, no resource_state).
-    # rows_emitted must be monotonic so fully_summarised never flips back to 0
-    # -- a flip would wedge the retention gate when the day enters the delete
-    # set (I8), the exact deadlock class the gate exists to prevent.
     day = "2026-07-06"
     _write_day(paths.telemetry_imported_dir(), day,
                resource=_slots_for_day(day, 96))
@@ -359,7 +331,6 @@ def test_sparse_reobservation_never_unsummarises_a_day(tmp_data_dir):
     con.close()
     assert before == (96, 96, 1)
 
-    # Sparse mirror copy appears (catchup healed one old job on that day).
     _write_day(paths.telemetry_dir(), day, task_runs=[{
         "job_id": "60000001", "partition": "cpu", "state": "COMPLETED",
         "submit": f"{day}T01:00:00", "start": f"{day}T01:00:10",
@@ -389,10 +360,6 @@ def _one_task_run(day, jid="60000002"):
 
 
 def test_task_runs_only_day_is_vacuously_fully_summarised(tmp_data_dir):
-    # A day with zero resource slots (e.g. migrated history whose snapshot
-    # coverage was thin) still promotes its task_runs/events -- deleting its
-    # raw loses nothing unsummarised, so the gate must not hold it hostage
-    # to slot coverage that never existed.
     day = "2026-07-02"
     _write_day(paths.telemetry_imported_dir(), day, task_runs=_one_task_run(day))
     rollup.run()
@@ -404,17 +371,10 @@ def test_task_runs_only_day_is_vacuously_fully_summarised(tmp_data_dir):
 
 
 def test_phantom_slot_debt_settles_via_current_run_completeness(tmp_data_dir):
-    # Historical source contributed slots (monotonic slots_ingested) but was
-    # never fully emitted, then a sparser source shadows it: the current raw
-    # holds nothing unprocessed, so the day must settle rather than carry
-    # unpayable debt that wedges the retention gate as it ages out.
     day = "2026-07-19"
     _write_day(paths.telemetry_imported_dir(), day,
                resource=_slots_for_day(day, 10))
     rollup.run()
-    # Simulate the historical anomaly: force the recorded emission to zero
-    # (as observed in the real store), then shadow with a task_runs-only
-    # mirror day and re-roll.
     con = sqlite3.connect(paths.summaries_db())
     con.execute("UPDATE day_index SET rows_emitted=0, fully_summarised=0 "
                 "WHERE day_utc=?", (day,))
@@ -427,3 +387,14 @@ def test_phantom_slot_debt_settles_via_current_run_completeness(tmp_data_dir):
     con.close()
     assert row[0] == 10, "monotonic slots_ingested preserved"
     assert row[1] == 1, "current-run completeness must settle phantom debt"
+
+
+def test_a_preemption_is_counted_once_for_the_cluster_and_for_no_resource(tmp_data_dir):
+    day = "2026-07-20"
+    _write_day(paths.telemetry_dir(), day,
+               resource=_slots_for_day(day, 4) + _slots_for_day(day, 4, rid="v100"),
+               events=[{"ts": f"{day}T00:10:00Z", "event": "preemption", "job_id": "9", "partition": "gpu-preempt"}])
+    rollup.run()
+    counts = {(row["resource_kind"], row["resource_id"]): row["preemption_count"]
+              for row in json.loads(_dump("daily_resource"))}
+    assert counts == {("gpu_type", "a100"): 0, ("gpu_type", "v100"): 0, ("cluster", "ALL"): 1}

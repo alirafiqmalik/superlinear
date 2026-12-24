@@ -40,14 +40,6 @@ def encoded(data):
     return (json.dumps(data, sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode()
 
 
-def inventory(rows):
-    stream = io.StringIO(newline="")
-    writer = csv.DictWriter(stream, COLUMNS)
-    writer.writeheader()
-    writer.writerows(sorted(rows, key=lambda row: (row["project_id"], row["source_path"], row["source_id"])))
-    return stream.getvalue().encode()
-
-
 def parse_inventory(data):
     if len(data) > LIMIT:
         raise ValueError("inventory too large")

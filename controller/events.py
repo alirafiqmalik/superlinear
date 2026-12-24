@@ -1,4 +1,4 @@
-"""Append-only controller activity log. Never raises to a caller (I6)."""
+"""Append-only controller activity log. Never raises to a caller."""
 
 from __future__ import annotations
 

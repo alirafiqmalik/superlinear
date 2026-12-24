@@ -109,7 +109,7 @@ def test_verified_cache_uses_pinned_read_only_regular_file(tmp_path):
 def test_verified_cache_fits_without_upload_reservation(campaign, config, monkeypatch, tmp_path):
     digest = "a" * 64
     source = tmp_path / "asset"
-    source.write_bytes(b"m" * 200)  # acceptance checks the source size; staging hashes it
+    source.write_bytes(b"m" * 200)
     config["assets"] = {"PIN": {"kind": "model", "path": str(source),
                                "sha256": digest, "size_bytes": 200}}
     campaigns.configure({"managed_storage": config})
@@ -217,12 +217,15 @@ def test_retry_expiry_stops_before_intent_and_same_path_renewal_resumes(campaign
     worker_pass.tick(campaign["campaign_id"], adapter=adapter, clock=clock)
     assert stages == [campaign["campaign_id"]]
     assert submissions == []
-    assert campaigns.store.read(campaign["campaign_id"])["tasks"][0]["attempt"] == 0
+    held = campaigns.store.read(campaign["campaign_id"])
+    assert held["tasks"][0]["attempt"] == 0
+    assert held["error"] == "scratch_lease: scratch lease does not cover the attempt and expiry margin"
     config["scratch"]["expires_at"] += 9000
     campaigns.configure({"managed_storage": config})
     worker_pass.tick(campaign["campaign_id"], adapter=adapter, clock=clock)
     assert stages == [campaign["campaign_id"]]
     assert submissions == [config["scratch"]["expires_at"]]
+    assert campaigns.store.read(campaign["campaign_id"])["error"] is None
 
 
 def test_job_guard_requires_owned_existing_workspace(config, tmp_path):
@@ -350,7 +353,6 @@ def test_layout_acceptance_checks_project_before_publication_and_retry_is_identi
     assert accepted["spec"]["project_id"] == "thesis"
     assert accepted["spec"]["backend"]["managed_storage"]["drive"]["rclone_remote"] == "gdrive"
     calls = list(quotas.calls)
-    # The settings may change later; an identical resubmission still reads the frozen declaration.
     config["drive"] = {"folder_id": "fixture_folder"}
     campaigns.configure({"managed_storage": config})
     retried = campaigns.create(request)
@@ -381,7 +383,6 @@ def test_numbered_scratch_uses_only_matching_personal_quota(config):
 
 def test_squota_cannot_consume_ssh_upload(tmp_path):
     from controller import storage_placement
-    # Simulate a site quota helper that reads its stdin before reporting.
     helper = tmp_path / "squota"
     helper.write_text("#!/bin/sh\ncat >/dev/null\necho 'scratch4 0B 0B 5.0TB 0%'\n")
     helper.chmod(0o700)

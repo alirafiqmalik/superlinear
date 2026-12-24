@@ -2,7 +2,6 @@ import fcntl
 import json
 import os
 import subprocess
-import textwrap
 from pathlib import Path
 
 import pytest
@@ -58,22 +57,14 @@ def test_sample_writes_valid_jsonl(cid, tmp_path):
     recs = [json.loads(l) for l in days[0].read_text().splitlines()]
     kinds = {rec["kind"] for rec in recs}
     assert {"partition", "gpu_type", "node"} <= kinds
-    # task_runs promoted from sacct
     assert (days[0].parent / "task_runs.jsonl").exists()
     node = next(r for r in recs if r["kind"] == "node")
-    # real FreeMem/GresUsed sourced, not duplicated from the totals (I1
-    # honesty guard): mem_free != mem_total, gpus_idle != 0.
     assert node["mem_mb_free"] == 120000 and node["mem_mb_total"] == 515000
     assert node["gpus_idle"] == 1
 
 
 def test_seff_efficiency_only_recorded_for_terminal_jobs(cid, tmp_path):
     bin_dir = _stub_bin(tmp_path)
-    # Override the fixed single-job sacct stub with four jobs spanning a
-    # non-terminal (RUNNING), a plain-terminal (COMPLETED), a
-    # terminal-with-suffix (CANCELLED by <uid>), and an empty state, each
-    # with seff output so the fix can't be confused with seff simply not
-    # running.
     (bin_dir / "sacct").write_text(
         '#!/usr/bin/env bash\n'
         'echo "111|acct|gpu|RUNNING|2026-07-22T10:00:00|2026-07-22T10:05:00||'
@@ -249,9 +240,6 @@ def _days_ago(n):
 
 
 def test_prune_boundary_at_retention_days(cid):
-    # Guards the `<` (not `<=`) cutoff comparison: a day-dir exactly
-    # RETENTION_DAYS old is the cutoff itself and must survive; only
-    # strictly-older dirs are pruned.
     tel = cid / "telemetry"
     retention = 35
     d34, d35, d36 = _days_ago(34), _days_ago(35), _days_ago(36)
@@ -273,7 +261,6 @@ def _date(*args):
 
 
 def test_window_first_run_defaults_to_now_minus_20min(cid, tmp_path):
-    # No last_sample_utc state file -> the safe first-run default window.
     r = subprocess.run(["bash", str(COLLECTOR), "window"],
                        capture_output=True, text=True, env=_env(cid, _stub_bin(tmp_path)))
     assert r.returncode == 0, r.stderr
@@ -281,7 +268,6 @@ def test_window_first_run_defaults_to_now_minus_20min(cid, tmp_path):
 
 
 def test_window_uses_high_water_mark_with_5min_overlap(cid, tmp_path):
-    # A recent high-water mark -> -S is that mark minus a 5-minute overlap.
     hwm = _date("-d", "10 minutes ago", "+%Y-%m-%dT%H:%M:%SZ")
     (cid / "last_sample_utc").write_text(hwm + "\n")
     expected = _date("-d", f"{hwm} - 5 minutes", "+%Y-%m-%dT%H:%M:%S")
@@ -292,8 +278,6 @@ def test_window_uses_high_water_mark_with_5min_overlap(cid, tmp_path):
 
 
 def test_window_clamps_to_7_days_when_mark_is_ancient(cid, tmp_path):
-    # A high-water mark older than 7 days must clamp -S to now-7days (an
-    # unbounded sacct pull on a shared login node is unacceptable) and warn.
     (cid / "last_sample_utc").write_text(
         _date("-d", "30 days ago", "+%Y-%m-%dT%H:%M:%SZ") + "\n")
     floor_day = _date("-d", "7 days ago", "+%Y-%m-%d")
@@ -318,16 +302,11 @@ def test_sample_records_high_water_mark_after_success(cid, tmp_path):
 
 def test_collector_no_longer_hardcodes_fixed_20min_sacct_window():
     text = COLLECTOR.read_text()
-    # The sacct pull must use the computed window variable, not a frozen
-    # -S now-20minutes that loses every job started+ended during downtime.
     assert "-S now-20minutes -E now -X -P" not in text
     assert "last_sample_utc" in text
 
 
 def test_catchup_buckets_jobs_into_their_submit_day_dir(cid, tmp_path):
-    # rollup stamps day_utc from the day-DIRECTORY a task_runs.jsonl lives in,
-    # not from record timestamps, so catchup must file each re-observed job
-    # under its own submit-derived day (2026-07-22 here) rather than today.
     bin_dir = _stub_bin(tmp_path)
     r = subprocess.run(["bash", str(COLLECTOR), "catchup", "2026-07-20T00:00:00"],
                        capture_output=True, text=True, env=_env(cid, bin_dir))
@@ -393,15 +372,9 @@ def test_collector_wraps_commands_in_timeout_and_nice():
 
 
 def test_collector_is_singleton_guarded():
-    # The in-script guarantee is flock alone; see
-    # test_once_exits_cleanly_when_lock_held / test_once_writes_when_lock_free
-    # for the behavioral proof. `tmux has-session` opens the controller's
-    # cluster session. It is not a second writer.
     text = COLLECTOR.read_text()
     assert "flock" in text
     assert "collector.lock" in text
-    # The session open lives with the schedule, not in the connect skill.
-    # flock inside collector.sh is still what stops two samples writing at once.
     session_text = (REPO_ROOT / "controller" / "cluster_session.py").read_text()
     assert "tmux has-session" in session_text
 
@@ -410,8 +383,6 @@ def test_collector_sources_real_freemem_and_gresused_for_nodes():
     text = COLLECTOR.read_text()
     assert "FreeMem" in text
     assert "GresUsed" in text
-    # the old fabrication (mem_free := mem_total, gres_alloc := gres_total)
-    # must be gone
     assert '$4 "|" $4' not in text
     assert '$5 "|" $5' not in text
 
@@ -435,9 +406,6 @@ def test_collector_dispatches_all_four_modes():
 
 
 def test_no_personal_ids_in_collector():
-    # Tokens are split so this guard file itself doesn't trip the repo-wide
-    # author-identifier scan (tests/test_no_personal_ids.py) on its own
-    # banned-token list.
     text = COLLECTOR.read_text()
     banned = ("pi_taqi" + "_umass_edu", "ahmal" + "ik", "autores" + "earch")
     for token in banned:
@@ -455,7 +423,6 @@ def test_real_gpu_usage_layout_survives_the_pending_enrichment(cid, tmp_path):
         'echo " a100         [###############   ] 148/157       12        80        8.0     "\n'
         'echo "18 nodes are inacessible and are not counted in the above numbers."\n')
     (bin_dir / "unity-slurm-gpu-usage").chmod(0o755)
-    # squeue reports one pending a100 job; a100 already has an authoritative 12.
     (bin_dir / "squeue").write_text(
         '#!/usr/bin/env bash\necho "gpu|Priority|gpu:a100:1"\n')
     (bin_dir / "squeue").chmod(0o755)
@@ -502,28 +469,23 @@ def _failing_sacct(bin_dir):
 
 
 def test_sample_keeps_high_water_mark_when_sacct_fails(cid, tmp_path):
-    # A transient slurmdbd failure must NOT advance the mark: advancing it
-    # would permanently skip this window's jobs (they'd fall outside every
-    # future window). The failed window is retried next cycle instead.
     bin_dir = _stub_bin(tmp_path)
     r = subprocess.run(["bash", str(COLLECTOR), "sample"],
                        capture_output=True, text=True, env=_env(cid, bin_dir))
     assert r.returncode == 0, r.stderr
     mark = (cid / "last_sample_utc").read_text().strip()
-    assert mark  # good sample advanced the mark
+    assert mark
 
     _failing_sacct(bin_dir)
     r2 = subprocess.run(["bash", str(COLLECTOR), "sample"],
                         capture_output=True, text=True, env=_env(cid, bin_dir))
-    assert r2.returncode == 0, r2.stderr          # sample survives the outage
-    assert "sacct failed" in r2.stderr            # ...but says so loudly
+    assert r2.returncode == 0, r2.stderr
+    assert "sacct failed" in r2.stderr
     assert (cid / "last_sample_utc").read_text().strip() == mark, \
         "a failed sacct must not advance the high-water mark"
 
 
 def test_catchup_fails_loudly_when_sacct_fails(cid, tmp_path):
-    # A catchup that swallows a sacct failure reports "healed" with zero
-    # records -- the exact silent loss this guard exists to prevent.
     bin_dir = _stub_bin(tmp_path)
     _failing_sacct(bin_dir)
     r = subprocess.run(["bash", str(COLLECTOR), "catchup", "2026-07-01T00:00:00"],
@@ -532,3 +494,23 @@ def test_catchup_fails_loudly_when_sacct_fails(cid, tmp_path):
     assert "sacct failed" in r.stderr
     assert not list((cid / "telemetry").glob("20*/task_runs.jsonl")), \
         "a failed catchup must write nothing"
+
+
+def test_a_reading_sinfo_cannot_give_is_unknown_and_a_node_without_gres_has_no_idle_gpu(cid, tmp_path):
+    bin_dir = _stub_bin(tmp_path)
+    (bin_dir / "sinfo").write_text(
+        '#!/usr/bin/env bash\n'
+        'if [[ "$*" == *"GresUsed"* ]]; then\n'
+        '  row="%-24s%-20s%-10s%-24s%-12s%-12s%-60s%-60s\\n"\n'
+        '  printf "$row" gpu013 gpu mix 48/16/0/64 515000 N/A gpu:a100:4 gpu:a1\n'
+        '  printf "$row" cpu001 cpu idle 0/64/0/64 256000 1000 "(null)" "(null)"\n'
+        'fi\n')
+
+    r = subprocess.run(["bash", str(COLLECTOR), "sample"],
+                       capture_output=True, text=True, env=_env(cid, bin_dir))
+    assert r.returncode == 0, r.stderr
+    day = next(iter((cid / "telemetry").glob("20*/resource_state.jsonl")))
+    nodes = {rec["resource_id"]: rec for rec in map(json.loads, day.read_text().splitlines())
+             if rec["kind"] == "node"}
+    assert nodes["gpu013"]["mem_mb_free"] is None and nodes["gpu013"]["gpus_idle"] is None
+    assert nodes["cpu001"]["gpus_idle"] == 0

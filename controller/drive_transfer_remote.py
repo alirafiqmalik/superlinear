@@ -54,9 +54,6 @@ def _fail(code, message, retryable=False):
     raise DriveTransferError(code, message, retryable)
 
 
-# --- input checks -------------------------------------------------------------------------
-
-
 def check_id(value, role):
     if not isinstance(value, str) or not DRIVE_ID.fullmatch(value):
         _fail("input", "invalid Drive " + role)
@@ -92,9 +89,6 @@ def check_path(value):
     if SECRET_PARTS[0] in parts:
         _fail("input", "the source path must not enter a credential directory")
     return parts
-
-
-# --- private credential directory ---------------------------------------------------------
 
 
 def _open_directory(name, parent=None):
@@ -203,9 +197,6 @@ def credential_material():
     return "oauth", info
 
 
-# --- local file ---------------------------------------------------------------------------
-
-
 def open_source(path):
     """Open a regular file with no symlink at any component. Return (stream, stat_result)."""
     parts = check_path(path)
@@ -260,9 +251,6 @@ class _HashSink:
         if self.output is not None:
             self.output.write(block)
         return len(block)
-
-
-# --- Google API ---------------------------------------------------------------------------
 
 
 def _http_status(exc):
@@ -373,8 +361,6 @@ def open_drive():
     return Drive(service, {"MediaIoBaseUpload": MediaIoBaseUpload, "MediaIoBaseDownload": MediaIoBaseDownload})
 
 
-# --- operations ---------------------------------------------------------------------------
-
 FILE_FIELDS = "id,name,mimeType,parents,size,trashed,sha256Checksum"
 
 
@@ -444,7 +430,6 @@ def op_upload(drive, params, stream, source_info):
             drive.create(file_id, name, folder_id, stream, size)
         except Exception as exc:  # noqa: BLE001
             error = translate(exc)
-        # A 409 means an earlier attempt already created the id: judge that file by its content below.
         if error is not None and error.code != "conflict":
             raise error
     after = os.fstat(stream.fileno())
@@ -480,9 +465,6 @@ def execute(operation, params, drive=None, *, output=None):
     except BaseException as exc:  # noqa: BLE001 - nothing but a fixed message may leave
         error = translate(exc)
     raise error
-
-
-# --- remote entry point -------------------------------------------------------------------
 
 
 def isolate_import_path():

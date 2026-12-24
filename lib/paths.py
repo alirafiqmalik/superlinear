@@ -7,7 +7,9 @@ Every path is resolved at call time so tests can repoint via the environment.
 
 from __future__ import annotations
 
+import json
 import os
+import uuid
 from pathlib import Path
 
 
@@ -32,16 +34,8 @@ def summaries_db() -> Path:
     return data_dir() / "summaries.db"
 
 
-def config_path() -> Path:
-    return data_dir() / "cluster-config.json"
-
-
 def locks_dir() -> Path:
     return data_dir() / "locks"
-
-
-def config_lock() -> Path:
-    return locks_dir() / "config.lock"
 
 
 def sync_lock() -> Path:
@@ -76,3 +70,25 @@ def snapshot_csv() -> Path:
 def session_logs_dir() -> Path:
     """Local copies of cluster-session sample logs."""
     return controller_dir() / "session-logs"
+
+
+def write_json(path: Path, value) -> None:
+    """Replace a private JSON file. The rename is durable, so a crash leaves the old file or the new one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    try:
+        with temp.open("x") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(value, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+    directory = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)

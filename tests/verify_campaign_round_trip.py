@@ -55,9 +55,6 @@ FORMAT = 1
 DEFAULT_RESULT = '{"count": 5, "sum": 28}\n'
 CAMPAIGN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$")
 CAMPAIGN_TERMINAL = ("completed", "failed", "cancelled")
-# Result events that every successful one-task round trip publishes, in the order that milestones() gives.
-# Task-level accepted or running events that carry a scheduler observation are
-# optional: whether a poll sees the job pending or running depends on timing.
 MILESTONES = ("campaign:accepted", "campaign:running", "campaign:source_staged", "task:submitting", "task:accepted",
               "task:fetching", "task:diagnostics_available", "task:completed", "campaign:completed")
 REQUIRED_LABELS = ("health", "backend", "plan", "listing-after-plan", "submit", "resend", "results", "status-final",
@@ -157,7 +154,7 @@ class Recorder:
         self.timeout = timeout
         self.redact = redact
         self.index = []
-        self.bodies = []  # unredacted JSON responses, for checks across responses
+        self.bodies = []
 
     def call(self, label, method, route, payload=None, learn=None):
         seq = len(self.index) + 1
@@ -293,7 +290,6 @@ def _round_trip(recorder, checks, declaration, args, summary):
     status, health = recorder.call("health", "GET", "/api/v1/health")
     checks.check("health", status == 200 and isinstance(health, dict) and health.get("ok") is True, status)
 
-    # 1. Plan, then confirm that planning accepted nothing.
     status, plan = recorder.call("plan", "POST", "/api/v1/campaigns/plan?include_files=true", declaration)
     if status == 200 and isinstance(plan, dict) and not plan.get("ready") and args.probe and _stale(plan):
         status, _ = recorder.call("probe", "POST", "/api/v1/backend/probe", learn=learn)
@@ -317,7 +313,6 @@ def _round_trip(recorder, checks, declaration, args, summary):
     checks.check("planning leaves the campaign listing empty", status == 200 and isinstance(listing, dict) and listing.get("campaigns") == [],
                  [c.get("id") for c in (listing or {}).get("campaigns") or []] if isinstance(listing, dict) else status)
 
-    # 2. Submit, then resend the same JSON.
     status, body = recorder.call("submit", "POST", "/api/v1/campaigns", declaration)
     campaign = body.get("campaign") if isinstance(body, dict) else None
     checks.check("submit answers 202", status == 202, status)
@@ -339,7 +334,6 @@ def _round_trip(recorder, checks, declaration, args, summary):
     checks.check("resend keeps the campaign ID and request hash", again.get("id") == identity and again.get("request_hash") == digest,
                  {"id": again.get("id"), "request_hash": again.get("request_hash")})
 
-    # 3. Poll the campaign and page through its results until it ends.
     pager = Pager(recorder, base)
     deadline = time.monotonic() + args.deadline_seconds
     while True:
@@ -389,7 +383,6 @@ def _round_trip(recorder, checks, declaration, args, summary):
     checks.check("result_cursor is the last event cursor", final.get("result_cursor") == pager.cursor,
                  {"result_cursor": final.get("result_cursor"), "last": pager.cursor})
 
-    # 4. Milestone order and the source cache.
     reached = [classify(e) for e in milestones(events)]
     summary["milestones"] = reached
     summary["optional_observations"] = [f"{e.get('kind')}:{((e.get('payload') or {}).get('observation') or {}).get('state')}"
@@ -399,7 +392,6 @@ def _round_trip(recorder, checks, declaration, args, summary):
     staged = next((e.get("payload") or {} for e in events if classify(e) == "campaign:source_staged"), {})
     checks.check("the source cache was cold", staged.get("cache_hit") is False, staged.get("cache_hit"))
 
-    # 5. Downloads: the declared artifact, the attestation through its diagnostic receipt, and an undeclared path.
     for task in records:
         task_id = task.get("task_id")
         artifacts = task.get("artifacts") or {}
@@ -433,7 +425,6 @@ def _round_trip(recorder, checks, declaration, args, summary):
         status, _ = recorder.call("artifact-undeclared", "GET", f"{base}/artifacts?{query}")
         checks.check(f"undeclared path {task_id}/{args.undeclared_path} answers 404", status == 404, status)
 
-    # 6. Resend after completion.
     status, body = recorder.call("resend-after-completion", "POST", "/api/v1/campaigns", declaration)
     again = (body.get("campaign") if isinstance(body, dict) else None) or {}
     checks.check("resend after completion answers 200 and is idempotent", status == 200 and again.get("idempotent") is True,
@@ -553,8 +544,6 @@ def sacct(args):
     return 0 if record["ok"] else 1
 
 
-# --- compare -----------------------------------------------------------------
-
 TIMESTAMP_KEYS = frozenset({"created_at", "observed_at", "submit", "start", "end"})
 MEASUREMENT_KEYS = frozenset({"elapsed_seconds", "freshness_seconds", "max_rss", "total_cpu", "tres_usage_in_max"})
 HINT_KEYS = frozenset({"pending_reason", "estimated_start", "estimated_start_source"})
@@ -657,7 +646,6 @@ class Normalizer:
             return {name: self(item, name, inside + (name,)) for name, item in value.items()}
         if isinstance(value, list):
             return [self(item, key, inside) for item in value]
-        # Scheduler hints and measurements can be absent (null) on one run and known on another.
         if key in HINT_KEYS:
             return "<scheduler-hint>"
         if key in MEASUREMENT_KEYS:

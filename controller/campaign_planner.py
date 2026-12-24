@@ -11,7 +11,7 @@ import sqlite3
 import time
 
 from lib import telemetry_archive
-from lib.cluster_config import canonical_gpu_type
+from lib.gpu_types import canonical_gpu_type
 from controller import catalog
 from controller.campaign_contract import expand_nodes, inventory, validate
 
@@ -72,7 +72,7 @@ def _shortest_wait(name, types, profiles):
     return min(found, key=lambda p: (p["wait_p50_seconds"] is None, p["wait_p50_seconds"] or 0))
 
 
-UNREAD = object()  # "read the stored Catalog"; a loaded document can itself be null
+UNREAD = object()
 
 
 def qos_for(resources, settings):
@@ -113,8 +113,6 @@ def select(resources, settings, observed=UNREAD, *, now=None, partition_nodes=No
     if association.get("name") not in (None, account):
         association = {}
     if observed.get("associations"):
-        # Blank user fields do not erase known account-wide ceilings from the
-        # parent association survey.
         association.update({key: value for key, value in observed["associations"].get(account, {}).items() if value not in (None, "", [])})
     allowed_qos = association.get("qos", [])
     requested_nodes = expand_nodes(resources.get("nodelist", ""))

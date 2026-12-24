@@ -17,7 +17,7 @@ from pathlib import Path
 
 
 SETTINGS = {
-    "IdentityAgent": None,  # filled from XDG_RUNTIME_DIR
+    "IdentityAgent": None,
     "ForwardAgent": "no",
     "ConnectTimeout": "10",
     "ServerAliveInterval": "15",

@@ -7,10 +7,10 @@ refuses, and what it does about the sync lock.
 
 import fcntl
 import json
-import os
 import shlex
 import subprocess
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -22,8 +22,6 @@ from controller import http as chttp
 from controller import telemetry
 from lib import paths, telemetry_archive
 
-# A stub that stands in for scripts/hpc-sync-telemetry. It writes what it was
-# told to write and exits with the code the environment names.
 STUB = """#!/usr/bin/env bash
 printf '%s\\n' "${STUB_SAY:-sync: done}"
 printf 'src=%s\\n' "$UNITY_TELEMETRY_SRC"
@@ -60,10 +58,6 @@ def _req(method, url, body=None):
 
 def _payload(resp):
     return json.loads(resp.body.decode())
-
-
-# --------------------------------------------------------------------------
-# settings
 
 
 def test_settings_start_at_the_documented_defaults():
@@ -130,10 +124,6 @@ def test_turning_the_schedule_on_starts_its_clock_now():
     assert cfg["schedule_since_utc"]
 
 
-# --------------------------------------------------------------------------
-# source resolution
-
-
 def test_the_saved_setting_wins_over_the_environment(monkeypatch):
     monkeypatch.setenv("UNITY_TELEMETRY_SRC", "unity:/from/env/")
     telemetry.save_settings(source="unity:/from/settings/")
@@ -163,10 +153,6 @@ def test_telemetry_session_setting_round_trips_and_rejects_unsafe_names():
     assert telemetry.settings()["session_name"] == "backend-isolated"
 
 
-# --------------------------------------------------------------------------
-# the sync lock
-
-
 def test_sync_running_follows_the_shared_lock(tmp_data_dir):
     lock = paths.sync_lock()
     lock.parent.mkdir(parents=True, exist_ok=True)
@@ -192,10 +178,6 @@ def test_a_held_lock_refuses_a_new_retrieval(monkeypatch, stub_script):
         answer = telemetry.start_sync()
     assert answer["started"] is False
     assert answer["status"] == "already-running"
-
-
-# --------------------------------------------------------------------------
-# running a retrieval
 
 
 def test_a_retrieval_without_a_source_is_refused(stub_script):
@@ -300,10 +282,6 @@ def test_a_retrieval_that_overruns_its_timeout_is_killed(tmp_path, monkeypatch):
     assert run["rc"] == 124
 
 
-# --------------------------------------------------------------------------
-# history
-
-
 def test_history_is_newest_first_and_capped(stub_script):
     telemetry.save_settings(source="unity:/work/a/b/telemetry/")
     for _ in range(3):
@@ -332,10 +310,6 @@ def test_last_success_skips_the_failures(stub_script, monkeypatch):
     telemetry.start_sync(background=False)
     assert telemetry.last_run()["status"] == "failed"
     assert telemetry.last_success()["id"] == good
-
-
-# --------------------------------------------------------------------------
-# the schedule
 
 
 def test_the_schedule_is_off_until_an_operator_turns_it_on():
@@ -388,7 +362,6 @@ def test_the_schedule_thread_fires_a_due_retrieval(stub_script, monkeypatch):
     monkeypatch.setattr(cluster_session, "collect", lambda *args, **kwargs: {"ok": True})
     telemetry.save_settings(source="unity:/work/a/b/telemetry/",
                             schedule_enabled=True, interval_minutes=5)
-    # Backdate the clock so the first run is already due.
     past = datetime.now(timezone.utc) - timedelta(minutes=10)
     telemetry.save_settings(schedule_since_utc=past.strftime("%Y-%m-%dT%H:%M:%SZ"))
     telemetry.start_scheduler()
@@ -467,10 +440,6 @@ def test_the_schedule_does_nothing_while_it_is_off(stub_script):
     assert telemetry.last_run() is None
 
 
-# --------------------------------------------------------------------------
-# the status payload
-
-
 def test_status_reports_every_store_the_panel_shows(tmp_data_dir):
     payload = telemetry.status()
     assert set(payload) == {
@@ -515,10 +484,6 @@ def test_a_rollup_older_than_the_raw_files_is_not_current(tmp_data_dir):
 def test_status_never_raises_on_a_damaged_database(tmp_data_dir):
     paths.summaries_db().write_bytes(b"this is not a database")
     assert telemetry.status()["rollup"]["last_rollup_utc"] is None
-
-
-# --------------------------------------------------------------------------
-# HTTP
 
 
 def test_the_telemetry_endpoint_answers_with_the_status_payload():
@@ -618,10 +583,6 @@ def test_a_setting_the_api_does_not_own_is_ignored():
 
 def test_an_unknown_telemetry_route_is_a_404():
     assert _req("GET", "/api/v1/telemetry/nope").status == 404
-
-
-# --------------------------------------------------------------------------
-# the whole path, against a local fixture source
 
 
 def _slots(day, rid="a100", n=96):
@@ -766,3 +727,29 @@ def test_health_reads_the_identity_with_four_local_tool_calls(ssh_tools, tmp_pat
         ["ssh-keygen", "-l", "-f", str(key)],
         ["busctl", "--user", "get-property", "org.freedesktop.secrets", "/org/freedesktop/secrets/aliases/default", "org.freedesktop.Secret.Collection", "Locked"],
     ]
+
+
+def test_a_fault_in_the_schedule_does_not_stop_later_runs(monkeypatch):
+    faults = []
+    fired = threading.Event()
+
+    def until_due(cfg):
+        if "read" not in faults:
+            faults.append("read")
+            raise OSError("history is unreadable")
+        return 0.0
+
+    def fire(cfg):
+        if "run" not in faults:
+            faults.append("run")
+            raise OSError("cluster is away")
+        fired.set()
+        return False
+
+    monkeypatch.setattr(telemetry, "SAMPLE_BACKOFF_S", 0.01)
+    monkeypatch.setattr(telemetry, "_seconds_until_due", until_due)
+    monkeypatch.setattr(telemetry, "_due", lambda cfg: True)
+    monkeypatch.setattr(telemetry, "_fire_schedule", fire)
+    telemetry.start_scheduler()
+    assert fired.wait(5)
+    assert faults == ["read", "run"] and telemetry.scheduler_alive()
