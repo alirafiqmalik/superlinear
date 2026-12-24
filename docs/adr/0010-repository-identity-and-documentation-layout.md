@@ -2,6 +2,10 @@
 
 Accepted on 2026-10-26.
 
+Amended on 2026-12-23: the repository is now named `superlinear`, with the icon
+`docs/assets/icon.svg`. Only the repository identity changed. The service name
+`unity-hpc-controller`, the plugin slug, and the MCP server name are unchanged.
+
 The repository is named `unity-hpc-controller` to describe its primary
 responsibility under ADR 0009. The plugin install slug and MCP server name
 remain `unity-hpc`; the marketplace remains `phd-agentic-tools`. Repository

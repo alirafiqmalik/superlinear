@@ -1,13 +1,13 @@
 {
   "name": "unity-hpc",
-  "version": "0.32.0",
+  "version": "0.32.1",
   "description": "Headless Unity HPC campaigns: portable experiment bundles, fixed hardware classes, durable scheduling and incremental results.",
   "author": {
     "name": "Ali Hamza Malik",
     "url": "https://github.com/alirafiqmalik"
   },
-  "homepage": "https://github.com/alirafiqmalik/unity-hpc-controller",
-  "repository": "https://github.com/alirafiqmalik/unity-hpc-controller",
+  "homepage": "https://github.com/alirafiqmalik/superlinear",
+  "repository": "https://github.com/alirafiqmalik/superlinear",
   "license": "MIT",
   "keywords": [
     "hpc",

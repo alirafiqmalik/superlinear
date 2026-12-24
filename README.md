@@ -1,4 +1,6 @@
-# Unity HPC Controller
+<img src="docs/assets/icon.svg" alt="" width="72" height="72">
+
+# superlinear
 
 **Portable experiment bundles. Exact hardware classes. Durable results.**
 
@@ -7,7 +9,7 @@ Your project declares commands, resources, dependencies, and required files.
 The controller preserves source identity, places tasks, reconciles attempts,
 and retrieves results—even after the submitting client exits.
 
-[![Tests](https://github.com/alirafiqmalik/unity-hpc-controller/actions/workflows/test.yml/badge.svg)](https://github.com/alirafiqmalik/unity-hpc-controller/actions/workflows/test.yml)
+[![Tests](https://github.com/alirafiqmalik/superlinear/actions/workflows/test.yml/badge.svg)](https://github.com/alirafiqmalik/superlinear/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 [Quickstart](#quickstart) · [Documentation](docs/README.md) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)
@@ -39,8 +41,8 @@ itself at `http://127.0.0.1:8300/mcp`.
 ### 1. Start the controller
 
 ```bash
-git clone https://github.com/alirafiqmalik/unity-hpc-controller.git
-cd unity-hpc-controller
+git clone https://github.com/alirafiqmalik/superlinear.git
+cd superlinear
 scripts/hpc-controller --fg --no-tailscale
 ```
 
@@ -169,7 +171,7 @@ After registering that marketplace, install with the client you use:
 codex plugin add unity-hpc@phd-agentic-tools
 ```
 
-The repository name is `unity-hpc-controller`; existing skill and MCP names stay
+The repository name is `superlinear`; existing skill and MCP names stay
 `unity-hpc`. The plugin starts no process: both clients connect to the
 controller's MCP endpoint, so every agent session shares one server and sees the
 tools of the running controller. A client without the plugin can add the URL
@@ -245,6 +247,6 @@ Tests exercise recovery, uncertain submissions, hardware locks, artifact
 retrieval, placement policy, telemetry, and shipping guards with local fixtures.
 See [Contributing](CONTRIBUTING.md) for environment setup and change conventions.
 Report reproducible problems in
-[GitHub Issues](https://github.com/alirafiqmalik/unity-hpc-controller/issues).
+[GitHub Issues](https://github.com/alirafiqmalik/superlinear/issues).
 
 Licensed under [MIT](LICENSE).
