@@ -56,7 +56,7 @@ One model step is one journal transaction or one Slurm call in the code. If your
 The model, the walks, and the code agree at version 0.33.0, and both checks end as expected. To see whether covered code changed since then, find the commit that set this version in `.claude-plugin/plugin.json`:
 
 ```sh
-since=$(git log -1 --format=%H -S'"version": "0.33.0"' -- .claude-plugin/plugin.json)
+since=$(git log --format=%H -S'"version": "0.33.0"' -- .claude-plugin/plugin.json | tail -1)
 git log --oneline "$since"..HEAD -- controller/campaigns.py controller/campaign_lifecycle.py controller/campaign_store.py controller/campaign_slurm.py controller/staging.py
 ```
 
