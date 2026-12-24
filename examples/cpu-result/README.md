@@ -18,6 +18,11 @@ directory when it is not absolute. Start the controller from the repository
 root for this example. For a controller elsewhere, set an absolute bundle path
 on that machine. The HTTP client does not upload a local directory.
 
+The declaration reserves 1 MiB for scratch files (`storage_bytes`) and 1 MiB
+for kept results (`result_bytes`).
+[Managed storage](../../docs/managed-campaign-storage.md) requires both sizes.
+A private Google Drive layout also requires the `project_id`.
+
 The catalog selects a compatible CPU partition from backend policy. Adjust
 that policy for your account before submitting. Repeating the same declaration
 reuses its campaign identity; use a new `campaign_id` for a separate campaign.
