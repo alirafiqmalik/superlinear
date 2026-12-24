@@ -1,5 +1,7 @@
 # Upload campaigns in their own threads, and ask Slurm before the campaign lock
 
+Accepted on 2026-12-23. Amends [ADR 0011](0011-controller-module-ownership.md), [ADR 0017](0017-persistent-unity-assets.md), and [ADR 0018](0018-scratch-asset-verification.md).
+
 ## Context
 
 The Worker did every step of every campaign in one pass, under one lock. An upload was one of those steps. One upload of 15.6 GB held the lock for 26 minutes: no campaign could be accepted or cancelled, no other campaign could submit, and no finished result was collected. In the live journal, 2,294 uploads took 17 seconds at the median, but the median time from acceptance to the end of the upload was 113 seconds. The rest was waiting: one upload at a time, newest campaign first, and up to one poll between two steps. Each pass also asked Slurm about each campaign in turn, about 1.3 seconds each, with up to 114 campaigns open.

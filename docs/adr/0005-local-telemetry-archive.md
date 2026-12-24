@@ -2,7 +2,7 @@
 
 Status: accepted. Supersedes the retention sentence in ADR 0004. I1 still
 owns new samples on the cluster. I2 and I8 now describe an archive, not a
-shrinking mirror.
+shrinking mirror. Amended by [ADR 0007](0007-compressed-local-telemetry-retention.md).
 
 The cluster wrote raw telemetry for 35 days and the workstation mirrored it
 with `rsync --delete`. When the cluster pruned a day, the local copy went

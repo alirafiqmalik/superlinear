@@ -27,6 +27,6 @@ Announce the use of unity-hpc:dispatch to submit through the controller.
 6. Use [`get-feedback`](../get-feedback/SKILL.md) to review resource use and tune the project's next campaign.
 
 The controller owns remote submissions, reconciliation, retries, and artifact retrieval.
-An uncertain submission requires reconciliation. A fresh campaign can duplicate expensive work when an existing attempt remains uncertain.
+The controller resolves an uncertain submission by itself. Do not create a fresh campaign for it: that can duplicate expensive work.
 Report completion only after you retrieve every required result and the project validates its expected sample count.
 Report failures and unresolved evaluations as recorded outcomes.

@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 362" width="760" height="362" role="img" aria-labelledby="title desc"><title id="title">Three campaigns of one project, before and after persistent assets</title><desc id="desc">Before: three campaigns take 71 minutes and staging takes most of it. After: three campaigns take 10 minutes.</desc><style>text{font-family:ui-sans-serif,system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif}.grid{stroke-width:1}.line,.line-red{fill:none;stroke-width:1.5}.line-red{stroke-width:2}.mark{stroke-width:2.5}.buffer{fill:none;stroke-dasharray:4 3}.t-title{font-size:15px;font-weight:600}.t-head{font-size:13px;font-weight:600}.t-body{font-size:12px;font-weight:400}.t-note{font-size:12px;font-weight:400}.t-value{font-size:12.5px;font-weight:600}.t-onblue{font-size:12px;font-weight:600}.t-onfill{font-size:12px;font-weight:600}.p-plain{stroke-width:1}.p-good{stroke-width:1.5}.p-bad{stroke-width:1.5}.p-open{stroke-width:1}.bg{fill:#ffffff;stroke:#d9d9d9}.grid{stroke:#ebebeb}.line{stroke:#8a8a8a}.line-red{stroke:#cf3031}.mark{stroke:#191919}.tip{fill:#8a8a8a}.tip-red{fill:#cf3031}.buffer{stroke:#8a8a8a}.t-title{fill:#191919}.t-head{fill:#191919}.t-body{fill:#191919}.t-note{fill:#626262}.t-value{fill:#191919}.t-onblue{fill:#ffffff}.t-onfill{fill:#191919}.p-plain{fill:#f6f6f6;stroke:#d9d9d9}.p-good{fill:#e8f8f4;stroke:#00b894}.p-bad{fill:#fdeeee;stroke:#cf3031}.p-open{fill:#ffffff;stroke:#d9d9d9}.f-blue{fill:#2370cd}.f-orange{fill:#f47230}.f-aqua{fill:#00b894}.f-gray{fill:#a3a3a3}.f-track{fill:#ececec}.f-red{fill:#cf3031}@media(prefers-color-scheme:dark){.bg{fill:#0d0d0d;stroke:#303030}.grid{stroke:#242424}.line{stroke:#7c7c7c}.line-red{stroke:#f0595a}.mark{stroke:#f2f2f2}.tip{fill:#7c7c7c}.tip-red{fill:#f0595a}.buffer{stroke:#7c7c7c}.t-title{fill:#f2f2f2}.t-head{fill:#f2f2f2}.t-body{fill:#f2f2f2}.t-note{fill:#a0a0a0}.t-value{fill:#f2f2f2}.t-onblue{fill:#0d0d0d}.t-onfill{fill:#0d0d0d}.p-plain{fill:#181818;stroke:#303030}.p-good{fill:#0a201c;stroke:#00a888}.p-bad{fill:#291314;stroke:#f0595a}.p-open{fill:#0d0d0d;stroke:#303030}.f-blue{fill:#338ced}.f-orange{fill:#e76624}.f-aqua{fill:#00a888}.f-gray{fill:#8c8c8c}.f-track{fill:#1c1c1c}.f-red{fill:#f0595a}}</style><defs><marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0L10 5L0 10z"/></marker><marker id="tip-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto"><path class="tip-red" d="M0 0L10 5L0 10z"/></marker></defs><rect class="bg" x=".5" y=".5" width="759" height="361" rx="10"/>
+<text class="t-title" x="24" y="32">Three campaigns of one project, before and after persistent assets</text>
+<text class="t-note" x="736" y="32" text-anchor="end">campaign journal, UTC</text>
+<rect class="f-blue" x="24" y="48" width="11" height="11" rx="2.5"/>
+<text class="t-note" x="42" y="58">stage source and assets</text>
+<rect class="f-orange" x="210.8" y="48" width="11" height="11" rx="2.5"/>
+<text class="t-note" x="228.8" y="58">Slurm queue</text>
+<rect class="f-aqua" x="326.32" y="48" width="11" height="11" rx="2.5"/>
+<text class="t-note" x="344.32" y="58">job runs</text>
+<rect class="f-gray" x="415.2" y="48" width="11" height="11" rx="2.5"/>
+<text class="t-note" x="433.2" y="58">collect results</text>
+<text class="t-head" x="24" y="90">21 December, assets deleted after each campaign: 1 h 11 min</text>
+<line class="grid" x1="132.0" x2="132.0" y1="100" y2="194"/>
+<line class="grid" x1="212.5" x2="212.5" y1="100" y2="194"/>
+<line class="grid" x1="293.1" x2="293.1" y1="100" y2="194"/>
+<line class="grid" x1="373.6" x2="373.6" y1="100" y2="194"/>
+<line class="grid" x1="454.1" x2="454.1" y1="100" y2="194"/>
+<line class="grid" x1="534.7" x2="534.7" y1="100" y2="194"/>
+<line class="grid" x1="615.2" x2="615.2" y1="100" y2="194"/>
+<line class="grid" x1="695.7" x2="695.7" y1="100" y2="194"/>
+<text class="t-body" x="120" y="122" text-anchor="end">Campaign 1</text>
+<rect class="f-blue" x="132.0" y="108" width="87.5" height="20" rx="3"/>
+<text class="t-onblue" x="175.7" y="122.3" text-anchor="middle">11 min</text>
+<rect class="f-orange" x="220.5" y="108" width="2.0" height="20" rx="3"/>
+<rect class="f-aqua" x="221.0" y="108" width="31.5" height="20" rx="3"/>
+<rect class="f-gray" x="253.5" y="108" width="4.1" height="20" rx="3"/>
+<text class="t-body" x="120" y="150" text-anchor="end">Campaign 2</text>
+<rect class="f-blue" x="273.1" y="136" width="162.3" height="20" rx="3"/>
+<text class="t-onblue" x="354.2" y="150.3" text-anchor="middle">20 min</text>
+<rect class="f-orange" x="436.4" y="136" width="2.0" height="20" rx="3"/>
+<rect class="f-aqua" x="438.3" y="136" width="14.7" height="20" rx="3"/>
+<rect class="f-gray" x="454.0" y="136" width="6.9" height="20" rx="3"/>
+<text class="t-body" x="120" y="178" text-anchor="end">Campaign 3</text>
+<rect class="f-blue" x="474.7" y="164" width="203.4" height="20" rx="3"/>
+<text class="t-onblue" x="576.4" y="178.3" text-anchor="middle">25 min</text>
+<rect class="f-orange" x="679.1" y="164" width="2.0" height="20" rx="3"/>
+<rect class="f-aqua" x="679.8" y="164" width="15.5" height="20" rx="3"/>
+<rect class="f-gray" x="696.3" y="164" width="7.3" height="20" rx="3"/>
+<text class="t-head" x="24" y="218">23 December, assets stay on Unity: 10 min</text>
+<line class="grid" x1="132.0" x2="132.0" y1="228" y2="322"/>
+<line class="grid" x1="212.5" x2="212.5" y1="228" y2="322"/>
+<line class="grid" x1="293.1" x2="293.1" y1="228" y2="322"/>
+<line class="grid" x1="373.6" x2="373.6" y1="228" y2="322"/>
+<line class="grid" x1="454.1" x2="454.1" y1="228" y2="322"/>
+<line class="grid" x1="534.7" x2="534.7" y1="228" y2="322"/>
+<line class="grid" x1="615.2" x2="615.2" y1="228" y2="322"/>
+<line class="grid" x1="695.7" x2="695.7" y1="228" y2="322"/>
+<text class="t-body" x="120" y="250" text-anchor="end">Campaign 1</text>
+<rect class="f-blue" x="132.0" y="236" width="2.8" height="20" rx="3"/>
+<rect class="f-orange" x="135.8" y="236" width="2.0" height="20" rx="3"/>
+<rect class="f-aqua" x="137.8" y="236" width="4.9" height="20" rx="3"/>
+<rect class="f-gray" x="143.7" y="236" width="7.9" height="20" rx="3"/>
+<text class="t-body" x="120" y="278" text-anchor="end">Campaign 2</text>
+<rect class="f-blue" x="163.3" y="264" width="2.4" height="20" rx="3"/>
+<rect class="f-orange" x="166.6" y="264" width="2.0" height="20" rx="3"/>
+<rect class="f-aqua" x="168.9" y="264" width="7.5" height="20" rx="3"/>
+<rect class="f-gray" x="177.4" y="264" width="6.1" height="20" rx="3"/>
+<text class="t-body" x="120" y="306" text-anchor="end">Campaign 3</text>
+<rect class="f-blue" x="189.2" y="292" width="4.0" height="20" rx="3"/>
+<rect class="f-orange" x="194.1" y="292" width="2.0" height="20" rx="3"/>
+<rect class="f-aqua" x="195.1" y="292" width="14.0" height="20" rx="3"/>
+<rect class="f-gray" x="210.1" y="292" width="4.8" height="20" rx="3"/>
+<text class="t-note" x="132" y="342" text-anchor="middle">0</text>
+<text class="t-note" x="212.5" y="342" text-anchor="middle">10 min</text>
+<text class="t-note" x="293.1" y="342" text-anchor="middle">20 min</text>
+<text class="t-note" x="373.6" y="342" text-anchor="middle">30 min</text>
+<text class="t-note" x="454.1" y="342" text-anchor="middle">40 min</text>
+<text class="t-note" x="534.7" y="342" text-anchor="middle">50 min</text>
+<text class="t-note" x="615.2" y="342" text-anchor="middle">60 min</text>
+<text class="t-note" x="695.7" y="342" text-anchor="middle">70 min</text>
+</svg>

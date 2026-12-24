@@ -1,14 +1,12 @@
 # Contributing
 
-Read [the glossary](CONTEXT.md), [architecture](ARCHITECTURE.md), and
-[ADR 0009](docs/adr/0009-headless-campaign-controller.md) before changing behavior.
-[ADR 0011](docs/adr/0011-controller-module-ownership.md) names the module that owns each concept.
-The [documentation index](docs/README.md) links setup, operations, and evidence.
+Read the [glossary](CONTEXT.md), [ownership table](ARCHITECTURE.md#ownership), and [campaign contract](docs/adr/0009-headless-campaign-controller.md).
+Use the [module map](controller/README.md) to locate the code.
+Check the [verification requirements](AGENTS.md#before-a-change) before you edit it.
 
-## Development
+## Run the tests
 
-Use Python 3.12, the version exercised by CI. The controller, its MCP endpoint
-included, uses the standard library; the test suite needs pytest.
+Use Python 3.12 to match CI. Run these commands at the repository root.
 
 ```bash
 python3 -m venv .venv
@@ -18,23 +16,25 @@ python -m pytest -q
 scripts/release-check
 ```
 
-The tests use local fixtures and simulated transport. Passing them does not
-establish access to Unity or validate a live allocation. For changes to Slurm
-behavior, describe any bounded live validation separately.
+## Check the runner contract offline
 
-## Changes
+Keep the [fixture](tests/fixtures/runner-contract-v1/README.md) modes at `0644` for files and `0755` for directories.
+The bundle digest includes them. Run the focused tests with an unused loopback address.
 
-Keep scientific logic in the project and cluster execution in the controller.
-MCP and CLI tools call HTTP. Preserve the journal, campaign identity, and
-hardware-class contract. Add an ADR for a new ownership or execution decision.
+```bash
+UNITY_CONTROLLER=http://127.0.0.1:9 python3 -B -m pytest -q -p no:cacheprovider --basetemp "$(mktemp -d)/pytest" \
+	tests/test_runner_contract.py tests/test_managed_assets.py tests/test_managed_storage.py tests/test_campaigns.py \
+	tests/test_campaign_contract.py tests/test_storage_placement.py tests/test_result_archive.py \
+	tests/test_mcp_endpoint.py tests/test_shipping_safety.py
+```
 
-Use neutral placeholders in examples and docs. Keep local settings and raw
-cluster evidence outside the repository. Update both plugin manifest versions
-when shipped files change; `scripts/release-check` compares committed history
-with `origin/main` by default.
+## Propose a change
 
-Report bugs in this repository's GitHub Issues with a reproducible command,
-expected and actual behavior, relevant versions, and sanitized diagnostics.
-Include focused verification with a pull request. Avoid raw cluster records or
-private account details. See [issue conventions](docs/agents/issue-tracker.md)
-for the repository's tracking workflow.
+Report bugs in [GitHub Issues](https://github.com/alirafiqmalik/superlinear/issues) using the [issue conventions](docs/agents/issue-tracker.md).
+Include a reproducible command, versions, expected behavior, and the actual result.
+Remove private details. Keep local settings and raw cluster records out of the repository.
+
+Record new ownership or execution decisions in [an ADR](docs/adr/).
+Bump both plugin manifest versions when shipped code changes.
+Include test results in the pull request. Report any live Slurm checks separately.
+Local fixtures cannot establish access to Unity.

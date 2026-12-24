@@ -1,51 +1,40 @@
-# SSH access for the headless controller
+# Set up unattended SSH access
 
-The controller uses the system OpenSSH client and the backend's `ssh_host` and
-`ssh_identity`. Enroll your public key with Unity and keep its private half on
-the controller machine.
+Enroll the public key with Unity. Keep the private key on the controller host.
+Use mode 0700 for the private directory and 0600 for the key.
+Keep passphrases out of configuration files, arguments, environment variables, and logs.
 
-From the repository root, inspect the alias and the optional Linux agent setup:
+## Select the key and agent
 
-```bash
+Use the same alias and identity in the [backend settings](../backend-campaigns.md#backend-settings) and [telemetry settings](operate.md#collect-telemetry).
+Replace `unity` with your alias. Check the host, user, `IdentityFile`, and `IdentityAgent`.
+
+```sh
 ssh -G unity
-python3 scripts/hpc-ssh-auth-setup --dry-run
+python3 scripts/hpc-ssh-auth-setup --host unity --dry-run
 ```
 
-Review that output before applying the setup without `--dry-run`. The helper
-configures a stable user-level agent socket and connection limits. Load the
-identity into the agent visible to the controller using your platform's
-`ssh-add` workflow. A systemd service must see the same agent socket; a loaded
-identity in another shell does not establish that the service can use it.
+The optional Linux helper needs one exact `Host` block. Review its changes before you run it without `--dry-run`.
+It sets a stable user agent socket, disables forwarding, and sets connection limits.
+Make sure the controller and your shell use the same `SSH_AUTH_SOCK`. Check that `IdentityAgent` selects that socket.
+Use `ssh-add` to load the private key there. Check the fingerprint with `ssh-add -l`.
 
-Check noninteractive access from the controller machine:
+## Test access
 
-```bash
+```sh
 timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=10 unity true
 scripts/hpc-campaign probe
 ```
 
-Use the backend's actual alias and identity. A successful SSH connection checks
-access; a successful catalog refresh also checks the Slurm queries needed for
-planning. Scheduled operations cannot answer an interactive passphrase prompt.
+The first command tests unattended access. The second refreshes the catalog through the controller.
+For SSH and rsync, the controller sets `BatchMode=yes`, `ConnectTimeout=10`, `ServerAliveInterval=15`, and `ServerAliveCountMax=3`.
+These override the corresponding alias settings.
+`POST /api/v1/telemetry/ssh-test` adds only the first two options.
 
-Every unattended call that the controller makes adds
-`-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3`
-to the alias; the settings panel's SSH test adds only the first two. Command-line
-options override the matching settings of the `Host` block and keep the rest.
-`controller/cluster_access.py` states these options once.
+## Diagnose a failure
 
-`GET /api/v1/health` reports whether the identity is loaded in the agent that the
-controller uses (`ssh.unlocked`, `ssh.needs_passphrase`). With the key loaded it runs
-`ssh -G`, `ssh-add -l`, `ssh-keygen -l`, and `busctl` on the controller machine; with
-no key loaded it does not need `ssh-keygen -l`. It does not connect to the cluster. When the key is not loaded and the unlocked desktop keyring
-holds its passphrase, the same check loads it again, at most once in 30 seconds.
-
-If access fails, inspect the effective `IdentityAgent`, identity file, enrolled
-public key, and network route. Keep passphrases out of shell arguments and
-configuration files. Use the operating system's agent or keychain integration
-for unattended access.
-
-Continue with [backend configuration](../backend-campaigns.md#start-and-configure).
-The [SSH comparison](../research/ssh-authentication-comparison.md) and
-[historical reliability assessment](../research/ssh-connection-reliability.md)
-record the supporting research.
+Read `ssh.unlocked` and `ssh.needs_passphrase` in `GET /api/v1/health`.
+This local check can reload a missing key from an unlocked desktop keyring at most once every 30 seconds.
+It makes no request to Unity. An agent restart or a locked keyring can leave the key unavailable.
+If Unity accepts the offered public key but signing fails, check the agent socket and loaded identity.
+If the local key works, check the network route, account, and enrolled key. Unity can remove a key at any time.

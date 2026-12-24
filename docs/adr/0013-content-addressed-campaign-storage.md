@@ -1,10 +1,10 @@
 # Separate campaign state from experiment bytes
 
-Staged on 2026-12-06. See the [cutover and retirement guide](../campaign-storage-migration.md).
+Accepted on 2026-12-19. See [Import and retire legacy archives](../guides/operate.md#import-and-retire-legacy-archives).
 
 The controller tracks campaigns, stages immutable experiment bundles, and delivers verified results. These objects have different identities and lifetimes. A campaign ID identifies tasks and their attempts. A bundle digest identifies the ordered file inventory. A file digest identifies bytes that can be shared across bundles. The campaign journal should keep references to those bytes and answer scheduling and status questions from indexed records.
 
-This proposal revises the storage ownership in [ADR 0009](0009-headless-campaign-controller.md) and replaces the full-declaration listing in [ADR 0011](0011-controller-module-ownership.md). It uses the headless campaign contract and the existing remote source cache.
+This decision revises the storage ownership in [ADR 0009](0009-headless-campaign-controller.md) and replaces the full-declaration listing in [ADR 0011](0011-controller-module-ownership.md). It uses the headless campaign contract and the existing remote source cache.
 
 SQLite keeps the journal, references, and inventories transactional. Keeping large BLOBs in the journal couples payload writes and backups to the Worker. A separate WAL database needs its own recovery protocol because cross-database commits are not atomic as a set. Files allow streaming and consume space independently of SQLite compaction. [SQLite WAL](https://sqlite.org/wal.html) and [SQLite VACUUM](https://sqlite.org/lang_vacuum.html).
 

@@ -119,8 +119,6 @@ def stage(shared: Path, lock_path: Path, manifest: Path, output: Path,
     def unpack(name):
         destination = root / name
         destination.mkdir()
-        # The archives are produced from the locked trees, and their exact bytes
-        # are checked before GNU tar receives them. Full tree checks follow.
         subprocess.run(["tar", "-xzf", str(shared / f"{name}.tar.gz"), "--no-same-owner", "-C", str(destination)], check=True)
 
     try:
