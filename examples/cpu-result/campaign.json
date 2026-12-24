@@ -1,7 +1,10 @@
 {
   "schema_version": 1,
   "campaign_id": "cpu-result-example",
+  "project_id": "cpu-example",
   "bundle": {"path": "examples/cpu-result"},
+  "storage_bytes": 1048576,
+  "result_bytes": 1048576,
   "max_concurrent": 1,
   "max_attempts": 2,
   "tasks": [
