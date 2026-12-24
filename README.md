@@ -1,6 +1,4 @@
-<img src="docs/assets/icon.svg" alt="" width="72" height="72">
-
-# superlinear
+<h1><img src="docs/assets/icon.svg" alt="" width="48" height="48" align="absmiddle">&nbsp;&nbsp;superlinear</h1>
 
 **Portable experiment bundles. Exact hardware classes. Durable results.**
 
