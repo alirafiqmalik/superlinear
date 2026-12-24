@@ -1,5 +1,8 @@
 # Reuse verification of unchanged scratch assets
 
+Accepted on 2026-12-23.
+[ADR 0021](0021-uploads-outside-the-worker-pass.md) moves staging and stamp checks from the Worker to Stagers.
+
 This amends [ADR 0016](0016-pinned-assets-and-retryable-refusals.md) for controller-host files staged on scratch. [Persistent Unity assets](0017-persistent-unity-assets.md) keep their checks inside each allocation.
 
 ## Decision

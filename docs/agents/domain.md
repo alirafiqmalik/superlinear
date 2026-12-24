@@ -5,7 +5,7 @@ How the engineering skills should consume this repo's domain documentation when 
 ## Before exploring, read these
 
 - **`CONTEXT.md`** at the repo root: the glossary, with the retired terms to avoid.
-- **`docs/adr/`**: read the ADRs that touch the area you're about to work in. ADR 0009 is the current contract. ADRs 0001, 0002, 0006, and 0008 carry a superseded marker; read them only for history. ADRs 0003 to 0007 still govern the telemetry archive.
+- **`docs/adr/`**: read the ADRs that touch the area you're about to work in. ADR 0009 is the current contract. ADRs 0003, 0004, 0005, and 0007 still govern telemetry collection and its archive. ADRs 0001, 0002, 0006, and 0008 described retired designs and were deleted; Git history has them.
 - **`ARCHITECTURE.md`**: ownership, execution flow, data stores, and limits.
 
 If a file does not exist, proceed silently. Do not suggest creating it upfront.
@@ -18,7 +18,7 @@ If the concept you need isn't in the glossary yet, that's a signal: either you'r
 
 ## Record decisions as ADRs
 
-New decisions go in `docs/adr/` as numbered files. Mark a superseded ADR with a one-line note under its title that links the replacement.
+New decisions go in `docs/adr/` as numbered files. Do not reuse a number. Mark a superseded ADR with a one-line note under its title that links the replacement.
 
 ## Flag ADR conflicts
 

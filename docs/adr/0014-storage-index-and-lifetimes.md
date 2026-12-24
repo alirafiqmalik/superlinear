@@ -2,7 +2,7 @@
 
 Accepted on 2026-12-19. Steps 1 and 2 cover the controller's source snapshots. The [managed storage contract](../managed-campaign-storage.md) adds independent quota pools, allocated scratch and per-attempt result retention. General claims and automatic scratch renewal remain proposed.
 
-The shared PI work quota fills again and again. Each time, the operator asks an agent why. The agent runs serial `du` over NFS, guesses which folders can go, and asks before each removal. This ADR makes storage a measured, attributed, and reclaimable resource. It builds on the reachability-based reclamation in the [placement design](../campaign-storage-placement.md) and on [ADR 0013](0013-content-addressed-campaign-storage.md).
+The shared PI work quota fills again and again. Each time, the operator asks an agent why. The agent runs serial `du` over NFS, guesses which folders can go, and asks before each removal. This ADR makes storage a measured, attributed, and reclaimable resource. It builds on the reachability-based reclamation in [Placement without managed storage](../managed-campaign-storage.md#placement-without-managed-storage) and on [ADR 0013](0013-content-addressed-campaign-storage.md).
 
 ## What a measurement showed
 
@@ -34,7 +34,7 @@ Treat storage like the Telemetry archive: the controller measures on a schedule,
 
 | Part | Owner | Behavior |
 | --- | --- | --- |
-| Quota reading | Controller, through Cluster access | One bounded `df` of the PI work directory on each Catalog refresh. The controller records total, used, and free with the time. |
+| Quota reading | Controller, through Cluster access | One bounded `df` of the PI work directory on each Catalog refresh. The controller records total, used, and free with the time. *Amended: quota reads run on their own 1800 s schedule.* |
 | Storage scan | Controller, detached on the login node | A stdlib Python scanner that the controller writes to `<remote_root>/storage-index/` and starts with `nohup setsid nice`. It reads only the configured owned roots, in parallel, never follows symlinks, never crosses a filesystem, and counts a hard-linked file once. It writes a compressed index there. It runs daily and on request; a dropped SSH connection loses nothing. |
 | Storage index | `$UNITY_HPC_DATA/controller/storage-index.db`, one module (`controller/storage_index.py`) | Each scan stores item rows to a fixed depth: bytes, file and directory counts, and the newest write. The difference of two scans gives growth per item. |
 | Storage class | Operator settings (unshipped) and the controller | Each top-level item has one class: `controller`, `runtime`, `model-cache`, `dataset`, or `scratch`. The controller classifies its own paths. A pattern list classifies the others. An item with no class is **unclaimed**. |
@@ -73,8 +73,8 @@ A folder that an agent creates for a direct run gets a claim first: `hpc-storage
 
 1. **Measure and explain.** Quota reading, the scheduled scan, the Storage index, `hpc-storage status`, `unity_storage status`, the `doctor` skill, and the headroom signal. Success: the operator's question gets an answer in one call, with the growth attributed to items.
 2. **Controller lifetimes.** Plan and apply for the controller class: unreferenced source snapshots and terminal campaign directories with verified receipts. Dry run first, then automatic. ADR 0013 then removes most of the growth at its source.
-3. **Claims and expiry.** `hpc-storage claim`, the unclaimed report, expiry plans for `scratch`, and one shared model cache per allocation with duplicate blobs linked.
-4. **Scratch placement.** Measure job I/O on a scratch workspace from compute nodes. If it qualifies, place `scratch`-class items and campaign working directories there, and extend workspaces for unfinished campaigns.
+3. **Claims and expiry (not built).** `hpc-storage claim`, the unclaimed report, expiry plans for `scratch`, and one shared model cache per allocation with duplicate blobs linked. (`hpc-storage` ships `status`, `ls`, `scan`, `policy`, and `reclaim`.)
+4. **Scratch placement (not built).** Measure job I/O on a scratch workspace from compute nodes. If it qualifies, place `scratch`-class items and campaign working directories there, and extend workspaces for unfinished campaigns.
 
 ## Consequences
 

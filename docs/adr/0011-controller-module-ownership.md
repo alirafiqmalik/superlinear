@@ -22,7 +22,7 @@ Callers use operations named for what the Worker means, and each operation is on
 Schema setup and the version 1 migration run once for each process and database path.
 A read uses a snapshot on a `query_only` connection and never takes the write lock.
 A read-only URI connection was rejected: it fails on a database that does not exist yet, and it needs the path quoted as a URI.
-Only one listing runs at a time, because each listing decodes every frozen declaration.
+Only one listing runs at a time, because each listing decodes every frozen declaration. *Amended by [ADR 0013](0013-content-addressed-campaign-storage.md): listings now read indexed records.*
 
 **Worker pass.** *Amended by [ADR 0021](0021-uploads-outside-the-worker-pass.md): uploads and Slurm queries no longer run under the campaign lock.* A failure while the Worker handles one campaign stays with that campaign.
 The campaign's `error` starts with the step that failed (`reconcile`, `placement`, `stage`, or `admission`) and clears when that step next succeeds.
@@ -56,7 +56,7 @@ An `observed_at` that is absent or malformed counts as stale.
 ## Not done
 
 - Slurm text parsers were not merged. After these moves each format has one parser in the controller; the collector's parsers run on the cluster and follow different rules.
-- The `/api/v1/cluster*` routes, `controller/snapshot.py`, and `lib/cluster_config.py` were left as they are. A client outside this repository can use those routes, so their removal is an owner decision.
+- The `/api/v1/cluster*` routes, `controller/snapshot.py`, and `lib/cluster_config.py` were left as they are. A client outside this repository can use those routes, so their removal is an owner decision. *Done in [ADR 0012](0012-retire-the-cluster-dashboard-routes.md).*
 - The sync pipeline keeps its order and its lock in the shell script (ADR 0003).
 
 ## Consequences

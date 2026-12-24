@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 356" width="760" height="356" role="img" aria-labelledby="title desc"><title id="title">Estimated queue wait for each GPU request</title><desc id="desc">A request that accepts any 24 GB GPU starts much sooner than a request for one GPU model.</desc><style>text{font-family:ui-sans-serif,system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif}.grid{stroke-width:1}.line,.line-red{fill:none;stroke-width:1.5}.line-red{stroke-width:2}.mark{stroke-width:2.5}.buffer{fill:none;stroke-dasharray:4 3}.t-title{font-size:15px;font-weight:600}.t-head{font-size:13px;font-weight:600}.t-body{font-size:12px;font-weight:400}.t-note{font-size:12px;font-weight:400}.t-value{font-size:12.5px;font-weight:600}.t-onblue{font-size:12px;font-weight:600}.t-onfill{font-size:12px;font-weight:600}.p-plain{stroke-width:1}.p-good{stroke-width:1.5}.p-bad{stroke-width:1.5}.p-open{stroke-width:1}.bg{fill:#ffffff;stroke:#d9d9d9}.grid{stroke:#ebebeb}.line{stroke:#8a8a8a}.line-red{stroke:#cf3031}.mark{stroke:#191919}.tip{fill:#8a8a8a}.tip-red{fill:#cf3031}.buffer{stroke:#8a8a8a}.t-title{fill:#191919}.t-head{fill:#191919}.t-body{fill:#191919}.t-note{fill:#626262}.t-value{fill:#191919}.t-onblue{fill:#ffffff}.t-onfill{fill:#191919}.p-plain{fill:#f6f6f6;stroke:#d9d9d9}.p-good{fill:#e8f8f4;stroke:#00b894}.p-bad{fill:#fdeeee;stroke:#cf3031}.p-open{fill:#ffffff;stroke:#d9d9d9}.f-blue{fill:#2370cd}.f-orange{fill:#f47230}.f-aqua{fill:#00b894}.f-gray{fill:#a3a3a3}.f-track{fill:#ececec}.f-red{fill:#cf3031}@media(prefers-color-scheme:dark){.bg{fill:#0d0d0d;stroke:#303030}.grid{stroke:#242424}.line{stroke:#7c7c7c}.line-red{stroke:#f0595a}.mark{stroke:#f2f2f2}.tip{fill:#7c7c7c}.tip-red{fill:#f0595a}.buffer{stroke:#7c7c7c}.t-title{fill:#f2f2f2}.t-head{fill:#f2f2f2}.t-body{fill:#f2f2f2}.t-note{fill:#a0a0a0}.t-value{fill:#f2f2f2}.t-onblue{fill:#0d0d0d}.t-onfill{fill:#0d0d0d}.p-plain{fill:#181818;stroke:#303030}.p-good{fill:#0a201c;stroke:#00a888}.p-bad{fill:#291314;stroke:#f0595a}.p-open{fill:#0d0d0d;stroke:#303030}.f-blue{fill:#338ced}.f-orange{fill:#e76624}.f-aqua{fill:#00a888}.f-gray{fill:#8c8c8c}.f-track{fill:#1c1c1c}.f-red{fill:#f0595a}}</style><defs><marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0L10 5L0 10z"/></marker><marker id="tip-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto"><path class="tip-red" d="M0 0L10 5L0 10z"/></marker></defs><rect class="bg" x=".5" y=".5" width="759" height="355" rx="10"/>
+<text class="t-title" x="24" y="32">Estimated queue wait for each GPU request</text>
+<text class="t-note" x="736" y="32" text-anchor="end">sbatch --test-only, 22 December 2026, 23:02 EST</text>
+<rect class="f-blue" x="24" y="48" width="11" height="11" rx="2.5"/>
+<text class="t-note" x="42" y="58">normal QOS</text>
+<rect class="f-aqua" x="134.72" y="48" width="11" height="11" rx="2.5"/>
+<text class="t-note" x="152.72" y="58">short QOS: 4 hours at most, one job at a time</text>
+<line class="grid" x1="196.0" x2="196.0" y1="74" y2="322"/>
+<text class="t-note" x="196" y="339" text-anchor="middle">now</text>
+<line class="grid" x1="335.2" x2="335.2" y1="74" y2="322"/>
+<text class="t-note" x="335.2" y="339" text-anchor="middle">10 min</text>
+<line class="grid" x1="434.7" x2="434.7" y1="74" y2="322"/>
+<text class="t-note" x="434.7" y="339" text-anchor="middle">1 h</text>
+<line class="grid" x1="538.0" x2="538.0" y1="74" y2="322"/>
+<text class="t-note" x="538" y="339" text-anchor="middle">6 h</text>
+<line class="grid" x1="618.4" x2="618.4" y1="74" y2="322"/>
+<text class="t-note" x="618.4" y="339" text-anchor="middle">1 day</text>
+<text class="t-head" x="24" y="90">1 GPU</text>
+<text class="t-body" x="182" y="115" text-anchor="end">only L40S, normal</text>
+<line class="line" x1="196" x2="600.7" y1="111" y2="111"/>
+<circle class="f-blue" cx="600.7" cy="111" r="6.5"/>
+<text class="t-value" x="614.7" y="115">17 h 42 min</text>
+<text class="t-body" x="182" y="141" text-anchor="end">any 24 GB GPU, normal</text>
+<line class="line" x1="196" x2="478.2" y1="137" y2="137"/>
+<circle class="f-blue" cx="478.2" cy="137" r="6.5"/>
+<text class="t-value" x="492.2" y="141">2 h 8 min</text>
+<text class="t-body" x="182" y="167" text-anchor="end">only L40S, short</text>
+<line class="line" x1="196" x2="425.5" y1="163" y2="163"/>
+<circle class="f-aqua" cx="425.5" cy="163" r="6.5"/>
+<text class="t-value" x="439.5" y="167">51 min</text>
+<text class="t-body" x="182" y="193" text-anchor="end">any 24 GB GPU, short</text>
+<line class="line" x1="196" x2="196.0" y1="189" y2="189"/>
+<circle class="f-aqua" cx="196.0" cy="189" r="6.5"/>
+<text class="t-value" x="210" y="193">immediately</text>
+<text class="t-head" x="24" y="218">4 GPUs on one node</text>
+<text class="t-body" x="182" y="243" text-anchor="end">only L40S, normal</text>
+<line class="line" x1="196" x2="630.0" y1="239" y2="239"/>
+<circle class="f-blue" cx="630.0" cy="239" r="6.5"/>
+<text class="t-value" x="644" y="243">29 h 20 min</text>
+<text class="t-body" x="182" y="269" text-anchor="end">only L40S, short</text>
+<line class="line" x1="196" x2="594.5" y1="265" y2="265"/>
+<circle class="f-aqua" cx="594.5" cy="265" r="6.5"/>
+<text class="t-value" x="608.5" y="269">15 h 55 min</text>
+<text class="t-body" x="182" y="295" text-anchor="end">any 24 GB GPU, short</text>
+<line class="line" x1="196" x2="340.3" y1="291" y2="291"/>
+<circle class="f-aqua" cx="340.3" cy="291" r="6.5"/>
+<text class="t-value" x="354.3" y="295">11 min</text>
+</svg>

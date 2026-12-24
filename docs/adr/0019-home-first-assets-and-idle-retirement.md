@@ -1,5 +1,7 @@
 # Keep assets on Unity at home first and retire them to Drive after 15 days without use
 
+Accepted on 2026-12-23.
+
 This amends the placement and lifetime rules in [ADR 0017](0017-persistent-unity-assets.md).
 
 ## Context

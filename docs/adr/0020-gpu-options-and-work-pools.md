@@ -1,5 +1,7 @@
 # Accept several GPU models in one job and let interchangeable jobs share one work list
 
+Accepted on 2026-12-23. Amends [ADR 0009](0009-headless-campaign-controller.md).
+
 ## Context
 
 A task named one GPU model, so it waited for that model while others were idle. A long study was cut into fixed shards. Each shard needed its own queue wait, and the slowest shard set the finish time. To ask for several models, a project had to submit copies of the same work and cancel the extra ones.

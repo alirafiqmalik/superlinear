@@ -1,56 +1,52 @@
-# Controller
+# Controller module map
 
-The controller accepts portable experiment campaigns and owns their execution on Unity.
-It records source snapshots, submission intents, hardware locks, attempts, scheduler observations, and artifact receipts.
-Projects keep scientific methods and evaluations in their own portable packages.
-Only their runner directory contains Unity-specific translation.
-
-```bash
-scripts/hpc-controller --fg --no-tailscale
-scripts/hpc-campaign configure backend.json
-scripts/hpc-campaign probe
-scripts/hpc-campaign plan request.json
-scripts/hpc-campaign submit request.json
-scripts/hpc-campaign watch campaign-id
-```
-
-The service needs no Node installation and serves no browser page.
-The controller binds to loopback by default.
-Its existing background process, user service, and Tailscale options remain available.
-SSH authentication uses the controller's configured alias and identity.
-
-The [campaign guide](../docs/backend-campaigns.md) defines the declaration, HTTP routes, state, and operator procedure.
-The [capability assessment](../docs/research/unity-backend-capabilities.md) records available live and historical cluster data.
-[ADR 0009](../docs/adr/0009-headless-campaign-controller.md) records the migration decision.
+See [architecture](../ARCHITECTURE.md) for the order of operations and [the campaign reference](../docs/backend-campaigns.md) for the HTTP contract.
 
 | Module | Responsibility |
 |---|---|
-| `campaign_contract.py` | Portable declaration checks and immutable bundle snapshots |
-| `campaign_store.py` | Campaign journal: the only code that opens `campaigns.db`; one transaction for each named operation; snapshot reads; schema setup once per process |
-| `campaign_planner.py` | Exact hardware fit, access, ceilings, and historical placement signals, checked against the Catalog that the caller passes |
-| `catalog.py` | Catalog: turns the survey output into a Catalog, stores it atomically and reads it, freshness at a given time, and the refresh schedule |
-| `cluster_access.py` | Cluster access: SSH alias and identity, the one SSH option set, agent and keyring restore, remote commands and rsync transfer; a local-shell transport for tests |
-| `campaign_slurm.py` | Slurm protocol over Cluster access: atomic staging, job scripts that carry the Attestation, Slurm receipts, artifact retrieval, and the Catalog survey command |
-| `hardware_class.py` | Hardware class: fingerprint, hardware lock and bind rule, evidence file names, and the controller check of an Attestation; no IO after import |
-| `attestation.py` | In-job Attestation and the match rule that the controller also uses; standard library only; job scripts carry its text |
-| `campaign_lifecycle.py` | Task, attempt, and campaign states; transitions and the fields they record, retry budget, and backoff; no IO |
-| `campaigns.py` | Worker passes: reconciliation, admission, retrieval, and cancellation; a campaign's failure is recorded on it and the pass goes on; one clock for the pass; slurm_adapter() gives a campaign its Slurm adapter |
-| `campaign_cli.py` | HTTP-only operator client |
-| `bundle_storage.py` | Content-addressed bundle objects on the controller host: publication, verification, and the staging archive ([ADR 0013](../docs/adr/0013-content-addressed-campaign-storage.md)) |
-| `storage_cli.py` | Local operator commands behind `scripts/hpc-campaign-storage`: import, retire, and orphan sweep of bundle objects |
-| `telemetry.py` | Existing optional telemetry archive schedule |
-| `http.py` | HTTP request seam |
-| `mcp_tools.py` | The one MCP endpoint at `/mcp` for every agent: tool schemas and JSON-RPC over stateless Streamable HTTP; each tool calls `http.handle`; loopback clients only |
-| `storage_index.py` | Storage index: quota readings, the scan schedule, `storage-index.db`, status by item and class, and removal of unused source snapshots |
-| `storage_scan.py` | The parallel, read-only scanner the controller writes to the cluster; standard library only |
-| `storage_index_cli.py` | HTTP-only client behind `scripts/hpc-storage` |
-| `serve.py` | Socket adapter and process lifecycle |
-| `cluster_session.py` | Cluster session: the login-node tmux protocol for scheduled telemetry samples |
-| `events.py` | Controller event log |
-
-The task worker remains independent of a browser or agent session.
-Its catalog refresh runs at the first pass with work and then every 15 minutes while campaigns need work.
-Its default scheduler poll runs every 30 seconds.
-No controller process remains on a login node. The storage scan is a detached, niced process that ends when its scan ends.
-Scientific commands run only inside Slurm allocations.
-
+| **Campaign** | |
+| [`campaign_contract.py`](campaign_contract.py) | Validate declarations and inventory the experiment bundle. |
+| [`campaign_store.py`](campaign_store.py) | Open the campaign journal and commit each operation in one transaction. |
+| [`campaign_lifecycle.py`](campaign_lifecycle.py) | Decide task transitions, attempt outcomes, and campaign state. |
+| [`campaign_planner.py`](campaign_planner.py) | Check hardware fit and policy limits, then rank eligible partitions. |
+| [`campaigns.py`](campaigns.py) | Accept campaigns, run the Worker, and handle cancellation. |
+| [`staging.py`](staging.py) | Claim campaigns, run Stagers, and recover interrupted uploads. |
+| [`hardware_class.py`](hardware_class.py) | Compare fingerprints, device bindings, and retrieved attestations. |
+| [`attestation.py`](attestation.py) | Record assigned GPUs and check them before the command runs. |
+| [`gpu_idle.py`](gpu_idle.py) | Stop a job at the GPU idle limit and write evidence. |
+| **Storage** | |
+| [`bundle_storage.py`](bundle_storage.py) | Publish and verify immutable bundle objects and build staging archives. |
+| [`storage_placement.py`](storage_placement.py) | Select an unmanaged location by quota pool and free space. |
+| [`managed_storage.py`](managed_storage.py) | Reserve scratch and result space and check lease coverage. |
+| [`managed_assets.py`](managed_assets.py) | Resolve asset pins, verify cached files, and prepare job bindings. |
+| [`asset_store.py`](asset_store.py) | Import, restore, promote, and retire persistent assets. |
+| [`scratch_lease.py`](scratch_lease.py) | Coordinate scratch allocation and release with the saved settings. |
+| [`scratch_site.py`](scratch_site.py) | Check ownership and inventory on Unity and run site commands. |
+| [`storage_policy.py`](storage_policy.py) | Read and update numeric storage limits and cleanup delays. |
+| [`storage_index.py`](storage_index.py) | Record quotas and scans, report growth, and reclaim unused snapshots. |
+| [`storage_scan.py`](storage_scan.py) | Measure owned roots on the login node without following symlinks. |
+| **Results** | |
+| [`result_archive.py`](result_archive.py) | Coordinate managed snapshots, retrieval, publication, and reclamation. |
+| [`result_snapshot.py`](result_snapshot.py) | Inspect and stage selected files on Unity. |
+| [`checkpoint_recovery.py`](checkpoint_recovery.py) | Preserve verified checkpoints while tasks run. |
+| [`project_results.py`](project_results.py) | List recorded attempts and verify individual artifact reads. |
+| [`drive_catalog.py`](drive_catalog.py) | Inventory, verify, and restore private Drive archives. |
+| [`drive_layout.py`](drive_layout.py) | Organize and verify Drive files by project and attempt. |
+| [`drive_transfer.py`](drive_transfer.py) | Select a transfer route and coordinate uploads, verification, and restores. |
+| [`drive_transfer_remote.py`](drive_transfer_remote.py) | Run the standalone Drive transfer protocol. |
+| **Cluster** | |
+| [`cluster_access.py`](cluster_access.py) | Check SSH identity, run remote commands, and transfer files. |
+| [`campaign_slurm.py`](campaign_slurm.py) | Stage source, build job scripts, submit, observe, cancel, collect, and survey Slurm. |
+| [`catalog.py`](catalog.py) | Save the Slurm survey and decide Catalog freshness and refresh times. |
+| [`cluster_session.py`](cluster_session.py) | Manage the login-node tmux session for telemetry samples. |
+| [`telemetry.py`](telemetry.py) | Schedule telemetry collection and synchronize the local archive. |
+| [`usage.py`](usage.py) | Compare project resource requests with Slurm records and GPU evidence. |
+| [`unity_usage_email.py`](unity_usage_email.py) | Read the account-wide Unity report from a configured mailbox. |
+| **Interfaces** | |
+| [`serve.py`](serve.py) | Start and stop the service and handle HTTP connections. |
+| [`http.py`](http.py) | Route HTTP requests and format responses. |
+| [`mcp_tools.py`](mcp_tools.py) | Define MCP tools and call the controller's HTTP handlers. |
+| [`campaign_cli.py`](campaign_cli.py) | Send campaign and result requests for `scripts/hpc-campaign`. |
+| [`storage_index_cli.py`](storage_index_cli.py) | Send Storage index requests for `scripts/hpc-storage`. |
+| [`storage_cli.py`](storage_cli.py) | Inspect, import, and retire local archives and sweep orphan bundle objects. |
+| [`events.py`](events.py) | Append controller activity to the event log. |

@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 372" width="760" height="372" role="img" aria-labelledby="title desc"><title id="title">Where files stay on Unity, and for how long</title><desc id="desc">Assets stay in the home root, or in the PI root when home is full, and move to Drive after the idle time. Results leave after each attempt.</desc><style>text{font-family:ui-sans-serif,system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif}.grid{stroke-width:1}.line,.line-red{fill:none;stroke-width:1.5}.line-red{stroke-width:2}.mark{stroke-width:2.5}.buffer{fill:none;stroke-dasharray:4 3}.t-title{font-size:15px;font-weight:600}.t-head{font-size:13px;font-weight:600}.t-body{font-size:12px;font-weight:400}.t-note{font-size:12px;font-weight:400}.t-value{font-size:12.5px;font-weight:600}.t-onblue{font-size:12px;font-weight:600}.t-onfill{font-size:12px;font-weight:600}.p-plain{stroke-width:1}.p-good{stroke-width:1.5}.p-bad{stroke-width:1.5}.p-open{stroke-width:1}.bg{fill:#ffffff;stroke:#d9d9d9}.grid{stroke:#ebebeb}.line{stroke:#8a8a8a}.line-red{stroke:#cf3031}.mark{stroke:#191919}.tip{fill:#8a8a8a}.tip-red{fill:#cf3031}.buffer{stroke:#8a8a8a}.t-title{fill:#191919}.t-head{fill:#191919}.t-body{fill:#191919}.t-note{fill:#626262}.t-value{fill:#191919}.t-onblue{fill:#ffffff}.t-onfill{fill:#191919}.p-plain{fill:#f6f6f6;stroke:#d9d9d9}.p-good{fill:#e8f8f4;stroke:#00b894}.p-bad{fill:#fdeeee;stroke:#cf3031}.p-open{fill:#ffffff;stroke:#d9d9d9}.f-blue{fill:#2370cd}.f-orange{fill:#f47230}.f-aqua{fill:#00b894}.f-gray{fill:#a3a3a3}.f-track{fill:#ececec}.f-red{fill:#cf3031}@media(prefers-color-scheme:dark){.bg{fill:#0d0d0d;stroke:#303030}.grid{stroke:#242424}.line{stroke:#7c7c7c}.line-red{stroke:#f0595a}.mark{stroke:#f2f2f2}.tip{fill:#7c7c7c}.tip-red{fill:#f0595a}.buffer{stroke:#7c7c7c}.t-title{fill:#f2f2f2}.t-head{fill:#f2f2f2}.t-body{fill:#f2f2f2}.t-note{fill:#a0a0a0}.t-value{fill:#f2f2f2}.t-onblue{fill:#0d0d0d}.t-onfill{fill:#0d0d0d}.p-plain{fill:#181818;stroke:#303030}.p-good{fill:#0a201c;stroke:#00a888}.p-bad{fill:#291314;stroke:#f0595a}.p-open{fill:#0d0d0d;stroke:#303030}.f-blue{fill:#338ced}.f-orange{fill:#e76624}.f-aqua{fill:#00a888}.f-gray{fill:#8c8c8c}.f-track{fill:#1c1c1c}.f-red{fill:#f0595a}}</style><defs><marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0L10 5L0 10z"/></marker><marker id="tip-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto"><path class="tip-red" d="M0 0L10 5L0 10z"/></marker></defs><rect class="bg" x=".5" y=".5" width="759" height="371" rx="10"/>
+<text class="t-title" x="24" y="32">Where files stay on Unity, and for how long</text>
+<text class="t-head" x="24" y="64">Assets: read many times</text>
+<rect class="p-plain" x="24" y="118" width="132" height="56" rx="7"/>
+<text class="t-head" x="90" y="134.5" text-anchor="middle">Asset</text>
+<text class="t-note" x="90" y="150.5" text-anchor="middle">model, runtime,</text>
+<text class="t-note" x="90" y="166.5" text-anchor="middle">image, dataset</text>
+<rect class="p-plain" x="204" y="118" width="132" height="56" rx="7"/>
+<text class="t-head" x="270" y="142.5" text-anchor="middle">Room in home?</text>
+<text class="t-note" x="270" y="158.5" text-anchor="middle">buffer stays free</text>
+<rect class="p-good" x="400" y="80" width="150" height="50" rx="7"/>
+<text class="t-head" x="475" y="101.5" text-anchor="middle">Home root</text>
+<text class="t-note" x="475" y="117.5" text-anchor="middle">jobs read it directly</text>
+<rect class="p-good" x="400" y="162" width="150" height="50" rx="7"/>
+<text class="t-head" x="475" y="183.5" text-anchor="middle">PI root</text>
+<text class="t-note" x="475" y="199.5" text-anchor="middle">jobs read it directly</text>
+<rect class="p-plain" x="628" y="118" width="108" height="56" rx="7"/>
+<text class="t-head" x="682" y="142.5" text-anchor="middle">Private Drive</text>
+<text class="t-note" x="682" y="158.5" text-anchor="middle">verified copy</text>
+<path class="line" d="M156 146H202" marker-end="url(#tip)"/>
+<path class="line" d="M336 138L398 107" marker-end="url(#tip)"/>
+<path class="line" d="M336 154L398 185" marker-end="url(#tip)"/>
+<text class="t-note" x="360" y="112" text-anchor="end">yes</text>
+<text class="t-note" x="360" y="190" text-anchor="end">no</text>
+<path class="line" d="M550 105L626 136" marker-end="url(#tip)"/>
+<path class="line" d="M550 187L626 156" marker-end="url(#tip)"/>
+<text class="t-note" x="556" y="150">idle time</text>
+<path class="line" d="M682 174V238H270V176" marker-end="url(#tip)"/>
+<text class="t-note" x="476" y="232" text-anchor="middle">a campaign pins it: restore one time</text>
+<text class="t-head" x="24" y="284">Results: written one time</text>
+<rect class="p-plain" x="24" y="300" width="170" height="50" rx="7"/>
+<text class="t-head" x="109" y="321.5" text-anchor="middle">Attempt output</text>
+<text class="t-note" x="109" y="337.5" text-anchor="middle">home or PI root</text>
+<rect class="p-good" x="290" y="300" width="180" height="50" rx="7"/>
+<text class="t-head" x="380" y="321.5" text-anchor="middle">Drive or local</text>
+<text class="t-note" x="380" y="337.5" text-anchor="middle">SHA-256 verified</text>
+<rect class="p-plain" x="566" y="300" width="170" height="50" rx="7"/>
+<text class="t-head" x="651" y="321.5" text-anchor="middle">Removed from Unity</text>
+<text class="t-note" x="651" y="337.5" text-anchor="middle">if you turn it on</text>
+<path class="line" d="M194 325H288" marker-end="url(#tip)"/>
+<path class="line" d="M470 325H564" marker-end="url(#tip)"/>
+<text class="t-note" x="241" y="317" text-anchor="middle">job ends</text>
+<text class="t-note" x="517" y="317" text-anchor="middle">delivered</text>
+</svg>

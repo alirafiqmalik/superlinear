@@ -6,7 +6,7 @@ This decision completes the "Not done" list of ADR 0011.
 ADR 0011 kept `/api/v1/cluster`, `/api/v1/cluster/queue`, `/api/v1/cluster/usage`, and `controller/snapshot.py`, because a client outside this repository could use them.
 The owner decided to remove them.
 No client in this repository calls these routes: the CLI, the MCP server, and the Worker use the campaign and telemetry routes.
-The routes served the retired dashboard (ADRs 0002 and 0006).
+The routes served the retired dashboard.
 
 ## Decisions
 
@@ -20,7 +20,7 @@ Data files are not deleted: `historical_usage.db` and `cluster-config.json` stay
 
 **Scripts that nothing starts.** `scripts/hpc-retention-gate` and `scripts/hpc-config-write` are deleted, with the functions that only they used (`retention.parse_deletions`, `retention.retention_decision`, `cluster_config.should_probe`).
 The remote prune keeps its own fully-summarised check (ADR 0007).
-`lib/cluster_config.py` stays, because rollup, the Planner, and `cluster-intel/migrate.py` use it.
+`lib/cluster_config.py` stays, because rollup, the Planner, and `cluster-intel/migrate.py` use it. *Amended in 0.33.0: the one-time tools `migrate.py` and `backfill_hardware.py` are deleted. Only the GPU type spelling was still in use, and it is now `lib/gpu_types.py`.*
 
 **Project runtime helper.** `controller/node_runtime.py` and `controller/runtime_integrity.py` moved to `examples/allocation-local-runtime/`.
 They stage one project's Lean runtime on a compute node, and the controller never imported them.

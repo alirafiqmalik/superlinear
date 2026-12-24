@@ -1,48 +1,42 @@
 # AGENTS.md
 
-Guidance for coding agents working in this repository.
-
 ## Read first
 
-- `CONTEXT.md`: the glossary. Use its terms; the "Retired terms" list names words to avoid.
-- `ARCHITECTURE.md`: ownership, execution flow, data stores, and limits.
-- `docs/adr/0009-headless-campaign-controller.md`: the current contract. ADRs 0001, 0002, 0006, and 0008 are superseded; read them only for history.
-- `docs/backend-campaigns.md`: the HTTP routes, the campaign JSON, and operator procedure.
-- `docs/research/unity-backend-capabilities.md`: what the cluster exposes, with its measurement limits. Do not claim data this file marks unknown.
+- Use the [glossary](CONTEXT.md). Avoid the retired terms.
+- Read [architecture](ARCHITECTURE.md) and the [controller module map](controller/README.md).
+- Follow [ADR 0009](docs/adr/0009-headless-campaign-controller.md). The missing ADR numbers belong to deleted records of retired designs; Git history has them.
+- Check the [campaign reference](docs/backend-campaigns.md) for declarations, routes, and recovery.
+- Respect the [Unity measurement limits](docs/research/unity-backend-capabilities.md). Leave unknowns unknown.
+- Report GPU allocations and step peaks separately. Neither measures time-weighted utilization.
 
-## Shape of the repository
+## Protect operator data
 
-- `controller/campaign_*.py`, `controller/campaigns.py`: the headless campaign service.
-- `controller/cluster_access.py`: how the controller reaches the cluster (SSH alias, identity, remote command, transfer); campaigns and telemetry share it.
-- `controller/telemetry.py`, `controller/cluster_session.py`, `cluster-intel/`: bounded telemetry collection and the local archive.
-- `controller/mcp_tools.py`, `skills/`: agent clients. The controller serves every MCP tool at `/mcp`; each tool is a call to its own HTTP routes. Do not add a per-session server or a second `.mcp.json` (ADR 0015).
-- `controller/storage_index.py`, `controller/storage_scan.py`, `controller/storage_index_cli.py`, `scripts/hpc-storage`: the Storage index (ADR 0014). Do not confuse it with `controller/bundle_storage.py` and `controller/storage_cli.py`, which keep campaign bundles on the controller host (ADR 0013).
-- `scripts/hpc-controller`, `scripts/hpc-campaign`: service and command clients.
+- Read, write, back up, or delete only under the owned roots in local, unshipped settings.
+- Never scan, change, or delete another user's folders in a shared allocation.
+- Home and PI are one storage layer for users and jobs. The controller fills home first and then uses PI. This is normal operation. Do not report it as a problem.
+- Use `unity_storage` or `scripts/hpc-storage` for storage questions. Both read the Storage index.
+- Never run `du`, `find`, or `ncdu` over the allocation. The [Unity storage page](https://docs.unity.rc.umass.edu/documentation/cluster_specs/storage/) is for reference only.
+- For Storage index reclamation, hold the staging lock and wait for the grace period. Keep snapshots that unfinished campaigns or staging claims use.
+- Show the reclamation plan and get approval before you apply it. Campaign completion alone never authorizes cleanup.
+- Never ship the maintainer's account, remote path, email, or home directory. Use placeholders.
 
-There is no dashboard, no project registration, no scaffold template, and no agent persona.
-Do not add project-side dispatchers; projects talk to the controller through their runner and campaign JSON.
+## Preserve controller rules
 
-## Rules
+- Keep the controller headless. Do not add project registration, dispatchers, templates, or agent personas.
+- Projects use a runner and campaign JSON. All agent clients share the controller's `/mcp` endpoint.
+- Route each tool through controller HTTP handlers. Never add a per-session server or a second `.mcp.json`.
+- Never upload or loop over Slurm queries under `campaigns.lock`. Batch observations before the lock.
+- Discard each temporary source upload before you publish the snapshot.
+- Reserve space once per unfinished campaign per shared quota pool under `campaigns.lock`.
+- A Stager reads without `campaigns.lock`. Its staging claim retains storage until all writers stop, even after cancellation.
 
-- GPU allocation counts and step high-water marks are not time-weighted utilization. Name them as allocation or peaks.
-- The [Unity storage page](https://docs.unity.rc.umass.edu/documentation/cluster_specs/storage/) is only for reference, it does not decide what to do.
-- On the cluster, read, write, back up, or delete only under the operator's owned roots. A shared group allocation also holds other users' folders: do not scan, change, or delete them. The operator keeps the owned roots in local, unshipped settings.
-- Never put the maintainer's account, remote path, email, or home directory into shipped files. `tests/test_shipping_safety.py` enforces placeholders.
-- Bump the version in both plugin manifests when shipped code changes. `scripts/release-check` enforces this.
-- Never delete a branch whose name matches `bkup/*`. Create a `bkup/*` branch only when the user explicitly asks.
+## Before a change
 
-| Rule | Enforcement |
-| --- | --- |
-| Never upload or query Slurm in a loop under `campaigns.lock`. | Stagers upload (ADR 0021), and one query before the lock covers every campaign. `tests/test_staging.py` accepts and cancels during an upload and during a query. |
-| Discard each temporary source upload before publishing the snapshot. | `SlurmAdapter.stage` removes the archive before publication. `tests/test_campaign_source_cache.py` checks successful staging, failed extraction, and retry after a lost reply. |
-| Every agent client uses the one MCP endpoint; no second server definition ships. | `tests/test_mcp_endpoint.py` checks both plugin manifests and the absence of a root `.mcp.json`. |
-| Answer storage questions from the Storage index, not a walk of the allocation. | `unity_storage` and `hpc-storage` read `storage-index.db`; reclamation removes only snapshots no unfinished campaign uses, after the grace period, under the staging lock (`tests/test_storage_index.py`). |
-| Count one reservation per unfinished campaign against its shared quota pool. | Acceptance selects storage under `campaigns.lock` and records the reservation with the campaign. A staging claim keeps the storage of an upload counted until every writer stopped (`tests/test_staging.py`). `tests/test_storage_placement.py` checks aliases, concurrent acceptance, retries, and terminal release. |
-
-## Agent skills
-
-Issues live in this repo's GitHub Issues, driven via the `gh` CLI. See `docs/agents/issue-tracker.md`.
-Triage label strings are in `docs/agents/triage-labels.md`.
-Domain docs conventions are in `docs/agents/domain.md`.
-Before you change the campaign Worker pass, the Stagers, admission capacity, submission intent, reconciliation, or cancel, read `.claude/skills/verify-campaign-worker/SKILL.md` and run its checks.
-Before changing campaign bundle publication, migration, or cleanup, run [the storage verification checks](.claude/skills/verify-campaign-storage/SKILL.md).
+- For Worker passes, Stagers, admission capacity, submission intent, reconciliation, or cancellation, read and run the [Worker checks](.claude/skills/verify-campaign-worker/SKILL.md).
+- For bundle publication, migration, or cleanup, read and run the [storage checks](.claude/skills/verify-campaign-storage/SKILL.md).
+- Never delete a broken variant from either verification suite.
+- Bump both plugin manifest versions for shipped code changes. Run `scripts/release-check`.
+- Generate figures with `python3 docs/assets/figures.py`. `tests/test_docs.py` checks figures and links.
+- Never delete a `bkup/*` branch. Create one only on explicit user request.
+- Use `gh` for [GitHub Issues](docs/agents/issue-tracker.md) and the [triage labels](docs/agents/triage-labels.md).
+- Follow the [domain conventions](docs/agents/domain.md). Record decisions in `docs/adr/` and flag conflicts with existing decisions.

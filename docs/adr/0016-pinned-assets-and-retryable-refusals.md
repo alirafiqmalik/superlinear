@@ -2,6 +2,7 @@
 
 [ADR 0017](0017-persistent-unity-assets.md) replaces the local-only source rule.
 [ADR 0018](0018-scratch-asset-verification.md) amends the full verification rule for unchanged scratch files.
+[ADR 0019](0019-home-first-assets-and-idle-retirement.md) adds home-first placement and idle retirement.
 
 Accepted on 2026-12-20.
 
