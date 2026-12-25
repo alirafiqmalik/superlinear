@@ -37,6 +37,7 @@ Never put credentials in declarations, bundles, arguments, environment variables
 | Field | Meaning |
 |---|---|
 | `campaign_id` | Durable identity of the declaration and experiment bundle |
+| `cluster` | SSH alias of the cluster for this campaign. A name other than the configured `ssh_host` fails. Default: the configured cluster. |
 | `bundle.path` | Existing directory on the controller host. Use an absolute path. Relative paths resolve against the controller's working directory. |
 | `bundle.exclude` | Extra patterns for file and directory names or relative paths. Default `[]`. |
 | `bundle.sha256` | Optional pin for the ordered inventory of paths, modes, sizes, and file digests |
@@ -125,6 +126,7 @@ An identifier starts with an ASCII letter or digit and can also contain dots, un
 |---|---|---|---|
 | `ssh_host` | `unity` | SSH alias, identifier up to 64 characters | New |
 | `ssh_identity` | `""` | Single-line key path up to 512 characters. Empty uses telemetry identity or SSH config. | New |
+| `manual_login_hosts` | `[]` | SSH aliases that need a person at each login. The controller uses only an [open login](guides/ssh-access.md#use-a-cluster-with-a-manual-login) to them. | Live |
 | `account` | `""` | Slurm identifier required for probe and acceptance | New |
 | `remote_root` | `""` | Absolute owned directory without whitespace or parent traversal for fixed placement | New |
 | `storage_locations` | `[]` | Ordered [locations](managed-campaign-storage.md#placement-without-managed-storage). Empty with managed storage. | New |

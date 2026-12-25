@@ -13,7 +13,7 @@ import time
 from lib import telemetry_archive
 from lib.gpu_types import canonical_gpu_type
 from controller import catalog
-from controller.campaign_contract import expand_nodes, inventory, validate
+from controller.campaign_contract import CampaignError, expand_nodes, inventory, validate
 
 
 def _percentile(values, fraction):
@@ -182,14 +182,23 @@ def select(resources, settings, observed=UNREAD, *, now=None, partition_nodes=No
             "gpu_utilization": None, "estimate_note": "Accounting wait percentiles describe prior workloads, not a guarantee. Submit now; Slurm backfill decides start time."}
 
 
+def fit_to_cluster(specification, settings):
+    """Fit a validated declaration to the configured cluster, in place. The plan and the acceptance of a new
+    campaign both do this, after the request identity is known, so the identity depends only on the declaration."""
+    cluster = settings["ssh_host"]
+    if specification.get("cluster", cluster) != cluster:
+        raise CampaignError(f"cluster {specification['cluster']!r} is not configured; this controller uses {cluster!r}")
+
+
 def plan(raw, settings):
     specification = validate(raw)
+    fit_to_cluster(specification, settings)
     bundle = inventory(specification["bundle"])
     observed = catalog.load()
     partition_nodes, profiles = nodes_by_partition(observed), {}
     tasks = [{"task_id": task["task_id"], "model_class": task.get("model_class"), "resources": task["resources"],
               "placement": select(task["resources"], settings, observed, partition_nodes=partition_nodes, profiles=profiles)}
              for task in specification["tasks"]]
-    return {"schema_version": 1, "campaign_id": specification["campaign_id"], "bundle": bundle, "tasks": tasks,
+    return {"schema_version": 1, "campaign_id": specification["campaign_id"], "cluster": settings["ssh_host"], "bundle": bundle, "tasks": tasks,
             "ready": all(t["placement"]["selected_partitions"] and not t["placement"]["warnings"] for t in tasks),
             "max_concurrent": specification["max_concurrent"], "max_attempts": specification["max_attempts"]}

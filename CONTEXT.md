@@ -100,6 +100,14 @@ _Avoid_: notification, message
 
 ## Cluster and telemetry
 
+**Cluster**<br>
+A Slurm system that the controller reaches through one SSH alias. The alias is the name of the cluster in a declaration.<br>
+_Avoid_: backend, site
+
+**Manual login**<br>
+An SSH login that needs a person. The controller uses it while it is open and never starts it.<br>
+_Avoid_: interactive session
+
 **Cluster access**<br>
 The SSH identity, alias, agent, remote commands, and file transfers that every part of the controller uses to reach Unity.<br>
 _Avoid_: connection, tunnel, SSH session

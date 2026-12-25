@@ -3,8 +3,7 @@
 One SSH alias and identity, the agent that holds the unlocked key, a bounded
 remote command, and file transfer. Two transports share one shape: `Ssh`
 (OpenSSH and rsync) and `LocalShell` (this machine's bash and rsync, for
-tests). Each command line equals the one the controller sent before this
-module existed; ARCHITECTURE.md, "Cluster access", says why the variants stay.
+tests). `_login_options` limits every command to a cluster with a manual login.
 """
 
 from __future__ import annotations
@@ -22,6 +21,11 @@ from typing import Sequence
 
 SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3")
 _CONNECT_OPTIONS = SSH_OPTIONS[:4]
+# Some clusters need a person at each login. ssh uses the login that this person opened, which the alias names
+# with ControlPath. Without an open login, ssh runs this ProxyCommand in place of a connection. ControlPersist=no
+# keeps the message: ssh hides it when the alias sets ControlPersist.
+_OPEN_LOGIN_ONLY = ("-o", "ControlMaster=no", "-o", "ControlPersist=no", "-o",
+                    'ProxyCommand=echo "The SSH login to %n is closed. Run this command in a terminal: ssh %n" >&2')
 PROBE_WAIT_S = 15
 TRANSFER_WAIT_S = 300
 
@@ -127,6 +131,12 @@ def _run_transfer(argv, *, timeout, env):
     return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
 
 
+def _login_options(host: str) -> tuple[str, ...]:
+    """The limit on logins to this host. Every command that the controller runs uses these options."""
+    from controller import campaigns
+    return _OPEN_LOGIN_ONLY if host in campaigns.settings()["manual_login_hosts"] else ()
+
+
 def _ssh_words(identity: str, options=SSH_OPTIONS, *, identity_first: bool = True) -> list[str]:
     """`ssh`, the pinned identity, and the options; the host and command follow."""
     pinned = ["-i", identity] if identity else []
@@ -146,10 +156,10 @@ def ssh_argv(host, identity="") -> list[str]:
     return [*_ssh_words(clean_ssh_identity(identity), ()), clean_ssh_host(host)]
 
 
-def rsync_rsh(identity: str) -> str:
+def rsync_rsh(host: str, identity: str) -> str:
     """The `ssh` command that the telemetry pull's rsync and remote prune use."""
     ident = clean_ssh_identity(identity)
-    return shlex.join(_ssh_words(str(Path(ident).expanduser()) if ident else ""))
+    return shlex.join(_ssh_words(str(Path(ident).expanduser()) if ident else "", (*SSH_OPTIONS, *_login_options(host))))
 
 
 _HOST_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -480,18 +490,21 @@ class Ssh:
             self._env = _ssh_config(self.host)[1]
         return self._env
 
+    def _words(self):
+        return _ssh_words(self.identity, (*SSH_OPTIONS, *_login_options(self.host)), identity_first=False)
+
     def run(self, command, *, timeout, input=None):
-        return _run_command([*_ssh_words(self.identity, identity_first=False), self.host, command],
-                            input=input, timeout=timeout, env=self._agent())
+        return _run_command([*self._words(), self.host, command], input=input, timeout=timeout, env=self._agent())
 
     def run_script(self, script, *, timeout):
-        return subprocess.run(["timeout", "--foreground", str(int(timeout)), *_ssh_words(self.identity), self.host, "bash", "-s"],
+        words = _ssh_words(self.identity, (*SSH_OPTIONS, *_login_options(self.host)))
+        return subprocess.run(["timeout", "--foreground", str(int(timeout)), *words, self.host, "bash", "-s"],
                               input=script, capture_output=True, text=True)
 
     def transfer(self, local, remote, *, pull=False, include=(), timeout=TRANSFER_WAIT_S):
         remote_spec = self.host + ":" + remote
         endpoints = [remote_spec, str(local)] if pull else [str(local), remote_spec]
-        return _run_transfer([*_rsync_words(include), "-e", shlex.join(_ssh_words(self.identity, identity_first=False)), *endpoints],
+        return _run_transfer([*_rsync_words(include), "-e", shlex.join(self._words()), *endpoints],
                              timeout=timeout, env=self._agent())
 
 
@@ -523,7 +536,7 @@ def check_access(host: str, identity: str = "") -> dict:
     ident = clean_ssh_identity(identity)
     argv = [
         "timeout", "--foreground", str(PROBE_WAIT_S),
-        *_ssh_words(ident, _CONNECT_OPTIONS), dest,
+        *_ssh_words(ident, (*_CONNECT_OPTIONS, *_login_options(dest))), dest,
         "echo", "unity-ok",
     ]
     try:

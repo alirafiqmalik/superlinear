@@ -215,7 +215,7 @@ def _route(method: str, path: str, req: Request) -> Response:
             "version": mcp_tools.version(),
             "mcp": "/mcp",
             "campaign_schema_version": 1,
-            "capabilities": ["gpu_request_by_constraint", "gpu_options", "work_pool", "squashfs_assets"],
+            "capabilities": ["gpu_request_by_constraint", "gpu_options", "work_pool", "squashfs_assets", "cluster"],
             "ssh": {
                 "needs_passphrase": ssh.get("needs_passphrase"),
                 "key_path": ssh.get("key_path") or "",

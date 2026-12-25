@@ -13,6 +13,7 @@ This page defines the contract between a project runner and the controller in [m
 | `bundle.exclude` | Optional list of exclusion patterns. Credential names are always excluded. |
 | `storage_bytes` | Integer, at least the bundle size. Peak scratch writes for concurrent tasks and retries (extraction, logs, caches, working outputs, one temporary copy of the largest checkpoint), excluding assets (section 3.3). |
 | `result_storage` | Optional `auto` (default), `gdrive`, or `local`. See [project result storage](managed-campaign-storage.md#project-result-storage). |
+| `cluster` | Optional SSH alias of the configured cluster. Any other name gives HTTP 400. Send it only if the `capabilities` of the [health route](backend-campaigns.md#http-routes) list `cluster`. An older controller ignores it. |
 | `result_bytes` | Positive integer. Sum of all retained attempt copies (outputs and checkpoints). |
 | `assets` | Optional list of unique asset names matching `[A-Z][A-Z0-9_]{0,63}` in the operator catalog. |
 | `asset_sha256` | Required when `assets` is nonempty. Map `{"NAME": "<64 lowercase hex digits>"}` matching `assets` exactly. |

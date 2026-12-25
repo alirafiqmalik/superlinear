@@ -27,7 +27,7 @@ from controller import managed_assets, managed_storage, scratch_lease, storage_i
 from controller.campaign_slurm import SlurmAdapter
 from controller.cluster_access import clean_ssh_host, clean_ssh_identity
 
-DEFAULTS = {"ssh_host": "unity", "ssh_identity": "", "account": "", "remote_root": "", "storage_locations": [], "allowed_partitions": ["gpu", "gpu-preempt"],
+DEFAULTS = {"ssh_host": "unity", "ssh_identity": "", "manual_login_hosts": [], "account": "", "remote_root": "", "storage_locations": [], "allowed_partitions": ["gpu", "gpu-preempt"],
             "managed_storage": {}, "automatic_scratch": False, "scratch_idle_seconds": 0, "asset_idle_seconds": 0, "automatic_reclaim": False,
             "cpu_partitions": ["cpu", "cpu-preempt"], "qos": "normal", "mail_user": "", "poll_seconds": 30, "catalog_max_age_seconds": 3600,
             "max_active_tasks": 32, "max_active_gpus": 32, "max_new_tasks_per_pass": 4, "max_concurrent_stagings": 3, "admission_budget_seconds": 10, "allow_preemptible": True, "sample_gpu_metrics": True, "gpu_idle_limit_seconds": gpu_idle.DEFAULT_LIMIT_SECONDS, "retry_backoff_seconds": 60, "max_fetch_attempts": 5, "storage_index": {}}
@@ -114,6 +114,9 @@ def _configure(changes):
         contract._positive(value[key], key, 2**31 - 1, 0)
     value["ssh_host"] = clean_ssh_host(value["ssh_host"])
     value["ssh_identity"] = clean_ssh_identity(value["ssh_identity"])
+    if not isinstance(value["manual_login_hosts"], list) or not all(value["manual_login_hosts"]):
+        raise contract.CampaignError("manual_login_hosts must be a list of SSH config aliases")
+    value["manual_login_hosts"] = [clean_ssh_host(host) for host in value["manual_login_hosts"]]
     recipient = value["mail_user"]
     if not isinstance(recipient, str) or (recipient and (
             len(recipient) > 254 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", recipient))):
@@ -228,9 +231,10 @@ def _accept(specification, bundle, request_hash):
             if conflict is not None:
                 raise contract.Conflict(f"model_class {conflict} is locked to different hardware; use an explicit new scientific regime")
             live = settings()
+            planner.fit_to_cluster(specification, live)
             backend = live.copy()
             automatic = backend.pop("automatic_scratch")
-            for key in ("scratch_idle_seconds", "asset_idle_seconds", "automatic_reclaim"):
+            for key in ("scratch_idle_seconds", "asset_idle_seconds", "automatic_reclaim", "manual_login_hosts"):
                 backend.pop(key)
             locations = storage_placement.parse_locations(backend.pop("storage_locations"))
             managed = managed_storage.parse(backend.pop("managed_storage"))

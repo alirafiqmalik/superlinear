@@ -129,7 +129,9 @@ Only a single-model request also binds the observed device names and memory.
 ## Cluster access
 
 Every part of the controller reaches Unity through Cluster access.
-The production transport runs commands, sends scripts, and transfers files through the configured SSH alias. Tests run the same protocols with local Bash and rsync.
+The production transport runs commands, sends scripts, and transfers files through the configured SSH alias.
+For a cluster with a [manual login](docs/guides/ssh-access.md#use-a-cluster-with-a-manual-login), no command starts a login.
+Tests run the same protocols with local Bash and rsync.
 The health route checks identity locally. The [SSH test](docs/guides/ssh-access.md) connects to Unity.
 
 ## Catalog
