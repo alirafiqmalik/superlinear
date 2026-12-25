@@ -125,12 +125,13 @@ The journal locks each GPU model class to a fingerprint across campaigns.
 One exact GPU model uses typed GRES. A list of [GPU options](docs/backend-campaigns.md#accept-several-gpu-models) uses an untyped count and a feature constraint. The fingerprint covers the whole list. The attestation records the assigned model.
 The job and controller use the same [device match rule](controller/attestation.py) before the command and after retrieval.
 Only a single-model request also binds the observed device names and memory.
+A [minimum GPU memory](docs/backend-campaigns.md#let-the-cluster-choose-the-gpu) names no hardware. The Planner fits it to the configured cluster as GPU options, and the fingerprint covers the request.
 
 ## Cluster access
 
 Every part of the controller reaches Unity through Cluster access.
 The production transport runs commands, sends scripts, and transfers files through the configured SSH alias.
-Campaign commands and transfers [share one connection](docs/guides/ssh-access.md#share-one-connection). For a cluster with a manual login, no command starts a login.
+Campaign commands and transfers [share one connection](docs/guides/ssh-access.md#share-one-connection). For a cluster with a manual login, no command starts a login. See [ADR 0022](docs/adr/0022-cluster-name-neutral-gpu-request-shared-connection.md).
 Tests run the same protocols with local Bash and rsync.
 The health route checks identity locally. The [SSH test](docs/guides/ssh-access.md) connects to Unity.
 

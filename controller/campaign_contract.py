@@ -95,15 +95,30 @@ def _device(value, subject):
     value["expected_gpu_memory_mb"] = _positive(value.get("expected_gpu_memory_mb"), "expected_gpu_memory_mb", 1048576)
 
 
+ONE_GPU_MODEL = ("gpu_type", "expected_gpu_name", "expected_gpu_memory_mb", "expected_gpu_uuid", "gpu_request_by_constraint")
+
+
+def _neutral_gpus(resources):
+    """A GPU request that any cluster can fit: a count and a minimum memory. The cluster gives the rest."""
+    _positive(resources["min_gpu_memory_mb"], "min_gpu_memory_mb", 1048576)
+    if not resources["gpu_count"]:
+        raise CampaignError("resources.min_gpu_memory_mb requires gpu_count")
+    named = [key for key in (*ONE_GPU_MODEL, "gpu_options", "constraint", "partitions", "nodelist", "qos") if resources.get(key)]
+    if named:
+        raise CampaignError("resources.min_gpu_memory_mb lets the cluster choose the hardware; remove " + ", ".join(named))
+
+
 def _gpu_options(resources):
+    if set(ONE_GPU_MODEL) & resources.keys():
+        raise CampaignError("resources.gpu_options replaces gpu_type, the expected_gpu fields and gpu_request_by_constraint")
+    return gpu_models(resources["gpu_options"], "resources.gpu_options")
+
+
+def gpu_models(options, field):
     """The GPU models that one job accepts. Slurm gives the first free one, and the job attests which one it got.
     `feature` is the node feature that selects the model, when the GPU type alone does not (two A100 sizes)."""
-    options = resources["gpu_options"]
-    fixed = {"gpu_type", "expected_gpu_name", "expected_gpu_memory_mb", "expected_gpu_uuid", "gpu_request_by_constraint"}
-    if fixed & resources.keys():
-        raise CampaignError("resources.gpu_options replaces gpu_type, the expected_gpu fields and gpu_request_by_constraint")
     if not isinstance(options, list) or not 1 <= len(options) <= 32:
-        raise CampaignError("resources.gpu_options must list 1 to 32 GPU models")
+        raise CampaignError(f"{field} must list 1 to 32 GPU models")
     for option in options:
         if (not isinstance(option, dict)
                 or option.keys() - {"feature"} != {"gpu_type", "expected_gpu_name", "expected_gpu_memory_mb"}):
@@ -113,7 +128,7 @@ def _gpu_options(resources):
         if not isinstance(option["feature"], str) or not TOKEN.fullmatch(option["feature"]):
             raise CampaignError("a GPU option feature must be one node feature")
     if len({option["feature"] for option in options}) != len(options):
-        raise CampaignError("resources.gpu_options must not repeat a node feature")
+        raise CampaignError(f"{field} must not repeat a node feature")
     return sorted(options, key=lambda option: option["feature"])
 
 
@@ -208,11 +223,13 @@ def validate(raw, *, check_storage=True):
             raise CampaignError("constraint supports exact features joined with '&'")
         expand_nodes(_optional(resources, "nodelist", r"[A-Za-z0-9_.\[\],-]+", "nodelist must be a Slurm node list"))
         _optional(resources, "expected_gpu_uuid", TOKEN, "expected_gpu_uuid must be a device identifier")
+        if "min_gpu_memory_mb" in resources:
+            _neutral_gpus(resources)
         if resources["gpu_count"]:
             safe_id(task.get("model_class"), "model_class")
             if "gpu_options" in resources:
                 resources["gpu_options"] = _gpu_options(resources)
-            else:
+            elif "min_gpu_memory_mb" not in resources:
                 gpu_type = resources.get("gpu_type")
                 by_constraint = resources.get("gpu_request_by_constraint", False)
                 if not isinstance(by_constraint, bool):

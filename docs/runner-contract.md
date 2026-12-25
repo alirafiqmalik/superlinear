@@ -25,7 +25,7 @@ This page defines the contract between a project runner and the controller in [m
 | `tasks[].outputs` | Required nonempty list of relative file paths (section 5). |
 | `tasks[].checkpoints` | Optional list of relative file paths. |
 | `tasks[].container` | Optional. Must name a declared asset of kind `image`. |
-| `tasks[].resources` | `gpu_count` `0` for CPU. `gpu_options` [accepts several GPU models](backend-campaigns.md#accept-several-gpu-models). `cpus`, `memory_mb`, `walltime_seconds`, `partitions`, and `qos` follow the [campaign contract](backend-campaigns.md#declare-a-campaign). |
+| `tasks[].resources` | `gpu_count` `0` for CPU. `min_gpu_memory_mb` [lets the cluster choose the GPU](backend-campaigns.md#let-the-cluster-choose-the-gpu). `gpu_options` [accepts several GPU models](backend-campaigns.md#accept-several-gpu-models). `cpus`, `memory_mb`, `walltime_seconds`, `partitions`, and `qos` follow the [campaign contract](backend-campaigns.md#declare-a-campaign). |
 | `tasks[].depends_on` | Orders tasks inside one campaign without sharing outputs. To feed outputs into a later campaign, retrieve, verify, and copy them into the later bundle. |
 
 Unknown top-level keys are stored with the declaration and affect `request_hash` (section 7).

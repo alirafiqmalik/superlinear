@@ -27,7 +27,7 @@ from controller import managed_assets, managed_storage, scratch_lease, storage_i
 from controller.campaign_slurm import SlurmAdapter
 from controller.cluster_access import clean_ssh_host, clean_ssh_identity
 
-DEFAULTS = {"ssh_host": "unity", "ssh_identity": "", "manual_login_hosts": [], "account": "", "remote_root": "", "storage_locations": [], "allowed_partitions": ["gpu", "gpu-preempt"],
+DEFAULTS = {"ssh_host": "unity", "ssh_identity": "", "manual_login_hosts": [], "account": "", "remote_root": "", "storage_locations": [], "gpu_models": [], "allowed_partitions": ["gpu", "gpu-preempt"],
             "managed_storage": {}, "automatic_scratch": False, "scratch_idle_seconds": 0, "asset_idle_seconds": 0, "automatic_reclaim": False,
             "cpu_partitions": ["cpu", "cpu-preempt"], "qos": "normal", "mail_user": "", "poll_seconds": 30, "catalog_max_age_seconds": 3600,
             "max_active_tasks": 32, "max_active_gpus": 32, "max_new_tasks_per_pass": 4, "max_concurrent_stagings": 3, "admission_budget_seconds": 10, "allow_preemptible": True, "sample_gpu_metrics": True, "gpu_idle_limit_seconds": gpu_idle.DEFAULT_LIMIT_SECONDS, "retry_backoff_seconds": 60, "max_fetch_attempts": 5, "storage_index": {}}
@@ -136,6 +136,8 @@ def _configure(changes):
         raise contract.CampaignError(str(exc)) from exc
     if managed and (value["storage_locations"] or index["auto_reclaim"]):
         raise contract.CampaignError("managed_storage requires empty storage_locations and disabled auto_reclaim")
+    if value["gpu_models"] != []:
+        value["gpu_models"] = contract.gpu_models(value["gpu_models"], "gpu_models")
     for key in ("allowed_partitions", "cpu_partitions"):
         if not isinstance(value[key], list) or not value[key] or not all(isinstance(p, str) and contract.TOKEN.fullmatch(p) for p in value[key]):
             raise contract.CampaignError(f"{key} must contain partition names")
@@ -234,7 +236,7 @@ def _accept(specification, bundle, request_hash):
             planner.fit_to_cluster(specification, live)
             backend = live.copy()
             automatic = backend.pop("automatic_scratch")
-            for key in ("scratch_idle_seconds", "asset_idle_seconds", "automatic_reclaim", "manual_login_hosts"):
+            for key in ("scratch_idle_seconds", "asset_idle_seconds", "automatic_reclaim", "manual_login_hosts", "gpu_models"):
                 backend.pop(key)
             locations = storage_placement.parse_locations(backend.pop("storage_locations"))
             managed = managed_storage.parse(backend.pop("managed_storage"))

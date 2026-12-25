@@ -21,9 +21,10 @@ FINGERPRINT_KEYS = ("gpu_type", "gpu_count", "constraint", "expected_gpu_name", 
 
 
 def fingerprint(resources):
-    """The Hardware class of one task's validated resources. A list of accepted GPU models is one class."""
-    options = {"gpu_options": resources["gpu_options"]} if "gpu_options" in resources else {}
-    return {**{key: resources.get(key) for key in FINGERPRINT_KEYS}, **options}
+    """The Hardware class of one task's validated resources. A list of accepted GPU models is one class.
+    So is a minimum GPU memory, whatever models a cluster gives for it."""
+    several = next(({key: resources[key]} for key in ("min_gpu_memory_mb", "gpu_options") if key in resources), {})
+    return {**{key: resources.get(key) for key in FINGERPRINT_KEYS}, **several}
 
 
 def lock_text(resources):
