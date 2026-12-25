@@ -98,4 +98,5 @@ def ssh_tools(tmp_path_factory, monkeypatch):
     handle.record("ssh", "ssh-add", "ssh-keygen", "ssh-agent", "busctl", "secret-tool")
     monkeypatch.setenv("PATH", f"{d}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("UNITY_TEST_TOOLS", str(d))
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
     return handle

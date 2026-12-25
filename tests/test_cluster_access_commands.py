@@ -11,6 +11,7 @@ from controller.campaign_slurm import SlurmAdapter
 
 
 O = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
+SHARED = ["-o", "ControlMaster=auto", "-o", "ControlPath=/tmp/unity-hpc-%C", "-o", "ControlPersist=600"]
 MANUAL = ["-o", "ControlMaster=no", "-o", "ControlPersist=no", "-o",
           'ProxyCommand=echo "The SSH login to %n is closed. Run this command in a terminal: ssh %n" >&2']
 
@@ -37,13 +38,16 @@ def recorded(ssh_tools, monkeypatch, tmp_path, tmp_data_dir):
 
 @pytest.mark.parametrize("operation", ["collect", "close", "check", "slurm_input", "slurm_cancel", "push", "pull", "pull_env"])
 @pytest.mark.parametrize("identity", ["", "~/.ssh/k x"], ids=["config-identity", "saved-identity"])
-@pytest.mark.parametrize("connection", ["separate", "manual"])
+@pytest.mark.parametrize("connection", ["separate", "shared", "manual"])
 def test_command_line_is_unchanged(recorded, operation, identity, connection, tmp_path, monkeypatch):
-    """A manual login limits every command."""
+    """Only the Slurm protocol shares a connection. A manual login limits every command."""
     ssh_tools, seen = recorded
+    if connection != "separate":
+        monkeypatch.setenv("XDG_RUNTIME_DIR", "/tmp")
     if connection == "manual":
         campaigns.configure({"manual_login_hosts": ["alias-x"]})
     M = MANUAL if connection == "manual" else []
+    S = M or (SHARED if connection == "shared" else [])
     P = ["-i", identity] if identity else []
     inherited = "/tmp/rec-inherited.sock"
     agent = "/tmp/rec-agent.sock"
@@ -87,21 +91,29 @@ def test_command_line_is_unchanged(recorded, operation, identity, connection, tm
         spies = [("ssh", 5, "inherited", None)]
         if operation == "slurm_input":
             adapter.command("echo hi", timeout=7, input="BODY")
-            expected.append((["ssh", *O, *M, *P, "alias-x", "export PAGER=NONE TZ=UTC LC_ALL=C; echo hi"], "BODY", agent))
+            expected.append((["ssh", *O, *S, *P, "alias-x", "export PAGER=NONE TZ=UTC LC_ALL=C; echo hi"], "BODY", agent))
             spies.append(("ssh", 7, "agent", "BODY"))
         elif operation == "slurm_cancel":
             adapter.cancel(["1", "2"])
-            expected.append((["ssh", *O, *M, *P, "alias-x", "export PAGER=NONE TZ=UTC LC_ALL=C; timeout 20 scancel 1 2"], "", agent))
+            expected.append((["ssh", *O, *S, *P, "alias-x", "export PAGER=NONE TZ=UTC LC_ALL=C; timeout 20 scancel 1 2"], "", agent))
             spies.append(("ssh", 30, "agent", None))
         elif operation == "push":
             adapter.transfer(tmp_path / "f", "/r/x")
-            expected.append((["rsync", "-a", "--safe-links", "--protect-args", "-e", shlex.join(["ssh", *O, *M, *P]), str(tmp_path / "f"), "alias-x:/r/x"], "", agent))
+            expected.append((["rsync", "-a", "--safe-links", "--protect-args", "-e", shlex.join(["ssh", *O, *S, *P]), str(tmp_path / "f"), "alias-x:/r/x"], "", agent))
             spies.append(("rsync", 300, "agent", None))
         elif operation == "pull":
             adapter.transfer(tmp_path / "d", "/r/out/", pull=True, include=["/a/", "/a/b.json"])
-            expected.append((["rsync", "-a", "--safe-links", "--protect-args", "--include", "/a/", "--include", "/a/b.json", "--exclude", "*", "-e", shlex.join(["ssh", *O, *M, *P]), "alias-x:/r/out/", str(tmp_path / "d")], "", agent))
+            expected.append((["rsync", "-a", "--safe-links", "--protect-args", "--include", "/a/", "--include", "/a/b.json", "--exclude", "*", "-e", shlex.join(["ssh", *O, *S, *P]), "alias-x:/r/out/", str(tmp_path / "d")], "", agent))
             spies.append(("rsync", 300, "agent", None))
     calls = ssh_tools.calls()
     assert [(c["argv"], c["stdin"], c["env"].get("SSH_AUTH_SOCK")) for c in calls] == expected
     assert [(c["tool"], c["timeout"], c["env"], c["input"]) for c in seen] == spies
     assert all("src-host" not in c["argv"] for c in calls)
+
+
+@pytest.mark.parametrize("directory", ["", "/no/such/directory", "/tmp/" + "x" * 35])
+def test_a_directory_that_cannot_hold_the_socket_gives_separate_connections(monkeypatch, tmp_data_dir, directory):
+    if len(directory) == 40:
+        monkeypatch.setattr(cluster_access.os, "access", lambda path, mode: True)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", directory)
+    assert cluster_access._connection_options("alias-x") == ()

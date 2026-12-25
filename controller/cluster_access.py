@@ -4,6 +4,7 @@ One SSH alias and identity, the agent that holds the unlocked key, a bounded
 remote command, and file transfer. Two transports share one shape: `Ssh`
 (OpenSSH and rsync) and `LocalShell` (this machine's bash and rsync, for
 tests). `_login_options` limits every command to a cluster with a manual login.
+`_connection_options` lets the Slurm protocol share one connection.
 """
 
 from __future__ import annotations
@@ -26,6 +27,8 @@ _CONNECT_OPTIONS = SSH_OPTIONS[:4]
 # keeps the message: ssh hides it when the alias sets ControlPersist.
 _OPEN_LOGIN_ONLY = ("-o", "ControlMaster=no", "-o", "ControlPersist=no", "-o",
                     'ProxyCommand=echo "The SSH login to %n is closed. Run this command in a terminal: ssh %n" >&2')
+SHARED_IDLE_S = 600
+SHARED_DIRECTORY_MAX = 39  # ssh adds up to 68 characters, and a socket path has at most 107
 PROBE_WAIT_S = 15
 TRANSFER_WAIT_S = 300
 
@@ -135,6 +138,16 @@ def _login_options(host: str) -> tuple[str, ...]:
     """The limit on logins to this host. Every command that the controller runs uses these options."""
     from controller import campaigns
     return _OPEN_LOGIN_ONLY if host in campaigns.settings()["manual_login_hosts"] else ()
+
+
+def _connection_options(host: str) -> tuple[str, ...]:
+    """One connection for all commands and transfers: the first one opens it, and it ends after
+    SHARED_IDLE_S without use. ssh fails when it cannot create the socket, so without a usable
+    runtime directory each command opens its own connection."""
+    directory = os.environ.get("XDG_RUNTIME_DIR", "")
+    shareable = len(directory) <= SHARED_DIRECTORY_MAX and os.access(directory, os.W_OK)
+    shared = ("-o", "ControlMaster=auto", "-o", f"ControlPath={directory}/unity-hpc-%C", "-o", f"ControlPersist={SHARED_IDLE_S}")
+    return _login_options(host) or (shared if shareable else ())
 
 
 def _ssh_words(identity: str, options=SSH_OPTIONS, *, identity_first: bool = True) -> list[str]:
@@ -491,7 +504,7 @@ class Ssh:
         return self._env
 
     def _words(self):
-        return _ssh_words(self.identity, (*SSH_OPTIONS, *_login_options(self.host)), identity_first=False)
+        return _ssh_words(self.identity, (*SSH_OPTIONS, *_connection_options(self.host)), identity_first=False)
 
     def run(self, command, *, timeout, input=None):
         return _run_command([*self._words(), self.host, command], input=input, timeout=timeout, env=self._agent())
