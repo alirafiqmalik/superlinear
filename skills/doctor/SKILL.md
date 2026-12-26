@@ -9,7 +9,8 @@ description: Check headless controller health, backend configuration, catalog fr
    If the `unity-hpc` tools are missing or cannot connect, the controller is down: every agent shares its one MCP endpoint.
    Start the installed `scripts/hpc-controller`, then repeat the health check.
 2. Call `mcp__unity-hpc__unity_backend` with `action: status`.
-   Check the SSH host, account, remote storage, permitted partitions, and hardware catalog age.
+   Check the SSH host, account, remote storage, permitted partitions, and hardware catalog age. `clusters` lists the configured clusters. Pass `cluster` to read or probe one that is not the default.
+   If the doctor reports a closed login, ask the operator to run the command that it gives. The campaigns of that cluster wait and lose no attempt.
 3. For stale catalog errors, call `mcp__unity-hpc__unity_backend` with `action: probe`, then repeat campaign planning.
 4. For an accepted campaign, read `mcp__unity-hpc__unity_campaign_status` with its `campaign_id`.
    Report recorded errors and uncertain attempts before making another submission.

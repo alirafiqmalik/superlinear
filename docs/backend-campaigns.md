@@ -37,7 +37,7 @@ Never put credentials in declarations, bundles, arguments, environment variables
 | Field | Meaning |
 |---|---|
 | `campaign_id` | Durable identity of the declaration and experiment bundle |
-| `cluster` | SSH alias of the cluster for this campaign. A name other than the configured `ssh_host` fails. Default: the configured cluster. |
+| `cluster` | SSH alias of the cluster for this campaign. A name that is not [configured](guides/clusters.md) fails. Default: the default cluster. |
 | `bundle.path` | Existing directory on the controller host. Use an absolute path. Relative paths resolve against the controller's working directory. |
 | `bundle.exclude` | Extra patterns for file and directory names or relative paths. Default `[]`. |
 | `bundle.sha256` | Optional pin for the ordered inventory of paths, modes, sizes, and file digests |
@@ -93,13 +93,13 @@ State only what the task needs. This `resources` object names no hardware of one
 {"gpu_count": 1, "min_gpu_memory_mb": 40000, "cpus": 8, "memory_mb": 65536, "walltime_seconds": 7200}
 ```
 
-At the plan and at acceptance, the controller adds the `gpu_options` of the configured cluster that have this memory. More models can give an earlier start, but Slurm decides.
+At the plan and at acceptance, the controller adds the `gpu_options` of the campaign's cluster that have this memory. More models can give an earlier start, but Slurm decides.
 The campaign keeps `min_gpu_memory_mb` and the added `gpu_options`. The attestation records the assigned model.
 
 - Use this request only if each GPU with this memory gives a valid result.
 - Compare with the memory that the device reports. An L4 with 24 GB reports 23034 MiB, and an L40S with 48 GB reports 46068 MiB.
 - Do not add `gpu_type`, `gpu_options`, `expected_gpu_*`, `gpu_request_by_constraint`, `constraint`, `partitions`, `nodelist`, or `qos`.
-- The model class binds the request and not the models. A later campaign with the same class can get other models. For paired comparisons, use one model.
+- The model class binds the request and the cluster, and not the models. A later campaign with the same class can get other models. For paired comparisons, use one model.
 
 The controller knows the x86 GPU models of Unity that finished jobs attested. For other models, set `gpu_models` in the [backend settings](#backend-settings).
 
@@ -120,6 +120,7 @@ Use `resources.gpu_options` only if each model gives a valid result. This exampl
 List 1 to 32 models with unique node features. Each `feature` defaults to `gpu_type`. Omit `gpu_type`, `expected_gpu_*`, and `gpu_request_by_constraint` outside the list.
 Slurm receives an untyped count and a choice of features. List order gives no priority.
 The Planner excludes a partition if a matching node also offers an unlisted GPU type.
+For a cluster without such node features, set `feature` to `null` in each model. The job then has no feature constraint, and the Planner excludes each partition that has any unlisted GPU type.
 The model class binds the list. All GPUs in a job must match one option. Record the attested model and keep paired comparisons on one model.
 
 These estimates come from one measurement on one evening. The operator must measure again with `sbatch --test-only` for the intended request.
@@ -137,15 +138,16 @@ Make blocks safe to repeat. Exit 75 to continue in another attempt. Exit 0 with 
 ## Backend settings
 
 `PATCH /api/v1/backend` replaces the supplied top-level keys in `$UNITY_HPC_DATA/controller/backend.json`.
+These are the settings of the default cluster. With `?cluster=NAME`, the request adds or changes [another cluster](guides/clusters.md), whose settings are in `clusters/NAME/backend.json`. Each cluster has its own values and limits.
 Unknown keys fail validation. New means the controller freezes the value at acceptance.
 Live means a change can affect an existing campaign. Lower limits leave submitted jobs intact.
 An identifier starts with an ASCII letter or digit and can also contain dots, underscores, and hyphens.
 
 | Key | Default | Range or meaning | Applies to |
 |---|---|---|---|
-| `ssh_host` | `unity` | SSH alias, identifier up to 64 characters | New |
+| `ssh_host` | `unity` | SSH alias, identifier up to 64 characters. For another cluster it is always the name of the cluster. | New |
 | `ssh_identity` | `""` | Single-line key path up to 512 characters. Empty uses telemetry identity or SSH config. | New |
-| `manual_login_hosts` | `[]` | SSH aliases that need a person at each login. The controller uses only an [open login](guides/ssh-access.md#use-a-cluster-with-a-manual-login) to them. | Live |
+| `manual_login` | `false` | Boolean. Each login to the cluster needs a person. The controller uses only an [open login](guides/ssh-access.md#use-a-cluster-with-a-manual-login). | Live |
 | `account` | `""` | Slurm identifier required for probe and acceptance | New |
 | `remote_root` | `""` | Absolute owned directory without whitespace or parent traversal for fixed placement | New |
 | `storage_locations` | `[]` | Ordered [locations](managed-campaign-storage.md#placement-without-managed-storage). Empty with managed storage. | New |
@@ -157,7 +159,7 @@ An identifier starts with an ASCII letter or digit and can also contain dots, un
 | `automatic_reclaim` | `false` | Boolean. Remove eligible delivered results on Unity. | Live |
 | `gpu_models` | `[]` | GPU models for [`min_gpu_memory_mb`](#let-the-cluster-choose-the-gpu), in the form of `gpu_options`. Empty uses the shipped Unity list. | New |
 | `allowed_partitions` | `["gpu","gpu-preempt"]` | Nonempty list of GPU partition identifiers | New |
-| `cpu_partitions` | `["cpu","cpu-preempt"]` | Nonempty list of CPU partition identifiers | New |
+| `cpu_partitions` | `["cpu","cpu-preempt"]` | List of CPU partition identifiers. Empty refuses each task without a GPU. | New |
 | `qos` | `normal` | Slurm identifier or empty | New |
 | `allow_preemptible` | `true` | Boolean. Permit partitions with preemption. | New |
 | `mail_user` | `""` | One address up to 254 characters or empty to disable mail | Live, next attempt |
@@ -173,7 +175,8 @@ An identifier starts with an ASCII letter or digit and can also contain dots, un
 | `retry_backoff_seconds` | 60 | 1 to 86400 for the initial delay | New |
 | `max_fetch_attempts` | 5 | 1 to 100 retrieval attempts | New |
 
-Service overrides are `UNITY_ACCOUNT` for `account` and `UNITY_CONTROLLER_REMOTE_ROOT` for `remote_root`.
+For another cluster, `allowed_partitions`, `cpu_partitions`, and `gpu_models` have no default. It does not accept `managed_storage`, `storage_index`, `automatic_scratch`, `automatic_reclaim`, or the idle delays.
+Service overrides for the default cluster are `UNITY_ACCOUNT` for `account` and `UNITY_CONTROLLER_REMOTE_ROOT` for `remote_root`.
 Automatic scratch defaults missing `storage_index.reclaim_grace_hours` and `managed_storage.drive.retention_seconds` to zero.
 The [catalog](../ARCHITECTURE.md#catalog) refreshes every 15 minutes during work. A missing or stale catalog blocks only new submissions.
 
@@ -206,15 +209,16 @@ The project checks scientific results. See [receipts and evidence](runner-contra
 
 ## HTTP routes
 
+The backend routes accept `cluster=NAME` for a cluster other than the default one. Other routes refuse it. A campaign names its cluster in the declaration.
 Keep the service on loopback. The CLI uses `--url`, then `UNITY_CONTROLLER`, then `UNITY_CONTROLLER_URL`, then `http://127.0.0.1:8300`.
 
 | Method | Path | Operation |
 |---|---|---|
 | GET | `/` | Service and route links |
 | POST | `/mcp` | MCP requests and notifications. GET returns 405. |
-| GET | `/api/v1/health` | Version, capabilities, and local SSH identity state |
+| GET | `/api/v1/health` | Version, capabilities, local SSH identity state, and the login state of each cluster |
 | GET | `/api/v1/events` | Recent controller activity, default `limit=50` |
-| GET, PATCH | `/api/v1/backend` | Read settings and catalog, or edit settings |
+| GET, PATCH | `/api/v1/backend` | Read settings, catalog, and the names of the clusters, or edit settings |
 | POST | `/api/v1/backend/probe` | Refresh the catalog |
 | POST | `/api/v1/campaigns/plan` | Check a declaration |
 | GET, POST | `/api/v1/campaigns` | List summaries by `state` or `task_state`, or accept a declaration |
@@ -312,17 +316,19 @@ Campaign detail, listings, and `hpc-campaign queue` show the campaign's `error`.
 | `scratch_lease:` | Confirm that the scratch lease covers the job before submission |
 | `admission:` | Admit a task, including recording submission intent |
 
+While a [manual login](guides/ssh-access.md#use-a-cluster-with-a-manual-login) is closed, the campaigns of that cluster wait and use up no attempt. The activity log records `cluster-login`.
 When the controller cannot read one job, the other active tasks of the campaign still advance, and the campaign submits no new task until the error clears. When `scancel` fails, the cancel request stays recorded and the next pass sends it again.
 The activity log records changes as `campaign-error`. A new error replaces the previous one. Success at the same step clears it. Terminal campaigns retain unresolved errors.
 After an upload failure, `stage_backoff` reports `failures`, `reason`, and `next_try_at`. Delays double up to 600 seconds. A short lease alone adds no delay.
 
 ## State and backups
 
-Stop the controller before changing local data. Under `$UNITY_HPC_DATA/controller/`, back up **these four entries together**.
+Stop the controller before changing local data. Under `$UNITY_HPC_DATA/controller/`, back up **these five entries together**.
 
 | Entry | Contents |
 |---|---|
 | `backend.json` | Settings, automatic lease token, and proof |
+| `clusters/` | Settings and catalog of each other cluster |
 | `campaigns.db` | Consistent SQLite copy of the campaign journal |
 | `bundle-objects/` | Immutable file bytes by digest |
 | `campaigns/` | Each campaign's `results/`, `archives/`, `checkpoints/`, and any legacy source archives |

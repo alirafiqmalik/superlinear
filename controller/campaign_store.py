@@ -1,4 +1,7 @@
-"""Campaign journal: the only code that opens campaigns.db. One transaction for each operation; transactions precede remote effects."""
+"""Campaign journal: the only code that opens campaigns.db. One transaction for each operation; transactions precede remote effects.
+
+All clusters share the journal. The queries that find work or count storage and capacity use _mine(), so they give a
+thread only the campaigns of its cluster. Reads by identity, pages, and bundle queries cover every campaign."""
 
 from __future__ import annotations
 
@@ -11,7 +14,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from lib import paths
-from controller import campaign_lifecycle as lifecycle, hardware_class
+from controller import campaign_lifecycle as lifecycle, clusters, hardware_class
 from controller.campaign_contract import Conflict, safe_id
 
 SCHEMA = """
@@ -149,6 +152,14 @@ def _read():
         connection.close()
 
 
+def _mine(spec="spec"):
+    """An SQL condition that keeps the campaigns of this thread's cluster (clusters.of), and its arguments."""
+    others, host = clusters.others(), f"json_extract({spec},'$.backend.ssh_host')"
+    if clusters.current():
+        return f"{host}=?", (clusters.current(),)
+    return (f"coalesce({host},'') NOT IN ({','.join('?' for _ in others)})", tuple(others)) if others else ("1", ())
+
+
 def _event(connection, campaign_id, task_id, kind, payload=None):
     connection.execute("INSERT INTO events(campaign_id,task_id,kind,payload,created_at) VALUES(?,?,?,?,?)",
                        (campaign_id, task_id, kind, json.dumps(payload or {}, sort_keys=True), now()))
@@ -283,6 +294,15 @@ def listing(*, limit=50, after=None, state=None, task_state=None):
         )]
 
 
+def cluster_of(identity):
+    """The lane (clusters.lane) that runs a campaign."""
+    with _read() as con:
+        row = con.execute("SELECT json_extract(spec,'$.backend.ssh_host') AS ssh_host FROM campaigns WHERE id=?", (identity,)).fetchone()
+    if row is None:
+        raise FileNotFoundError(f"unknown campaign: {identity}")
+    return clusters.of(row)
+
+
 def campaign_state(identity):
     safe_id(identity, "campaign_id")
     with _read() as con:
@@ -331,9 +351,10 @@ def identities_excluding(states):
     """Select worker identities, oldest first, without loading historical source manifests."""
     states = tuple(sorted(states))
     placeholders = ",".join("?" for _ in states)
+    mine, cluster = _mine()
     with _read() as con:
         return [row[0] for row in con.execute(
-            f"SELECT id FROM campaigns WHERE state NOT IN ({placeholders}) ORDER BY created_at,id", states
+            f"SELECT id FROM campaigns WHERE state NOT IN ({placeholders}) AND {mine} ORDER BY created_at,id", (*states, *cluster)
         )]
 
 
@@ -353,10 +374,11 @@ def request_archive(identity, task_id, attempt):
 
 
 def archive_queue(states, limit=32, *, due_only=False):
+    mine, cluster = _mine("(SELECT spec FROM campaigns c WHERE c.id=campaign_id)")
     with _read() as con:
         return [_archive(row) for row in con.execute(
-            f"SELECT * FROM result_archives WHERE state IN ({','.join('?' for _ in states)}) AND retry_at<=? ORDER BY updated LIMIT ?",
-            (*states, time.time() if due_only else float("inf"), limit))]
+            f"SELECT * FROM result_archives WHERE state IN ({','.join('?' for _ in states)}) AND retry_at<=? AND {mine} ORDER BY updated LIMIT ?",
+            (*states, time.time() if due_only else float("inf"), *cluster, limit))]
 
 
 def update_archive(record, state, *, error=None):
@@ -400,14 +422,16 @@ def consumed_result_budget(identity):
 
 
 def at_root(root):
+    mine, cluster = _mine()
     with _read() as con:
         return [row["id"] for row in con.execute(
-            "SELECT id FROM campaigns WHERE json_extract(spec, '$.backend.remote_root')=?", (root,))]
+            f"SELECT id FROM campaigns WHERE json_extract(spec, '$.backend.remote_root')=? AND {mine}", (root, *cluster))]
 
 
 def _storage_claims():
     states = tuple(sorted(lifecycle.CAMPAIGN_TERMINAL))
     placeholders = ",".join("?" for _ in states)
+    mine, cluster = _mine()
     with _read() as con:
         return list(con.execute(f"""
             SELECT json_extract(spec, '$.backend.quota_pool') AS pool,
@@ -419,8 +443,8 @@ def _storage_claims():
                    (SELECT coalesce(sum(staged_bytes-extra_bytes),0) FROM result_archives WHERE campaign_id=c.id) AS consumed,
                    (SELECT replaced FROM staging_claims WHERE campaign_id=c.id) AS replaced
               FROM campaigns c
-             WHERE (state NOT IN ({placeholders}) OR id IN (SELECT campaign_id FROM staging_claims)) AND pool IS NOT NULL
-        """, states))
+             WHERE (state NOT IN ({placeholders}) OR id IN (SELECT campaign_id FROM staging_claims)) AND pool IS NOT NULL AND {mine}
+        """, (*states, *cluster)))
 
 
 def _new_assets(row):
@@ -446,14 +470,15 @@ def asset_uses(since):
     marks = ",".join("?" for _ in states)
     limit = datetime.fromtimestamp(max(0, since), timezone.utc).isoformat()
     active, last = set(), {}
+    mine, cluster = _mine("c.spec")
     with _read() as con:
         for digest, state, used in con.execute(f"""
             SELECT json_extract(asset.value,'$.sha256'), c.state,
                    unixepoch(coalesce((SELECT max(a.created_at) FROM attempts a WHERE a.campaign_id=c.id), c.created_at))
               FROM campaigns c, json_each(c.spec,'$.backend.assets') asset
-             WHERE c.state NOT IN ({marks}) OR c.created_at>=?
-                OR c.id IN (SELECT campaign_id FROM attempts WHERE created_at>=?)
-        """, (*states, limit, limit)):
+             WHERE (c.state NOT IN ({marks}) OR c.created_at>=?
+                OR c.id IN (SELECT campaign_id FROM attempts WHERE created_at>=?)) AND {mine}
+        """, (*states, limit, limit, *cluster)):
             last[digest] = max(last.get(digest, 0), used)
             if state not in lifecycle.CAMPAIGN_TERMINAL:
                 active.add(digest)
@@ -504,10 +529,12 @@ def tasks_in_states(states):
     "campaign_backend", its campaign's frozen backend settings, and "attempt_created_at"."""
     states = tuple(sorted(states))
     placeholders = ",".join("?" for _ in states)
+    mine, cluster = _mine("(SELECT spec FROM campaigns c WHERE c.id=t.campaign_id)")
     with _read() as con:
         rows = [_decode(row) for row in con.execute(
             f"SELECT *,(SELECT created_at FROM attempts a WHERE a.campaign_id=t.campaign_id AND a.task_id=t.task_id"
-            f" AND a.attempt=t.attempt) AS attempt_created_at FROM tasks t WHERE state IN ({placeholders}) ORDER BY rowid", states
+            f" AND a.attempt=t.attempt) AS attempt_created_at FROM tasks t WHERE state IN ({placeholders}) AND {mine} ORDER BY rowid",
+            (*states, *cluster)
         )]
         backends = {identity: json.loads(backend or "{}") for identity, backend in con.execute(
             f"SELECT id,json_extract(spec,'$.backend') FROM campaigns WHERE id IN"
@@ -798,9 +825,11 @@ def staging_queue(now):
     """Campaigns that can upload now, by the time each became ready: its acceptance, or the end of
     its last backoff. So no campaign waits without limit, neither a new one behind uploads that keep
     failing nor a retry behind a stream of new campaigns."""
+    mine, cluster = _mine()
     with _read() as con:
         rows = con.execute(f"SELECT id,created_at,stage_retry_at FROM campaigns WHERE {_IS_OPEN} AND staged=0"
-                           " AND stage_retry_at<=? AND id NOT IN (SELECT campaign_id FROM staging_claims)", (*_OPEN, now))
+                           f" AND stage_retry_at<=? AND id NOT IN (SELECT campaign_id FROM staging_claims) AND {mine}",
+                           (*_OPEN, now, *cluster))
         ready = [(max(datetime.fromisoformat(row["created_at"]).timestamp(), row["stage_retry_at"]), row["created_at"], row["id"])
                  for row in rows]
     return [identity for _, _, identity in sorted(ready)]
@@ -823,10 +852,12 @@ def claim_staging(identity, slot, started, fences=()):
 
 def staging_claims():
     """The upload claims by campaign: slot (or ABANDONED), started, replaced, processes ([group id, kernel start
-    time] pairs), fences (remote lock files), and the campaign's remote_root."""
+    time] pairs), fences (remote lock files), the campaign's remote_root, and mine: whether this thread's cluster
+    runs the campaign. The claims of all clusters are here, because a claim protects files."""
+    mine, cluster = _mine("c.spec")
     with _read() as con:
         rows = con.execute("SELECT s.*,json_extract(c.spec,'$.backend.remote_root') AS remote_root"
-                           " FROM staging_claims s JOIN campaigns c ON c.id=s.campaign_id")
+                           f",{mine} AS mine FROM staging_claims s JOIN campaigns c ON c.id=s.campaign_id", cluster)
         return {row["campaign_id"]: {**dict(row), "processes": json.loads(row["processes"]),
                                      "fences": json.loads(row["fences"])} for row in rows}
 

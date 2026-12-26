@@ -26,6 +26,7 @@
 - Projects use a runner and campaign JSON. All agent clients share the controller's `/mcp` endpoint.
 - Route each tool through controller HTTP handlers. Never add a per-session server or a second `.mcp.json`.
 - Never upload or loop over Slurm queries under `campaigns.lock`. Batch observations before the lock.
+- Start each thread that serves a cluster inside `clusters.lane`. Never run a remote command under `bundle_storage.lock`: all clusters share it.
 - Discard each temporary source upload before you publish the snapshot.
 - Reserve space once per unfinished campaign per shared quota pool under `campaigns.lock`.
 - A Stager reads without `campaigns.lock`. Its staging claim retains storage until all writers stop, even after cancellation.

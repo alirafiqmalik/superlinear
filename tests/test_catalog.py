@@ -188,8 +188,8 @@ def test_backend_route_answers_settings_and_stored_catalog(tmp_data_dir):
     response = handle(Request("GET", "/api/v1/backend"))
     body = json.loads(response.body)
     assert response.status == 200
-    assert set(body) == {"settings", "catalog"}
-    assert body["catalog"] == {}
+    assert set(body) == {"settings", "clusters", "catalog"}
+    assert body["catalog"] == {} and body["clusters"] == ["unity"]
     value = {**EXPECTED, "observed_at": "2026-11-12T00:00:00+00:00"}
     campaigns.paths.write_json(tmp_data_dir / "controller/backend-catalog.json", value)
     response = handle(Request("GET", "/api/v1/backend"))

@@ -16,8 +16,7 @@ import fcntl
 from contextlib import contextmanager
 from functools import partial
 
-from lib import paths
-from controller import campaign_lifecycle as lifecycle, campaign_store as store, campaigns, cluster_access, events, managed_storage
+from controller import campaign_lifecycle as lifecycle, campaign_store as store, campaigns, cluster_access, clusters, events, managed_storage
 from controller.campaign_contract import CampaignError
 from controller.campaign_slurm import stage_fences
 
@@ -43,7 +42,7 @@ def reason(error):
 @contextmanager
 def _owned(slot):
     """True while this caller holds the slot, or the "recovery" lock; False when another Stager has it."""
-    directory = paths.controller_dir() / "locks"
+    directory = clusters.directory() / "locks"
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / f"staging-{slot}.lock").open("a+b") as handle:
         try:
@@ -57,13 +56,16 @@ def _owned(slot):
 def _recover(slot, adapter):
     """Abandon the claims that earlier uploads of this slot left, once their local processes ended.
     Then release each abandoned claim, of any slot, whose remote writers ended too."""
-    for identity, claim in store.staging_claims().items():
+    def claims():
+        return {identity: claim for identity, claim in store.staging_claims().items() if claim["mine"]}
+
+    for identity, claim in claims().items():
         if claim["slot"] == slot and all(cluster_access.stop_group(*process) for process in claim["processes"]):
             store.abandon_staging(identity)
-    if not any(claim["slot"] == store.ABANDONED for claim in store.staging_claims().values()):
+    if not any(claim["slot"] == store.ABANDONED for claim in claims().values()):
         return
     with _owned("recovery") as owned:
-        for identity, claim in store.staging_claims().items() if owned else ():
+        for identity, claim in claims().items() if owned else ():
             if claim["slot"] != store.ABANDONED:
                 continue
             try:
@@ -109,6 +111,8 @@ def _failed(campaign, error, now):
 def stage_next(slot=0, adapter=None, clock=None):
     """Recover this slot, then upload one campaign. Returns its id, or None when nothing was uploaded.
     A failure stays with its campaign, which waits for its backoff."""
+    if cluster_access.login_closed():
+        return None
     clock = campaigns.Clock() if clock is None else clock
     with _owned(slot) as owned:
         if not owned:

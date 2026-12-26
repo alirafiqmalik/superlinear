@@ -1,0 +1,333 @@
+"""Several clusters: each has its own settings, catalog, limits, locks, and Worker. One journal holds all campaigns."""
+import copy
+import json
+import threading
+
+import pytest
+
+import worker_pass
+from controller import campaign_store as store, campaigns, clusters, events, scratch_lease, staging
+from controller.campaign_contract import CampaignError, Conflict
+from controller.campaign_slurm import script
+from controller.http import Request, handle
+from test_campaigns import FakeSlurm, setup  # noqa: F401
+
+A100 = {"gpu_type": "nvidia_a100", "feature": None, "expected_gpu_name": "NVIDIA A100-SXM4-40GB", "expected_gpu_memory_mb": 40960}
+A40 = {"gpu_type": "nvidia_a40", "feature": None, "expected_gpu_name": "NVIDIA A40", "expected_gpu_memory_mb": 46068}
+DELTA = {"account": "example-gpu", "qos": "example-gpu", "remote_root": "/work/example/delta-controller-workspace",
+         "allowed_partitions": ["gpuA100x4", "gpuA40x4"], "gpu_models": [A100, A40], "manual_login": True}
+
+
+def http(method, path, body=None, **query):
+    response = handle(Request(method, path, {key: [value] for key, value in query.items()}, json.dumps(body).encode() if body else b""))
+    return response.status, json.loads(response.body)
+
+
+def nodes(partition, gpus, features=("work",)):
+    return {"name": partition + "-n1", "cpus": 64, "memory_mb": 257000, "features": list(features), "partitions": [partition], "gpus": gpus}
+
+
+@pytest.fixture
+def delta(setup, ssh_tools):
+    """The default cluster unity, and delta with an open login. Returns a neutral declaration for delta."""
+    spec, catalog = setup
+    campaigns.configure(DELTA, "delta")
+    entry = {"state": "UP", "allow_accounts": ["ALL"], "max_walltime_seconds": 172800, "preempt_mode": "OFF"}
+    campaigns.paths.write_json(campaigns.paths.controller_dir() / "clusters/delta/backend-catalog.json", {
+        "observed_at": store.now(), "partitions": {"gpuA100x4": entry, "gpuA40x4": entry, "cpu": entry},
+        "nodes": [nodes("gpuA100x4", {"nvidia_a100": 4}), nodes("gpuA40x4", {"nvidia_a40": 4}), nodes("cpu", {})],
+        "account": {"qos": ["example-gpu"]}, "qos": {"example-gpu": {}}})
+    ssh_tools.respond("ssh -O", {"rc": 0})
+    return neutral(spec, "on-delta", cluster="delta")
+
+
+def neutral(spec, identity, model_class="neutral-v1", **fields):
+    spec = {**copy.deepcopy(spec), "campaign_id": identity, **fields}
+    spec["tasks"][0].update(model_class=model_class, resources={"gpu_count": 1, "min_gpu_memory_mb": 40000, "walltime_seconds": 3600})
+    return spec
+
+
+def on(cluster, function, *args, **kwargs):
+    with clusters.lane(cluster):
+        return function(*args, **kwargs)
+
+
+def test_the_settings_of_a_new_cluster_do_not_change_the_default_cluster(setup, monkeypatch):
+    before = (campaigns.paths.controller_dir() / "backend.json").read_bytes()
+    monkeypatch.setenv("UNITY_ACCOUNT", "pi_environment")
+    status, reply = http("PATCH", "/api/v1/backend", DELTA, cluster="delta")
+    assert status == 200 and reply["settings"]["ssh_host"] == "delta" and reply["settings"]["account"] == "example-gpu"
+    assert (campaigns.paths.controller_dir() / "backend.json").read_bytes() == before
+    assert http("GET", "/api/v1/backend")[1]["settings"]["account"] == "pi_environment"
+    reply = http("GET", "/api/v1/backend", cluster="delta")[1]
+    assert reply["settings"]["allowed_partitions"] == DELTA["allowed_partitions"] and reply["clusters"] == ["unity", "delta"]
+    assert reply["settings"]["cpu_partitions"] == [] and reply["catalog"] == {} and reply["settings"]["account"] == "example-gpu"
+    assert http("GET", "/api/v1/backend", cluster="unity")[1]["settings"]["ssh_host"] == "unity"
+
+
+@pytest.mark.parametrize("changes, message", [
+    ({"account": ""}, "is not configured; its first settings need an account"),
+    ({"gpu_models": []}, "gpu_models must list 1 to 32"),
+    ({"allowed_partitions": []}, "allowed_partitions must contain partition names"),
+    ({"remote_root": "/work/example/deltaai-controller-workspace"}, "must be in a directory with the name delta-controller-workspace"),
+    ({"storage_locations": [{"path": "/work/example/data", "quota_anchor": "/work/example", "quota_pool": "work", "headroom_bytes": 0, "job_io": True}]},
+     "must be in a directory with the name delta-controller-workspace"),
+    ({"asset_idle_seconds": 5}, "only the default cluster supports asset_idle_seconds"),
+    ({"ssh_host": "unity"}, "each cluster has one name"),
+    ({"gpu_models": [A100, {**A40, "feature": "a40"}]}, "for each GPU model or for none"),
+    ({"gpu_models": [A100, {**A100, "expected_gpu_memory_mb": 81920}]}, "must not repeat"),
+])
+def test_incomplete_settings_add_no_cluster(setup, changes, message):
+    status, reply = http("PATCH", "/api/v1/backend", {**DELTA, **changes}, cluster="delta")
+    assert status == 400 and message in reply["error"]
+    assert clusters.names() == ["unity"]
+
+
+def test_a_cluster_name_cannot_leave_its_directory(setup):
+    for name in ("../unity", "a/b", "", "delta;id"):
+        with pytest.raises(ValueError):
+            campaigns.configure(DELTA, name)
+    assert clusters.names() == ["unity"]
+
+
+def test_the_default_cluster_cannot_take_the_name_of_another_cluster(delta):
+    with pytest.raises(CampaignError, match="each cluster has one name"):
+        campaigns.configure({"ssh_host": "delta"})
+
+
+def test_a_declaration_runs_only_on_the_cluster_that_it_names(delta, setup):
+    spec, _ = setup
+    planned = campaigns.plan(delta)
+    assert planned["cluster"] == "delta" and planned["ready"]
+    assert planned["tasks"][0]["placement"]["selected_partitions"] == ["gpuA100x4", "gpuA40x4"]
+    assert campaigns.plan(spec)["cluster"] == "unity"
+    campaign = campaigns.create(delta)
+    assert campaign["spec"]["backend"]["ssh_host"] == "delta" and "manual_login" not in campaign["spec"]["backend"]
+    unity, remote = FakeSlurm(), FakeSlurm()
+    worker_pass.tick(adapter=unity)
+    assert not unity.staged and not unity.submissions
+    on("delta", worker_pass.tick, adapter=remote)
+    assert remote.staged == 1 and len(remote.submissions) == 1
+    worker_pass.tick(adapter=unity)
+    assert store.read("on-delta")["tasks"][0]["state"] == "accepted" and not unity.cancelled
+
+
+def test_a_model_without_a_node_feature_is_selected_by_the_partition(delta):
+    campaign = campaigns.create(delta)
+    task = campaigns._intent(campaign, campaign["tasks"][0])
+    text = script(campaign["spec"]["backend"], campaign, task, {"selected_partitions": ["gpuA100x4", "gpuA40x4"], "qos": "example-gpu"})
+    assert "#SBATCH --gres=gpu:1\n" in text and "--constraint" not in text
+    assert "#SBATCH --partition=gpuA100x4,gpuA40x4\n" in text and "#SBATCH --qos=example-gpu\n" in text
+
+
+def test_a_partition_with_another_gpu_is_refused_when_nodes_have_no_gpu_feature(delta):
+    path = campaigns.paths.controller_dir() / "clusters/delta/backend-catalog.json"
+    value = json.loads(path.read_text())
+    value["nodes"].append(nodes("gpuA40x4", {"h200": 8}))
+    path.write_text(json.dumps(value))
+    placement = campaigns.plan(delta)["tasks"][0]["placement"]
+    assert placement["selected_partitions"] == ["gpuA100x4"]
+    assert "wrong one" in str(placement["partitions"][1]["reasons"])
+
+
+def test_a_cluster_without_cpu_partitions_refuses_a_task_without_a_gpu(delta):
+    delta["tasks"][0]["resources"] = {"gpu_count": 0, "partitions": ["cpu"]}
+    planned = campaigns.plan(delta)
+    assert not planned["ready"]
+    assert planned["tasks"][0]["placement"]["partitions"][0]["reasons"] == ["this cluster has no partition for a task without a GPU"]
+
+
+def test_a_cluster_that_does_not_answer_holds_back_only_its_own_campaigns(delta, setup):
+    """Delta hangs inside its Worker pass, which holds the lock of delta, and inside an upload."""
+    spec, _ = setup
+    campaigns.create(delta)
+    asked, answer = threading.Event(), threading.Event()
+
+    class Hangs(FakeSlurm):
+        def submit(self, campaign, task, placement):
+            asked.set()
+            assert answer.wait(30)
+            return super().submit(campaign, task, placement)
+
+    remote, unity, done = Hangs(), FakeSlurm(), []
+    slow = threading.Thread(target=on, args=("delta", worker_pass.tick), kwargs={"adapter": remote})
+    slow.start()
+    try:
+        assert asked.wait(30)
+
+        def unity_work():
+            campaigns.create(spec)
+            worker_pass.tick(adapter=unity)
+            campaigns.configure({"max_active_tasks": 5})
+            campaigns.cancel("study", adapter=unity)
+            done.append(True)
+
+        quick = threading.Thread(target=unity_work)
+        quick.start()
+        quick.join(20)
+        assert done and slow.is_alive()
+        assert len(unity.submissions) == 1 and unity.cancelled == [["123"]]
+    finally:
+        answer.set()
+        slow.join(30)
+    assert store.read("on-delta")["tasks"][0]["state"] == "accepted"
+
+
+def test_a_closed_login_pauses_only_its_cluster_and_uses_up_no_attempt(delta, setup, ssh_tools):
+    spec, _ = setup
+    campaigns.create(delta)
+    campaigns.create(spec)
+    remote, unity = FakeSlurm(), FakeSlurm()
+    ssh_tools.respond("ssh -O", {"rc": 255, "stderr": "Control socket connect: No such file or directory\n"})
+    worker, other = (campaigns.Worker(adapter=adapter, refresh_catalog=lambda: None) for adapter in (remote, unity))
+    for _ in range(3):
+        assert on("delta", staging.stage_next, adapter=remote) is None
+        assert on("delta", worker.run_pass) is None
+    assert staging.stage_next(adapter=unity) == "study" and other.run_pass()["admission_progress"] == 1
+    waiting = store.read("on-delta")
+    assert waiting["state"] == "accepted" and waiting["error"] is None and waiting["stage_failures"] == 0
+    assert waiting["tasks"][0]["attempt"] == 0 and not remote.staged
+    messages = [event["message"] for event in events.recent(50) if event["kind"] == "cluster-login"]
+    assert messages == ["the login to delta is closed, so its campaigns wait. Run: ssh delta"]
+    assert http("GET", "/api/v1/health")[1]["clusters"] == [{"name": "unity", "login": "automatic"}, {"name": "delta", "login": "closed"}]
+    ssh_tools.respond("ssh -O", {"rc": 0})
+    assert on("delta", staging.stage_next, adapter=remote) == "on-delta"
+    assert on("delta", worker.run_pass)["admission_progress"] == 1
+    assert store.read("on-delta")["tasks"][0]["attempt"] == 1
+    assert http("GET", "/api/v1/health")[1]["clusters"][1]["login"] == "open"
+
+
+def test_the_doctor_names_the_login_to_open(delta, ssh_tools):
+    from controller import mcp_tools
+    ssh_tools.respond("ssh -O", {"rc": 255})
+    assert "run ssh delta in a terminal" in json.loads(mcp_tools.call("unity_doctor", {})[1])["fix"]
+    assert json.loads(mcp_tools.call("unity_backend", {"cluster": "delta"})[1])["settings"]["ssh_host"] == "delta"
+    status, text = mcp_tools.call("unity_backend", {"cluster": "deltaai"})
+    assert status == 400 and "this controller uses 'unity', 'delta'" in text
+
+
+def test_each_cluster_has_its_own_limits(delta, setup):
+    spec, _ = setup
+    campaigns.configure({"max_active_tasks": 1, "max_active_gpus": 1})
+    campaigns.configure({"max_active_tasks": 1, "max_active_gpus": 1}, "delta")
+    campaigns.create(delta)
+    campaigns.create({**copy.deepcopy(delta), "campaign_id": "on-delta-2"})
+    campaigns.create(spec)
+    remote, unity = FakeSlurm(), FakeSlurm()
+    on("delta", worker_pass.tick, adapter=remote)
+    worker_pass.tick(adapter=unity)
+    assert len(remote.submissions) == len(unity.submissions) == 1
+
+
+def test_a_model_class_belongs_to_one_cluster(delta, setup):
+    spec, _ = setup
+    campaigns.create(delta)
+    with pytest.raises(Conflict, match="model_class neutral-v1 is locked"):
+        campaigns.create(neutral(spec, "same-class"))
+    first = campaigns.create(neutral(spec, "unity-class", "unity-v1"))
+    assert '"cluster"' not in dict(store.prior_acceptance("x", ["unity-v1"])[1])["unity-v1"]
+    assert campaigns.create(neutral(spec, "unity-later", "unity-v1"))["state"] == first["state"]
+    with pytest.raises(Conflict, match="model_class unity-v1 is locked"):
+        campaigns.create(neutral(spec, "moved", "unity-v1", cluster="delta"))
+
+
+def test_one_campaign_name_is_accepted_once_when_two_clusters_accept_together(delta, setup, monkeypatch):
+    """Both acceptances pass their first check, because each cluster has its own lock."""
+    spec, _ = setup
+    ready, real, results = threading.Barrier(2, timeout=20), campaigns.planner.fit_to_cluster, []
+
+    def together(specification, live):
+        ready.wait()
+        return real(specification, live)
+
+    monkeypatch.setattr(campaigns.planner, "fit_to_cluster", together)
+
+    def accept(declaration):
+        try:
+            results.append(campaigns.create(declaration)["spec"]["backend"]["ssh_host"])
+        except Conflict as exc:
+            results.append(str(exc))
+
+    threads = [threading.Thread(target=accept, args=(value,)) for value in (
+        neutral(spec, "same", "one-v1", cluster="delta"), neutral(spec, "same", "two-v1"))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert sorted(results)[0] == "campaign_id already identifies a different declaration or source"
+    assert sorted(results)[1] == store.read("same")["spec"]["backend"]["ssh_host"]
+
+
+def test_a_cancel_uses_the_lock_of_the_cluster_of_the_campaign(delta):
+    campaigns.create(delta)
+    remote, cancelled = FakeSlurm(), []
+    on("delta", worker_pass.tick, adapter=remote)
+    thread = threading.Thread(target=lambda: cancelled.append(campaigns.cancel("on-delta", adapter=remote)["state"]))
+    with campaigns.lock():
+        thread.start()
+        thread.join(20)
+    assert cancelled == ["cancelling"] and remote.cancelled == [["123"]]
+    assert clusters.current() is None
+
+
+def test_storage_of_two_clusters_with_the_same_pool_name_is_counted_apart(delta, setup, monkeypatch):
+    spec, _ = setup
+    place = {"quota_pool": "work", "headroom_bytes": 0, "job_io": True}
+    campaigns.configure({"storage_locations": [{**place, "path": "/work/pi_test/controller", "quota_anchor": "/work/pi_test"}]})
+    campaigns.configure({"storage_locations": [{**place, "path": DELTA["remote_root"], "quota_anchor": "/work/example"}]}, "delta")
+    monkeypatch.setattr(campaigns.storage_placement, "_free_bytes", lambda command, location: 10_000)
+    campaigns.create({**spec, "storage_bytes": 4000})
+    campaigns.create({**delta, "storage_bytes": 7000})
+    assert store.storage_reservations() == {"work": 4000}
+    assert on("delta", store.storage_reservations) == {"work": 7000}
+    assert store.claim_staging("on-delta", 0, 1.0) and not store.staging_claims()["on-delta"]["mine"]
+
+
+def test_every_cluster_gets_its_threads_and_a_new_one_starts_without_a_restart(delta, monkeypatch):
+    seen, stopped = {}, threading.Event()
+
+    class Idle:
+        def __init__(self):
+            self.stop = threading.Event()
+
+        def run(self):
+            seen[threading.current_thread().name] = campaigns.settings()["ssh_host"]
+            self.stop.wait(30)
+            stopped.set()
+
+    monkeypatch.setattr(campaigns, "Worker", Idle)
+    monkeypatch.setattr(staging, "run", lambda stop, slot: seen.setdefault(threading.current_thread().name, campaigns.settings()["ssh_host"]))
+    monkeypatch.setattr("controller.result_archive.run", lambda *args: None)
+    monkeypatch.setattr("controller.asset_store.run", lambda *args: None)
+    try:
+        campaigns.start()
+        workspace = {"remote_root": "/work/example/deltaai-controller-workspace"}
+        campaigns.configure({**DELTA, **workspace}, "deltaai")
+        campaigns.configure({"poll_seconds": 60}, "deltaai")
+        assert [cluster for cluster in campaigns._lanes] == [None, "delta", "deltaai"]
+    finally:
+        campaigns.stop()
+    assert stopped.is_set() and not campaigns._lanes
+    expected = {"": "unity", "-delta": "delta", "-deltaai": "deltaai"}
+    assert {name: seen["portable-campaigns" + name] for name in expected} == expected
+    assert {name: seen["campaign-staging-7" + name] for name in expected} == expected
+
+
+def test_a_scratch_lease_belongs_to_the_default_cluster(delta):
+    assert on("delta", scratch_lease.record) == {}
+    assert on("delta", scratch_lease.maintain) is None
+
+
+def test_a_campaign_of_an_alias_that_is_not_configured_stays_with_the_default_cluster(setup):
+    spec, _ = setup
+    campaigns.create(spec)
+    campaigns.configure({"ssh_host": "renamed"})
+    campaigns.configure(DELTA, "delta")
+    assert store.identities_excluding(()) == ["study"] and on("delta", store.identities_excluding, ()) == []
+    assert store.cluster_of("study") is None
+
+
+@pytest.mark.parametrize("method, path", [("GET", "/api/v1/campaigns"), ("GET", "/api/v1/storage"), ("POST", "/api/v1/storage/reclaim")])
+def test_a_route_for_no_single_cluster_refuses_a_cluster_name(delta, method, path):
+    status, reply = http(method, path, {}, cluster="delta")
+    assert status == 400 and "only the backend routes accept cluster" in reply["error"]

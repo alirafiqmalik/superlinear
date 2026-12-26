@@ -95,7 +95,7 @@ def script(settings, campaign, task, placement):
         typed = "" if options or resources.get("gpu_request_by_constraint") else f"{resources['gpu_type']}:"
         headers["gres"] = f"gpu:{typed}{resources['gpu_count']}"
     headers.update({key: resources[key] for key in ("constraint", "nodelist") if resources.get(key)})
-    if resources["gpu_count"] and options:
+    if resources["gpu_count"] and options and options[0]["feature"]:
         models = "(" + "|".join(option["feature"] for option in options) + ")"
         headers["constraint"] = "&".join(filter(None, [resources.get("constraint"), models]))
     backend = campaign.get("spec", {}).get("backend", {})

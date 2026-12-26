@@ -10,14 +10,14 @@ from pathlib import Path
 
 from lib import paths
 from controller import campaign_contract as contract, campaign_lifecycle as lifecycle
-from controller import campaign_store as store, events, gpu_idle, hardware_class, storage_index
+from controller import campaign_store as store, clusters, events, gpu_idle, hardware_class, storage_index
 
 DAY = 86400
 
 
 def record():
     try:
-        return json.loads((paths.controller_dir() / "backend.json").read_text()).get("_lease", {})
+        return json.loads((clusters.directory() / "backend.json").read_text()).get("_lease", {})
     except FileNotFoundError:
         return {}
 
@@ -29,7 +29,7 @@ def status():
 
 def _publish(settings, state):
     storage_index.parse(settings["storage_index"])
-    paths.write_json(paths.controller_dir() / "backend.json", {**settings, "_lease": state})
+    paths.write_json(clusters.directory() / "backend.json", {**settings, "_lease": state})
 
 
 def configure(settings, previous):

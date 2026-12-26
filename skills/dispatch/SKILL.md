@@ -13,6 +13,7 @@ Announce the use of unity-hpc:dispatch to submit through the controller.
    The [runner contract](../../docs/runner-contract.md) gives the rules for assets, bindings, errors and receipts.
    For a new adapter, read [the campaign contract](../../docs/backend-campaigns.md).
    If any GPU with enough memory gives a valid result, declare `gpu_count` and `min_gpu_memory_mb` and no hardware names. The controller chooses the models.
+   To use a cluster other than the default one, set `cluster` to its name. `mcp__unity-hpc__unity_backend` lists the names in `clusters`. Give the task a new `model_class` there.
    If the queue wait is long, let the task accept several GPU models (`gpu_options`). For many independent units of work, use a work pool (`work_pool`) and not fixed shards. The campaign contract describes both.
 2. Call `mcp__unity-hpc__unity_campaign_plan` with the absolute `specification_path`.
    Resolve errors before submission. A plan never submits jobs. In managed mode, check that each `assets[]` digest in the plan equals its pin.

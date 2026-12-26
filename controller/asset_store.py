@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
 from lib import paths
-from controller import campaign_contract as contract, campaign_store, campaigns, events
+from controller import campaign_contract as contract, campaign_store, campaigns, cluster_access, clusters, events
 from controller import drive_catalog, drive_layout, managed_assets, managed_storage, result_archive
 
 ROLES = ("home", "pi")
@@ -83,7 +83,7 @@ def _stream(catalog, backup, asset):
 
 
 def _claim_path():
-    return paths.controller_dir() / "asset-import.json"
+    return clusters.directory() / "asset-import.json"
 
 
 def reservations():
@@ -373,7 +373,7 @@ def maintain(now=None):
     """One pass of the asset lifecycle. `asset_idle_seconds` 0 turns it off."""
     now = time.time() if now is None else now
     settings = campaigns.settings()
-    if not settings["asset_idle_seconds"] or not settings["managed_storage"]:
+    if not settings["asset_idle_seconds"] or not settings["managed_storage"] or cluster_access.login_closed():
         return
     _promote(settings, now - settings["asset_idle_seconds"])
     _retire(campaigns.settings(), now)

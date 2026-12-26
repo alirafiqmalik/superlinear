@@ -61,7 +61,7 @@ CHECKS = [
     ("retire-active", "legacy retires before the journal records a terminal state",
      (), [("RetireReady(c) == terminal[c] /\\ ", "RetireReady(c) == ")],
      ("LegacyKeptWhileActive",)),
-    ("reader-without-claim", "retirement ignores the staging claim of the reader, which runs without campaigns.lock",
+    ("reader-without-claim", "retirement ignores the staging claim of the reader, which runs without bundle_storage.lock",
      (), [("terminal[c] /\\ rdC # c", "terminal[c]")],
      ("ReadsComplete",)),
 ]
@@ -95,7 +95,7 @@ def run(java, jar, work, name, invariants, edits):
     if invariants:
         config += "INVARIANTS\n" + "".join(f"    {item}\n" for item in invariants)
     (directory / "MC.cfg").write_text(config)
-    command = [java, "-XX:+UseParallelGC", "-cp", str(jar), "tlc2.TLC", "-workers", "1", "-deadlock", "-cleanup",
+    command = [java, "-XX:+UseParallelGC", f"-Djava.io.tmpdir={directory}", "-cp", str(jar), "tlc2.TLC", "-workers", "1", "-deadlock", "-cleanup",
                "-metadir", str(directory / "states"), "-config", "MC.cfg", "MCCampaignStorage.tla"]
     result = subprocess.run(command, cwd=directory, capture_output=True, text=True)
     output = result.stdout + result.stderr

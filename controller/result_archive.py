@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import time
 
-from controller import campaign_contract as contract, campaign_store as store, events
+from controller import campaign_contract as contract, campaign_store as store, cluster_access, clusters, events
 from controller import gpu_idle, hardware_class, managed_storage, scratch_lease
 from controller.campaign_slurm import output_dir, remote_root
 from lib import paths
@@ -297,7 +297,8 @@ def _deliver(adapter, campaign, record):
 
 @contextlib.contextmanager
 def _exclusive(name):
-    locks = paths.controller_dir() / "locks"
+    """True while this caller holds the lock. Each cluster has its own locks, but all clusters use one Drive."""
+    locks = (paths.controller_dir() if name == "drive.lock" else clusters.directory()) / "locks"
     locks.mkdir(parents=True, exist_ok=True)
     with (locks / name).open("a+b") as handle:
         try:
@@ -355,7 +356,9 @@ def process(adapter_for, *, upload=False, due_only=False):
 def run(stop, adapter_for, mode):
     while not stop.is_set():
         try:
-            if mode == "checkpoints":
+            if cluster_access.login_closed():
+                pass
+            elif mode == "checkpoints":
                 with _exclusive("checkpoints.lock") as available:
                     if available:
                         _protect_running(adapter_for)
@@ -487,23 +490,24 @@ def main():
     args = parser.parse_args()
     campaign = store.read(args.campaign)
     try:
-        if args.retry_drive:
-            with _exclusive("drive.lock") as available:
-                if not available:
-                    parser.exit(1, "Drive transfer in progress. Retry later.\n")
-                record = next(r for r in campaign["result_archives"] if r["task_id"] == args.task
-                              and r["attempt"] == args.attempt and r["state"] == "blocked")
-                store.update_archive(record, "local")
-                return
-        if args.use_recovery:
-            with _exclusive("staging.lock") as available:
-                if not available:
-                    parser.exit(1, "Staging in progress. Retry later.\n")
-                use_recovery(next(r for r in campaign["result_archives"]
-                                  if r["task_id"] == args.task and r["attempt"] == args.attempt))
-                return
-        print(json.dumps(reclaim(campaign, args.task, args.attempt, live=campaigns.settings(),
-                                 adapter=campaigns.slurm_adapter(campaign), apply=args.apply)))
+        with clusters.lane(clusters.of(campaign["spec"]["backend"])):
+            if args.retry_drive:
+                with _exclusive("drive.lock") as available:
+                    if not available:
+                        parser.exit(1, "Drive transfer in progress. Retry later.\n")
+                    record = next(r for r in campaign["result_archives"] if r["task_id"] == args.task
+                                  and r["attempt"] == args.attempt and r["state"] == "blocked")
+                    store.update_archive(record, "local")
+                    return
+            if args.use_recovery:
+                with _exclusive("staging.lock") as available:
+                    if not available:
+                        parser.exit(1, "Staging in progress. Retry later.\n")
+                    use_recovery(next(r for r in campaign["result_archives"]
+                                      if r["task_id"] == args.task and r["attempt"] == args.attempt))
+                    return
+            print(json.dumps(reclaim(campaign, args.task, args.attempt, live=campaigns.settings(),
+                                     adapter=campaigns.slurm_adapter(campaign), apply=args.apply)))
     except Exception:
         parser.exit(1, "Unable to verify or reclaim this attempt. Inspect its archive status.\n")
 

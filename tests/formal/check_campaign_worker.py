@@ -104,6 +104,23 @@ CHECKS = [
      {}, [("    /\\ c \\notin writers\n    /\\ claims'", "    /\\ claims'")], ("UploadCounted",)),
 ]
 
+# What the lanes of two clusters share (ClusterLanes.tla). Each lane by itself is the model above.
+LANE_CHECKS = [
+    ("lanes", "one lock for each cluster, one journal", {}, [], ()),
+    ("one-lock-for-all-clusters",
+     "work for a cluster that does not answer holds the lock of every cluster",
+     {"LockOf": "MCOneLock"}, [], ("OthersDoNotWait",)),
+    ("accept-without-second-check",
+     "an acceptance commits with only the check from before its remote commands",
+     {}, [("    /\\ IF Conflict(r)\n", "    /\\ IF FALSE\n")], ("NameAcceptedOnce", "ClassOnOneCluster")),
+    ("remote-under-bundle-lock",
+     "an acceptance runs its remote commands while it holds the bundle lock",
+     {}, [("ELSE pc' = [pc EXCEPT ![r] = \"remote\"] /\\ lock'", "ELSE pc' = [pc EXCEPT ![r] = IF r \\in Accepts THEN \"ready\" ELSE \"remote\"] /\\ lock'"),
+          ("THEN pc' = [pc EXCEPT ![r] = \"ready\"] /\\ UNCHANGED lock", "THEN pc' = [pc EXCEPT ![r] = \"commit\"] /\\ UNCHANGED lock"),
+          ("    /\\ bundles' = r\n    /\\ pc' = [pc EXCEPT ![r] = \"commit\"]", "    /\\ bundles' = r\n    /\\ pc' = [pc EXCEPT ![r] = \"remote\"]")],
+     ("OthersDoNotWait",)),
+]
+
 
 def tlc_jar():
     if os.environ.get("TLA2TOOLS_JAR"):
@@ -153,21 +170,22 @@ def trace(output):
     return "\n".join(steps)
 
 
-def run(java, jar, work, name, changes, edits, workers):
+def run(java, jar, work, name, changes, edits, workers, module="CampaignWorker", temporal="CancelFence"):
+    """One TLC run. TLC unpacks its standard modules into java.io.tmpdir, so parallel runs need separate ones."""
     directory = work / name
     directory.mkdir(parents=True)
-    spec = edited((HERE / "CampaignWorker.tla").read_text(), edits, name)
-    (directory / "CampaignWorker.tla").write_text(spec)
-    shutil.copy(HERE / "MCCampaignWorker.tla", directory)
-    (directory / "MC.cfg").write_text(configured((HERE / "MCCampaignWorker.cfg").read_text(), changes, name))
-    command = [java, "-XX:+UseParallelGC", "-cp", str(jar), "tlc2.TLC", "-workers", str(workers), "-cleanup",
-               "-metadir", str(directory / "states"), "-config", "MC.cfg", "MCCampaignWorker.tla"]
+    spec = edited((HERE / f"{module}.tla").read_text(), edits, name)
+    (directory / f"{module}.tla").write_text(spec)
+    shutil.copy(HERE / f"MC{module}.tla", directory)
+    (directory / "MC.cfg").write_text(configured((HERE / f"MC{module}.cfg").read_text(), changes, name))
+    command = [java, "-XX:+UseParallelGC", f"-Djava.io.tmpdir={directory}", "-cp", str(jar), "tlc2.TLC", "-workers", str(workers),
+               "-cleanup", "-metadir", str(directory / "states"), "-config", "MC.cfg", f"MC{module}.tla"]
     result = subprocess.run(command, cwd=directory, capture_output=True, text=True)
     output = result.stdout + result.stderr
     (directory / "tlc.out").write_text(output)
     broken = re.findall(r"(?:Invariant|Action property|property) (\w+) is violated", output)
     if "Temporal properties were violated" in output:
-        broken.append("CancelFence")
+        broken.append(temporal)
     states = re.findall(r"([\d,]+) distinct states found", output)
     passed = "Model checking completed. No error has been found." in output
     if not passed and not broken:
@@ -194,7 +212,9 @@ def main():
         results = [run(java, jar, work, *CHECKS[0][:1], *CHECKS[0][2:4], cores)]
         if not args.model:
             results += pool.map(lambda check: run(java, jar, work, check[0], *check[2:4], max(1, cores // 4)), CHECKS[1:])
-    for (name, why, _, _, expected), (passed, broken, states, output) in zip(CHECKS, results):
+        lanes = LANE_CHECKS[:1] if args.model else LANE_CHECKS
+        lane_results = [*pool.map(lambda check: run(java, jar, work, check[0], *check[2:4], 1, "ClusterLanes", "OthersDoNotWait"), lanes)]
+    for (name, why, _, _, expected), (passed, broken, states, output) in [*zip(CHECKS, results), *zip(lanes, lane_results)]:
         if not expected:
             ok = passed
             verdict = f"holds over {states} distinct states" if passed else f"BROKEN: {', '.join(broken)}"

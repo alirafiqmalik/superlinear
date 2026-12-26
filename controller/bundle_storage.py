@@ -1,6 +1,7 @@
-"""Immutable bundle bytes. A publisher holds the campaign lock. A reader holds it, or a staging claim."""
+"""Immutable bundle bytes, shared by all clusters. A publisher or a cleaner holds lock(). A reader holds it, or a staging claim."""
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
 import re
@@ -15,6 +16,17 @@ from lib import paths
 
 SHA256 = re.compile(r"[a-f0-9]{64}")
 BLOCK_SIZE = 1024 * 1024
+
+
+@contextmanager
+def lock():
+    """One publisher or cleaner at a time, for all clusters. An acceptance holds it from its last check of the
+    journal to its commit. Take it after campaigns.lock(), and use no network inside."""
+    directory = paths.controller_dir() / "locks"
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "bundles.lock").open("a+b") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
 
 
 def sync_directory(path):

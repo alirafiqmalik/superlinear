@@ -40,7 +40,7 @@ The connection keeps the group membership of its login. Restart the controller a
 
 ## Use a cluster with a manual login
 
-Some clusters ask for a password and a second factor at each login. Add the SSH alias of such a cluster to `manual_login_hosts` in the [backend settings](../backend-campaigns.md#backend-settings).
+Some clusters ask for a password and a second factor at each login. Set `manual_login` to `true` in the [settings](../backend-campaigns.md#backend-settings) of such a cluster.
 The controller then uses only a login that you opened. It never starts one. Give the alias a shared connection in your SSH configuration:
 
 ```text
@@ -51,7 +51,8 @@ Host example-cluster
 ```
 
 Log in one time with `ssh example-cluster`. The login stays open after you close the terminal.
-When the login is closed, each command fails immediately with `The SSH login to example-cluster is closed` and the command that opens it again.
+When the login is closed, the campaigns of this cluster wait, and the other clusters continue. `GET /api/v1/health` shows the login as `closed`.
+A command that you request, such as a probe, fails immediately with `The SSH login to example-cluster is closed` and the command that opens it again.
 
 ## Diagnose a failure
 

@@ -8,7 +8,7 @@
 (* can lose or that cleanup removed, and every campaign keeps a readable   *)
 (* source: its legacy archive, or a committed bundle whose objects exist.  *)
 (*                                                                         *)
-(* One local lock (campaigns.lock) serializes import/publish/accept,       *)
+(* One local lock (bundle_storage.lock) serializes import/publish/accept,  *)
 (* cleanup, and retirement.  The reader is a Stager: it works without the  *)
 (* lock and holds a staging claim (rdC), which only an open campaign can   *)
 (* get and which retirement respects.  A crash releases the lock and the   *)
@@ -36,7 +36,7 @@ VARIABLES
     bundle,      \* journal (SQLite): campaign -> committed bundle reference
     legacy,      \* campaign -> "present" | "retired"
     terminal,    \* journal: campaign -> terminal state recorded
-    lock,        \* campaigns.lock: "free" | "pub" | "clean" | "retire"
+    lock,        \* bundle_storage.lock: "free" | "pub" | "clean" | "retire"
     pubC,        \* campaign under publication, or None
     pending,     \* objects the publisher still has to write
     rdC,         \* campaign that holds the staging claim of the reader, or None
