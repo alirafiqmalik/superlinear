@@ -435,7 +435,7 @@ def _storage_claims(everywhere=False):
     mine, cluster = ("TRUE", ()) if everywhere else _mine()
     with _read() as con:
         return list(con.execute(f"""
-            SELECT json_extract(spec, '$.backend.quota_pool') AS pool,
+            SELECT id, json_extract(spec, '$.backend.quota_pool') AS pool,
                    json_extract(spec, '$.storage_bytes') AS budget,
                    json_extract(spec, '$.backend.remote_root') AS root,
                    json_extract(spec, '$.backend.assets') AS assets,
@@ -497,15 +497,17 @@ def asset_project(digest):
         return row[0] if row else None
 
 
-def storage_reservations():
+def storage_reservations(running=None):
     """The reserved bytes of each quota pool. Clusters that share a file system use one pool name, so this counts
-    the campaigns of all clusters."""
+    the campaigns of all clusters. The run files and assets of the campaign `running` are already in the used
+    bytes of its pool, so only its remaining result bytes count."""
     reserved, seen = Counter(), set()
     for row in _storage_claims(everywhere=True):
-        reserved[row["pool"]] += row["budget"]
+        if row["id"] != running:
+            reserved[row["pool"]] += row["budget"]
         if row["retained_pool"]:
             reserved[row["retained_pool"]] += max(0, row["retained"] - row["consumed"])
-            for asset in _new_assets(row):
+            for asset in _new_assets(row) if row["id"] != running else ():
                 key = row["root"], asset["sha256"]
                 if key not in seen:
                     reserved[row["pool"]] += asset["size_bytes"]

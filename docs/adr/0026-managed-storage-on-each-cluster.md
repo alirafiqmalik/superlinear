@@ -16,7 +16,7 @@ On this file system, the normal file system query gives the project limit of all
 
 **The quota is the smallest limit of the directory.** On Lustre, the quota probe also reads the user, group, and project limits with `lfs quota`, each also for the pool of the directory. It uses the limit with the fewest free bytes. A soft limit counts as the limit. If `lfs` gives no answer, the probe fails, so the controller accepts nothing there. Other file systems keep the normal query.
 
-**A pool name stands for one quota on all clusters.** Reservations are counted for each pool name over all lanes. The controller refuses settings that use one name for two different quotas. If the run files and the results use one quota, their needs are added.
+**A pool name stands for one quota on all clusters.** Reservations and the asset copies that run now are counted for each pool name over all lanes. The controller refuses settings that use one name for two different quotas. If the run files and the results use one quota, their needs are added.
 
 **A program names its CPU type.** Registration reads the type from an Apptainer image. A runtime gets the type of the nodes in the partitions that the controller uses. The same file cannot be a program for two types. A wrong type is refused at registration, plan, and acceptance.
 

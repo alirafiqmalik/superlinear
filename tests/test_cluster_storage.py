@@ -7,17 +7,27 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 import worker_pass
-from controller import asset_store, campaign_store as store, campaigns, clusters, managed_storage, result_archive, storage_placement
+from controller import (asset_store, campaign_store as store, campaigns, clusters, drive_layout, managed_storage,
+                        result_archive, storage_placement)
 from controller.campaign_contract import CampaignError, Conflict
 from test_clusters import DELTA, on
+from test_drive_layout import ROOT, FakeDrive
 from test_runner_contract import IMAGE, cluster, pin, plan, submit  # noqa: F401
 
 LOCATE = managed_storage._location
+DELIVER = drive_layout.deliver
 ANCHOR = "/work/hdd/example/operator"
+
+
+def sif(cpu_type, content=b"content"):
+    """An Apptainer image for one CPU type."""
+    code = {"x86_64": b"02", "aarch64": b"04"}[cpu_type]
+    return b"#!/usr/bin/env run-singularity\n".ljust(32, b"\0") + b"SIF_MAGIC\x0001\x00" + code + b"\x00" + content
 
 
 def storage(name, **changes):
@@ -47,6 +57,18 @@ def ncsa(cluster, monkeypatch):  # noqa: F811
                                    {"nodes": [
                                        {"name": "n1", "cpu_type": cpu_type, "partitions": ["cpu"]},
                                        {"name": "service", "cpu_type": "x86_64", "partitions": [""]}]})
+    image = cluster.root / "image.sif"
+    image.write_bytes(sif("x86_64", Path(cluster.catalog[IMAGE]["path"]).read_bytes()))
+    cluster.catalog[IMAGE] = {**cluster.catalog[IMAGE], "path": str(image), "sha256": hashlib.sha256(image.read_bytes()).hexdigest(),
+                              "size_bytes": image.stat().st_size}
+    declaration = cluster.declaration
+
+    def pinned(name, **changes):
+        value = declaration(name, **changes)
+        if "asset_sha256" not in changes:
+            value["asset_sha256"] = {**value["asset_sha256"], IMAGE: cluster.catalog[IMAGE]["sha256"]}
+        return value
+    cluster.declaration = pinned
     cluster.source = cluster.root / "data.sqsh"
     cluster.source.write_bytes(b"shared weights")
     cluster.shared = cluster.root / ANCHOR[1:] / "shared-assets/asset-cache"
@@ -107,6 +129,28 @@ def test_a_container_campaign_runs_with_shared_assets_and_without_a_lease(ncsa):
     assert "test -O" in script and "date +%s" not in script
 
 
+def test_managed_results_of_another_cluster_go_to_the_shared_drive(ncsa, monkeypatch):
+    drive = FakeDrive()
+    monkeypatch.setattr(drive_layout, "deliver", DELIVER)  # The fixture stops it, because no other test here has a Drive.
+    monkeypatch.setattr(drive_layout, "_run", drive.run)
+    monkeypatch.setattr(drive_layout._Drive, "sha256", lambda remote, *args: drive.sha256(remote, *args))
+    campaigns.configure({"managed_storage": {**campaigns.settings()["managed_storage"],
+                                             "drive": {"folder_id": ROOT, "direct": False, "rclone_remote": "fixture"}}})
+    drive.migrate()
+    register_image(ncsa, "delta")
+    request = {**ncsa.declaration("prepare", cluster="delta"), "project_id": "thesis"}
+    status, planned = plan(request)
+    assert status == 200 and planned["result_storage"] == "gdrive", planned
+    status, body = submit(request)
+    assert status == 202, body
+    assert run("delta", request["campaign_id"])["state"] == "completed"
+    on("delta", result_archive.process, lambda campaign: None, upload=True)
+    record, = store.read(request["campaign_id"])["result_archives"]
+    assert record["state"] == "verified" and record["error"] is None, record
+    manifest = json.loads(drive.content[record["manifest"][0]["drive_manifest_id"]])
+    assert manifest["cluster"] == "delta" and manifest["project_id"] == "thesis"
+
+
 def test_the_second_cluster_uses_the_file_of_the_first_one(ncsa):
     first, = on("delta", asset_store.register, "DATA", "dataset", str(ncsa.source))
     file = ncsa.shared / first["sha256"]
@@ -129,7 +173,7 @@ def test_the_second_cluster_uses_the_file_of_the_first_one(ncsa):
 
 def test_a_program_for_another_cpu_type_is_refused(ncsa):
     image = ncsa.root / "arm.sif"
-    image.write_bytes(b"#!/usr/bin/env run-singularity\n".ljust(32, b"\0") + b"SIF_MAGIC\x0001\x0004\x00" + b"content")
+    image.write_bytes(sif("aarch64"))
     with pytest.raises(CampaignError, match="ARM is for aarch64 CPUs, and this cluster has x86_64"):
         on("delta", asset_store.register, "ARM", "image", str(image))
     on("deltaai", asset_store.register, "ARM", "image", str(image))
@@ -151,14 +195,15 @@ def test_the_plan_refuses_a_program_for_another_cpu_type(ncsa):
 
 
 def test_one_quota_is_counted_once_for_both_clusters(ncsa):
-    for name in ("delta", "deltaai"):
+    images = {"delta": sif("x86_64", b"delta"), "deltaai": sif("aarch64", b"deltaai")}
+    for name, content in images.items():
         ncsa.catalog[IMAGE]["path"] = str(ncsa.root / f"{name}.sif")
-        (ncsa.root / f"{name}.sif").write_bytes(name.encode())
+        (ncsa.root / f"{name}.sif").write_bytes(content)
         register_image(ncsa, name)
 
     def request(name):
         value = ncsa.declaration("prepare", cluster=name, campaign_id="on-" + name)
-        value["asset_sha256"][IMAGE] = hashlib.sha256(name.encode()).hexdigest()
+        value["asset_sha256"][IMAGE] = hashlib.sha256(images[name]).hexdigest()
         return value
     first = request("delta")
     each = first["storage_bytes"] + first["result_bytes"]
@@ -226,3 +271,45 @@ def test_the_probe_refuses_a_lustre_directory_whose_quota_it_cannot_read(tmp_pat
     result = lustre_probe(tmp_path, lfs)
     assert result.returncode and "the Lustre quota of the directory could not be read" in result.stderr
 
+
+@pytest.mark.parametrize("other", [False, True], ids=["alone", "with another campaign"])
+def test_staging_counts_the_written_run_files_once_in_a_shared_pool(ncsa, other):
+    """The run files on scratch are in the used bytes. Their reservation must not be counted again."""
+    register_image(ncsa, "delta")
+    request = ncsa.declaration("prepare", cluster="delta")
+    assert submit(request)[0] == 202
+    if other:
+        assert submit({**request, "campaign_id": "other"})[0] == 202
+    ncsa.quota["scratch"] = ncsa.quota["pi"] = (10**12, 10**12 - request["result_bytes"], request["result_bytes"])
+    record = run("delta", request["campaign_id"])["result_archives"][0]
+    assert all(item.get("recovery", False) is other for item in record["manifest"]), "blocked staging keeps a recovery copy"
+
+
+def test_an_asset_import_on_one_cluster_reserves_the_shared_quota_on_the_other(ncsa):
+    register_image(ncsa, "delta")
+    request = ncsa.declaration("prepare", cluster="delta")
+    need = request["storage_bytes"] + request["result_bytes"]
+    with clusters.lane("deltaai"), result_archive._exclusive(asset_store._LOCK) as held:
+        assert held
+        campaigns.paths.write_json(asset_store._claim_path(), {"ncsa-work": 11})
+        assert on("delta", asset_store.reservations)["ncsa-work"] == 11
+        ncsa.quota["scratch"] = ncsa.quota["pi"] = (need * 4, 0, need + 10)
+        status, reply = submit(request)
+        assert status == 503 and "insufficient quota" in reply["error"], reply
+        ncsa.quota["pi"] = (need * 4, 0, ncsa.source.stat().st_size + 10)
+        with pytest.raises(CampaignError, match="pi has insufficient quota"):
+            on("delta", asset_store.register, "DATA", "dataset", str(ncsa.source))
+    ncsa.quota["scratch"] = ncsa.quota["pi"] = (need * 4, 0, need + 10)
+    assert submit(request)[0] == 202, "the claim of an import that ended counts no more"
+
+
+def test_a_program_without_a_known_cpu_type_is_refused(ncsa):
+    plain = ncsa.root / "plain.img"
+    plain.write_bytes(b"no header")
+    with pytest.raises(CampaignError, match="PLAIN is no Apptainer SIF image that names its CPU type"):
+        on("delta", asset_store.register, "PLAIN", "image", str(plain))
+    campaigns.paths.write_json(campaigns.paths.controller_dir() / "clusters/delta/backend-catalog.json", {"nodes": []})
+    with pytest.raises(CampaignError, match=r"backend/probe\?cluster=delta"):
+        on("delta", asset_store.register, "TOOLS", "runtime", str(ncsa.source))
+    assert "TOOLS" not in on("delta", campaigns.settings)["managed_storage"].get("assets", {})
+    on("delta", asset_store.register, "DATA", "dataset", str(ncsa.source))

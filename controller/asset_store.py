@@ -90,13 +90,21 @@ def _claim_path():
     return clusters.directory() / "asset-import.json"
 
 
+def _imports(lanes):
+    """The bytes of the asset copies that run now in these lanes. A pool name is one quota on all clusters."""
+    reserved = Counter()
+    for cluster in lanes:
+        with clusters.lane(cluster), result_archive._exclusive(_LOCK) as idle:
+            if not idle:
+                with contextlib.suppress(FileNotFoundError, ValueError):
+                    reserved.update(json.loads(_claim_path().read_text()))
+    return reserved
+
+
 def reservations():
-    """Journal reservations plus the asset copy that runs now. Call under campaigns.lock."""
+    """Journal reservations plus the asset copies that run now on all clusters. Call under campaigns.lock."""
     reserved = Counter(campaign_store.storage_reservations())
-    with result_archive._exclusive(_LOCK) as idle:
-        if not idle:
-            with contextlib.suppress(FileNotFoundError, ValueError):
-                reserved.update(json.loads(_claim_path().read_text()))
+    reserved.update(_imports([None, *clusters.others()]))
     return dict(reserved)
 
 
@@ -106,7 +114,9 @@ def _placed(config, asset, adapter):
     import lock. Yields the role. A verified file in home, or in PI when home is full, needs no space."""
     reasons = []
     with campaigns.lock():
-        reserved = campaign_store.storage_reservations()
+        others = [cluster for cluster in [None, *clusters.others()] if cluster != clusters.current()]
+        reserved = Counter(campaign_store.storage_reservations())
+        reserved.update(_imports(others))
         for role in filter(config.get, ROLES):
             location = config[role]
             if not location["eligible"]:
@@ -280,7 +290,15 @@ def _cpu_type(name, kind, digest, image, nodes):
     The same file cannot be a program for two CPU types."""
     if not clusters.current() or kind not in ("image", "runtime"):
         return None
-    found = image if image != "-" else next(iter(nodes)) if len(nodes) == 1 else None
+    if kind == "image" and image == "-":
+        raise contract.CampaignError(f"managed asset {name} is no Apptainer SIF image that names its CPU type. "
+                                     "Build a SIF image for the CPU type of this cluster, then register it again.")
+    if kind == "runtime" and len(nodes) != 1:
+        found = ", ".join(sorted(nodes)) or "no CPU type"
+        raise contract.CampaignError(f"the Catalog gives {found} for the nodes of cluster {clusters.current()!r}, so runtime "
+                                     f"{name} has no CPU type. Run POST /api/v1/backend/probe?cluster={clusters.current()}, "
+                                     "then register it again.")
+    found = image if kind == "image" else next(iter(nodes))
     for other in clusters.others():
         with clusters.lane(other):
             entries = campaigns.settings()["managed_storage"].get("assets", {}).values()
