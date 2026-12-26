@@ -506,18 +506,63 @@ def test_a_direct_cancel_at_a_closed_login_records_no_error(delta):
     assert campaign["state"] == "cancelling" and campaign["error"] is None
 
 
-def test_a_closed_login_stops_the_result_queue_of_its_lane(tmp_data_dir, monkeypatch):
-    """A lane has one cluster with a manual login, so the other records of the pass would wait for the same login."""
+@pytest.mark.parametrize("upload, tried", [(False, ["first"]), (True, ["first", "second"])], ids=["staging", "drive"])
+def test_a_closed_login_stops_result_staging_but_not_the_drive_upload(tmp_data_dir, monkeypatch, upload, tried):
+    """A lane has one cluster with a manual login. Result staging needs it for each record, a Drive upload only sometimes."""
     from controller import result_archive
     records = [{"campaign_id": name, "task_id": "t", "attempt": 1, "state": "pending"} for name in ("first", "second")]
     monkeypatch.setattr(store, "archive_queue", lambda states, **kwargs: records)
     monkeypatch.setattr(store, "worker_read", lambda name: {"id": name, "spec": {"backend": {"ssh_host": "delta"}},
                                                             "tasks": [{"task_id": "t", "attempt": 1, "state": "fetching"}]})
-    tried = []
+    seen = []
 
-    def stage(adapter, campaign, task, record):
-        tried.append(campaign["id"])
-        raise cluster_access.LoginClosed("delta")
-    monkeypatch.setattr(result_archive, "_stage", stage)
-    result_archive.process(lambda campaign: None)
-    assert tried == ["first"]
+    def work(adapter, campaign, *args):
+        seen.append(campaign["id"])
+        if campaign["id"] == "first":
+            raise cluster_access.LoginClosed("delta")
+    monkeypatch.setattr(result_archive, "_stage", work)
+    monkeypatch.setattr(result_archive, "_deliver", work)
+    result_archive.process(lambda campaign: None, upload=upload)
+    assert seen == tried
+
+
+def laneless(delta, archive="local"):
+    """A campaign of delta with one submitted attempt, one asset, and a quota pool, after delta was removed."""
+    campaigns.create(delta)
+    remote = FakeSlurm()
+    on("delta", staging.stage_next, adapter=remote)
+    on("delta", campaigns.Worker(adapter=remote, refresh_catalog=lambda: None).run_pass)
+    store.request_archive("on-delta", "model-a", 1, state=archive)
+    with store._write() as con:
+        con.execute("UPDATE campaigns SET spec=json_set(spec,'$.backend.assets',json(?),'$.backend.quota_pool','example-pool','$.storage_bytes',7)"
+                    " WHERE id='on-delta'", (json.dumps([{"sha256": "a" * 64, "size_bytes": 5}]),))
+    remove("delta")
+
+
+def test_the_default_lane_uploads_the_local_results_of_a_campaign_without_a_lane(delta, monkeypatch):
+    from controller import result_archive
+    laneless(delta)
+    delivered = []
+    monkeypatch.setattr(result_archive, "_deliver", lambda adapter, campaign, record: delivered.append(campaign["id"]))
+    result_archive.process(lambda campaign: None, upload=True)
+    assert delivered == ["on-delta"]
+
+
+def test_the_assets_of_a_campaign_without_a_lane_stay_pinned(delta):
+    laneless(delta)
+    assert "a" * 64 in store.asset_uses(0)[0]
+
+
+def test_each_kind_of_query_follows_one_rule_for_a_campaign_without_a_lane(delta, setup):
+    """The table in the docstring of campaign_store._mine."""
+    spec, _ = setup
+    laneless(delta)
+    remote_work = {"admission": store.identities_excluding(()), "staging": store.staging_queue(time.time()),
+                   "capacity": {task["campaign_id"] for task in store.tasks_in_states(campaigns.lifecycle.IN_SLURM)},
+                   "results": {record["campaign_id"] for record in store.archive_queue(("local",))}}
+    assert not any("on-delta" in found for found in remote_work.values()), remote_work
+    assert [record["campaign_id"] for record in store.archive_queue(("local",), local=True)] == ["on-delta"]
+    assert "a" * 64 in store.asset_uses(0)[0] and store.at_root(DELTA["remote_root"]) == ["on-delta"]
+    assert store.storage_reservations()["example-pool"] == 7
+    with pytest.raises(Conflict):
+        campaigns.create({**spec, "campaign_id": "on-delta"})
