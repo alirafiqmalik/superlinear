@@ -6,6 +6,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
+from controller import clusters
 from controller.campaign_contract import CampaignError, Unavailable, safe_id
 
 
@@ -135,6 +136,8 @@ import os
 import sys
 
 anchor, path, *managed = sys.argv[1:]
+site = managed[:1] == ["site"]  # The default cluster has a quota command for its scratch.
+managed = managed[1:] if site else managed
 flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
 with ExitStack() as stack:
     def open_dir(name, parent=None):
@@ -183,7 +186,7 @@ with ExitStack() as stack:
     if managed:
         if managed == ["scratch"] and os.fstat(directory).st_uid != os.getuid():
             sys.exit("scratch workspace is not owned by the operator")
-        if managed == ["scratch"] and total > 15_000_000_000_000:
+        if site and total > 15_000_000_000_000:
             try:
                 output = subprocess.check_output(["/modules/user-resources/bin/squota"],
                                                  stdin=subprocess.DEVNULL, universal_newlines=True, timeout={SQUOTA_SECONDS})
@@ -198,8 +201,9 @@ with ExitStack() as stack:
 
 
 def quota_probe(anchor, path, kind=None):
+    site = ["site"] if kind == "scratch" and not clusters.current() else []
     return shlex.join(["timeout", "--kill-after=1s", f"{quota_probe_seconds(kind)}s", "python3", "-I", "-B", "-S", "-c", _PROBE,
-                       anchor, path, *([kind] if kind else [])])
+                       anchor, path, *site, *([kind] if kind else [])])
 
 
 def _free_bytes(command, location):
@@ -213,7 +217,7 @@ def _free_bytes(command, location):
     return int(value)
 
 
-def select(locations, budget, reserved, command):
+def select(locations, budget, reserved, command, measured=None):
     reasons = []
     for location in locations:
         if not location.job_io:
@@ -224,6 +228,9 @@ def select(locations, budget, reserved, command):
             continue
         available = max(0, free - location.headroom_bytes - reserved.get(location.quota_pool, 0))
         if available >= budget:
+            if measured is not None:
+                measured.append(lambda now, free=free, location=location: "" if free - location.headroom_bytes - now.get(
+                    location.quota_pool, 0) >= budget else f"{location.path}: another campaign reserved the free space")
             return location
         reasons.append(f"{location.path}: {available} bytes available after headroom and reservations")
     detail = "; ".join(reasons) or "no location has job_io enabled"

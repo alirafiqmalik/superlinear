@@ -131,7 +131,8 @@ def _staging_budget(campaign, record, results, adapter, actual):
     with campaigns.lock():
         remaining = campaign["spec"]["result_bytes"] - store.consumed_result_budget(campaign["id"])
         additional = max(0, actual - remaining) if record["attempt"] > 1 else 0
-        reserved = store.storage_reservations(running=campaign["id"]).get(results["quota_pool"], 0)
+        from controller import asset_store
+        reserved = asset_store.reservations(running=campaign["id"]).get(results["quota_pool"], 0)
         managed_storage.verify_result_capacity(results, reserved + additional, adapter.command)
         if additional:
             store.reserve_retry_bytes(record, additional)

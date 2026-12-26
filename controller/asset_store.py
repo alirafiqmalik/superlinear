@@ -41,11 +41,17 @@ with os.fdopen(os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
 
 
 @contextlib.contextmanager
-def _exclusive(name):
-    with result_archive._exclusive(name) as acquired:
-        if not acquired:
+def _exclusive(name, wait=2):
+    """The lock, or Unavailable. The wait lets a short reader of the import claim of another cluster pass."""
+    deadline = time.monotonic() + wait
+    while True:
+        with result_archive._exclusive(name) as acquired:
+            if acquired:
+                yield
+                return
+        if time.monotonic() >= deadline:
             raise contract.Unavailable("another asset or Drive transfer is active")
-        yield
+        time.sleep(0.05)
 
 
 def _drive(config):
@@ -101,9 +107,10 @@ def _imports(lanes):
     return reserved
 
 
-def reservations():
-    """Journal reservations plus the asset copies that run now on all clusters. Call under campaigns.lock."""
-    reserved = Counter(campaign_store.storage_reservations())
+def reservations(running=None):
+    """Journal reservations plus the asset copies that run now on all clusters. Call under campaigns.lock.
+    `running` is a campaign whose run files are already on the cluster (campaign_store.storage_reservations)."""
+    reserved = Counter(campaign_store.storage_reservations(running))
     reserved.update(_imports([None, *clusters.others()]))
     return dict(reserved)
 

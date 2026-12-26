@@ -18,9 +18,9 @@ On this file system, the normal file system query gives the project limit of all
 
 **A pool name stands for one quota on all clusters.** Reservations and the asset copies that run now are counted for each pool name over all lanes. The controller refuses settings that use one name for two different quotas. If the run files and the results use one quota, their needs are added.
 
-**A program names its CPU type.** Registration reads the type from an Apptainer image. A runtime gets the type of the nodes in the partitions that the controller uses. The same file cannot be a program for two types. A wrong type is refused at registration, plan, and acceptance.
+**A program names its CPU type.** Registration reads the type from an Apptainer image. A runtime gets the type of the nodes in the partitions that the controller uses. The same file cannot be a program for two types. A wrong type is refused at registration, plan, and acceptance. Plan and acceptance compare it with the nodes of the partitions of each task, and they refuse a program without a type.
 
-**No automatic removal.** Automatic cleanup stays a function of the default cluster, so no cluster can remove a file that another one needs.
+**No automatic removal.** Automatic cleanup stays a function of the default cluster. The controller refuses settings in which another cluster uses an asset directory of the default cluster, so no cluster can remove a file that another one needs.
 
 ## Rejected
 
@@ -31,6 +31,6 @@ On this file system, the normal file system query gives the project limit of all
 
 ## Consequences
 
-- Two clusters can accept campaigns at the same time and count the same free bytes. The file system still enforces the quota.
+- Two clusters can measure the same free bytes at the same time. Each acceptance then reads the reservations of its pools again under `bundle_storage.lock` and compares them with its measurement, so only one of them can take the last free bytes. Space that other programs use is still limited only by the file system.
 - An operator removes old run files and assets on these clusters. The controller only adds files there.
 - Assets of these clusters have no Drive backup.

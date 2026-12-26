@@ -11,7 +11,7 @@ from pathlib import Path
 from stat import S_ISREG
 
 from controller.campaign_contract import CampaignError, Conflict, Unavailable
-from controller import storage_placement, storage_scan
+from controller import clusters, storage_placement, storage_scan
 from lib import paths
 
 
@@ -115,9 +115,10 @@ def require_pins(specification, assets):
             raise Conflict(f"managed asset {asset['name']} catalog digest differs from asset_sha256")
 
 
-def cpu_types(observed, settings):
-    """The CPU types of the nodes that the controller uses. A cluster can also have service nodes of another type."""
-    used = {*settings["allowed_partitions"], *settings["cpu_partitions"]}
+def cpu_types(observed, settings, partitions=()):
+    """The CPU types of the nodes in these partitions, else in all partitions that the controller uses. A cluster
+    can also have service nodes of another type."""
+    used = set(partitions) or {*settings["allowed_partitions"], *settings["cpu_partitions"]}
     return {node["cpu_type"] for node in observed.get("nodes", []) if node.get("cpu_type") and used.intersection(node["partitions"])}
 
 
@@ -126,6 +127,17 @@ def require_cpu_type(assets, types):
     for asset in assets:
         if types and asset.get("cpu_type", next(iter(types))) not in types:
             raise CampaignError(f"managed asset {asset['name']} is for {asset['cpu_type']} CPUs, and this cluster has {', '.join(sorted(types))}")
+
+
+def require_task_cpu_types(assets, tasks, observed, settings):
+    """Refuse a program that a task cannot run on the nodes of its own partitions. On a cluster that is not the
+    default, each program needs a CPU type."""
+    if clusters.current():
+        for asset in assets:
+            if asset["kind"] in ("image", "runtime") and not asset.get("cpu_type"):
+                raise CampaignError(f"managed asset {asset['name']} has no CPU type. Register it again on this cluster.")
+    for task in tasks:
+        require_cpu_type(assets, cpu_types(observed, settings, task["resources"].get("partitions") or ()))
 
 
 def require_sources(assets):

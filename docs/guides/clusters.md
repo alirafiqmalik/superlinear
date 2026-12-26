@@ -81,7 +81,7 @@ python3 -m controller.asset_store WEIGHTS --cluster deltaai --from-cluster /work
 
 The second command finds the verified copy of the first one and copies nothing. Each cluster has its own list of names.
 
-A container or runtime works only on one CPU type. NCSA Delta has `x86_64`, and DeltaAI has `aarch64`. Registration reads the type from an Apptainer image and takes the type of the nodes for a runtime. The controller refuses a program with the wrong type at registration, plan, and submission.
+A container or runtime works only on one CPU type. NCSA Delta has `x86_64`, and DeltaAI has `aarch64`. Registration reads the type from an Apptainer image and takes the type of the nodes for a runtime. The controller refuses a program with the wrong type at registration, plan, and submission. If a task names partitions, the type must suit the nodes of these partitions. Another cluster cannot use the `home` or `pi` directory of the default cluster, because the default cluster removes assets there by itself.
 
 The controller removes no asset and no staged result from these clusters by itself.
 

@@ -168,12 +168,21 @@ def _quota(command, location, kind):
     return total, used, available
 
 
-def _fit(kind, location, budget, reserved, command):
+def _fit(kind, location, budget, reserved, command, measured=None):
+    """Why the location cannot take budget more bytes, or "". With a list in measured, a location that fits adds
+    a check of the same reading against later reservations."""
     if not location["eligible"]:
         return f"{kind} is ineligible"
     quota = _quota(command, location, kind)
     if quota is None:
         return f"{kind} writable directory quota could not be verified"
+    failure = _room(kind, location, budget, reserved, quota)
+    if measured is not None and not failure:
+        measured.append(lambda now: _room(kind, location, budget, now, quota))
+    return failure
+
+
+def _room(kind, location, budget, reserved, quota):
     total, used, available = quota
     demand = budget + reserved.get(location["quota_pool"], 0)
     if demand + location["headroom_bytes"] > available:
@@ -183,21 +192,21 @@ def _fit(kind, location, budget, reserved, command):
     return ""
 
 
-def select(config, scratch_bytes, result_bytes, assets, reserved, active_assets, command, *, walltime_seconds=0):
+def select(config, scratch_bytes, result_bytes, assets, reserved, active_assets, command, *, walltime_seconds=0, measured=None):
     scratch = config["scratch"]
     _require_lease(scratch, time.time(), walltime_seconds)
     incremental = {asset["sha256"]: asset["size_bytes"] for asset in assets
                    if not asset.get("cache_hit") and asset["sha256"] not in active_assets}
     demand = scratch_bytes + sum(incremental.values())
-    failure = _fit("scratch", scratch, demand, reserved, command)
+    failure = _fit("scratch", scratch, demand, reserved, command, measured)
     if failure:
         raise contract.Unavailable(failure)
-    reason = _fit("home", config["home"], result_bytes, reserved, command) if "home" in config else "no home location"
+    reason = _fit("home", config["home"], result_bytes, reserved, command, measured) if "home" in config else "no home location"
     selected = "home"
     if reason:
         selected = "pi"
         shared = demand if config["pi"]["quota_pool"] == scratch["quota_pool"] else 0
-        failure = _fit("pi", config["pi"], shared + result_bytes, reserved, command)
+        failure = _fit("pi", config["pi"], shared + result_bytes, reserved, command, measured)
         if failure:
             raise contract.Unavailable(f"no result staging pool fits ({reason}, {failure})")
     _require_lease(scratch, time.time(), walltime_seconds)

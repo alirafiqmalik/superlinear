@@ -173,6 +173,8 @@ def _configure(changes):
     scratch_lease.configure(value, settings())
     with settings_lock():
         _check_quota_pools(cluster, value)
+        _check_asset_directories(cluster, value)
+        _check_cpu_types(cluster, value)
         paths.write_json(clusters.directory() / "backend.json", value)
     value.pop("_lease", None)
     return value
@@ -214,6 +216,37 @@ def _check_quota_pools(cluster, value):
             for pool, anchor in anchors(settings()).items():
                 if mine.get(pool, anchor) != anchor:
                     raise contract.CampaignError(f"another cluster uses the name {pool!r} for a different quota_pool")
+
+
+def _check_asset_directories(cluster, value):
+    """Only the default cluster removes assets by itself, so no other cluster may use one of its asset directories."""
+    def roots(value, roles):
+        managed = value["managed_storage"]
+        return {managed[role]["path"] for role in roles if isinstance(managed.get(role), dict)}
+    if cluster:
+        with clusters.lane():
+            shared = roots(value, ("scratch", "pi")) & roots(settings(), ("home", "pi"))
+    else:
+        mine, shared = roots(value, ("home", "pi")), set()
+        for other in clusters.others():
+            with clusters.lane(other):
+                shared |= mine & roots(settings(), ("scratch", "pi"))
+    if shared:
+        raise contract.CampaignError("another cluster cannot use an asset directory of the default cluster, because "
+                                     "the default cluster removes assets there by itself")
+
+
+def _check_cpu_types(cluster, value):
+    """The same file cannot be a program for two CPU types on two clusters."""
+    types = {entry["sha256"]: entry["cpu_type"] for entry in value["managed_storage"].get("assets", {}).values()
+             if isinstance(entry, dict) and "cpu_type" in entry}
+    for other in {None, *clusters.others()} - {cluster}:
+        with clusters.lane(other):
+            for name, entry in settings()["managed_storage"].get("assets", {}).items():
+                mine = types.get(entry.get("sha256"))
+                if mine and entry.get("cpu_type", mine) != mine:
+                    raise contract.Conflict(f"managed asset {name} is a program for {entry['cpu_type']} CPUs on cluster "
+                                            f"{other or settings()['ssh_host']!r}")
 
 
 def slurm_adapter(campaign=None, live=None):
@@ -265,7 +298,7 @@ def plan(raw):
         if managed:
             specification = contract.validate(raw)
             _, _, assets = managed_storage.declaration(managed, specification, planned["bundle"]["size_bytes"])
-            managed_assets.require_cpu_type(assets, managed_assets.cpu_types(catalog.load(), backend))
+            managed_assets.require_task_cpu_types(assets, specification["tasks"], catalog.load(), backend)
             planned["assets"] = managed_assets.public(assets)
         else:
             managed_assets.reject_unmanaged(raw)
@@ -310,6 +343,18 @@ def create(raw):
             return _accept(specification, bundle, request_hash)
 
 
+def _still_fits(measured):
+    """Compare the free bytes that acceptance measured with the reservations now. Another cluster can share
+    the pool and accept during the slow measurement. Local only: it reads the journal and the import claims."""
+    from controller import asset_store
+    if measured:
+        reserved = asset_store.reservations()
+        for check in measured:
+            failure = check(reserved)
+            if failure:
+                raise contract.Unavailable(failure)
+
+
 def _already_accepted(identity, request_hash, hardware):
     """True when the journal has this campaign. A different one with its name, or a Model class that is locked to
     other hardware or to another cluster, is a conflict."""
@@ -349,11 +394,12 @@ def _accept(specification, bundle, request_hash):
             if not backend["account"]:
                 raise contract.CampaignError("configure controller backend account before accepting campaigns")
             budget = contract.validate_storage_bytes(specification)
+            measured = []
             if managed:
                 if locations:
                     raise contract.CampaignError("managed_storage requires empty storage_locations")
                 scratch_bytes, result_bytes, assets = managed_storage.declaration(managed, specification, bundle["size_bytes"])
-                managed_assets.require_cpu_type(assets, managed_assets.cpu_types(catalog.load(), backend))
+                managed_assets.require_task_cpu_types(assets, specification["tasks"], catalog.load(), backend)
                 command = slurm_adapter(live=backend).command
                 managed_assets.require_unity(command, assets)
                 if automatic:
@@ -369,6 +415,7 @@ def _accept(specification, bundle, request_hash):
                     managed, scratch_bytes, result_bytes, assets, asset_store.reservations(),
                     store.active_assets(scratch["path"]), command,
                     walltime_seconds=max(task["resources"]["walltime_seconds"] for task in specification["tasks"]),
+                    measured=measured,
                 )
                 placement["result_storage"] = destination
                 backend.update(remote_root=scratch["path"], quota_anchor=scratch["quota_anchor"],
@@ -377,13 +424,14 @@ def _accept(specification, bundle, request_hash):
                 if budget is None or budget < bundle["size_bytes"]:
                     raise contract.CampaignError(f"storage_bytes must be declared and cover the {bundle['size_bytes']}-byte bundle")
                 location = storage_placement.select(locations, budget, store.storage_reservations(),
-                                                    slurm_adapter(live=backend).command)
+                                                    slurm_adapter(live=backend).command, measured)
                 backend.update(remote_root=location.path, quota_anchor=location.quota_anchor, quota_pool=location.quota_pool)
             elif not backend["remote_root"]:
                 raise contract.CampaignError("configure controller backend remote_root or storage_locations before accepting campaigns")
             with bundle_storage.lock():
                 # The checks above can be slow, and another cluster can accept in the meantime.
                 _already_accepted(identity, request_hash, hardware)
+                _still_fits(measured)
                 bundle_storage.publish(specification["bundle"], bundle)
                 specification["bundle_manifest"] = bundle
                 specification["backend"] = backend

@@ -2,6 +2,7 @@
 
 The clusters are temporary directories (see test_runner_contract). delta and deltaai see the same files.
 """
+import contextlib
 import hashlib
 import json
 import os
@@ -392,3 +393,117 @@ def test_two_clusters_cannot_give_one_pool_name_two_anchors_at_once(ncsa, monkey
     for thread in threads:
         thread.join()
     assert sorted(value == "saved" for value in results.values()) == [False, True], results
+
+
+def test_two_clusters_that_accept_at_once_cannot_both_take_the_last_free_bytes(ncsa, monkeypatch):
+    images = {"delta": sif("x86_64", b"delta"), "deltaai": sif("aarch64", b"deltaai")}
+    requests = {}
+    for name, content in images.items():
+        ncsa.catalog[IMAGE]["path"] = str(ncsa.root / f"{name}.sif")
+        (ncsa.root / f"{name}.sif").write_bytes(content)
+        register_image(ncsa, name)
+        requests[name] = ncsa.declaration("prepare", cluster=name, campaign_id="on-" + name)
+        requests[name]["asset_sha256"][IMAGE] = hashlib.sha256(content).hexdigest()
+    each = requests["delta"]["storage_bytes"] + requests["delta"]["result_bytes"]
+    ncsa.quota["scratch"] = ncsa.quota["pi"] = (each * 4, 0, each * 2 - 1)
+    select = managed_storage.select
+
+    def slow(*args, **kwargs):
+        placement = select(*args, **kwargs)
+        time.sleep(0.3)  # Both clusters measure the same free bytes before either one accepts.
+        return placement
+    monkeypatch.setattr(managed_storage, "select", slow)
+    statuses = {}
+    threads = [threading.Thread(target=lambda name=name: statuses.update({name: submit(requests[name])[0]})) for name in requests]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(statuses.values()) == [202, 503], statuses
+
+
+def test_another_cluster_cannot_use_an_asset_directory_of_the_default_cluster(ncsa):
+    default = campaigns.settings()["managed_storage"]["pi"]
+    anchor = default["quota_anchor"]
+    place = {"quota_anchor": anchor, "quota_pool": default["quota_pool"], "headroom_bytes": default["headroom_bytes"], "eligible": True}
+    policy = {"scratch": {**place, "path": anchor + "/deltaai-controller-workspace"}, "pi": {**place, "path": default["path"]}}
+    with pytest.raises(CampaignError, match="asset directory of the default cluster"):
+        campaigns.configure({"managed_storage": policy, "remote_root": anchor + "/deltaai-controller-workspace"}, "deltaai")
+    assert on("deltaai", campaigns.settings)["managed_storage"]["pi"]["path"] == ANCHOR + "/shared-assets"
+
+
+def test_staging_counts_an_asset_import_of_another_cluster(ncsa):
+    register_image(ncsa, "delta")
+    request = ncsa.declaration("prepare", cluster="delta")
+    assert submit(request)[0] == 202
+    ncsa.quota["scratch"] = ncsa.quota["pi"] = (10**12, 10**12 - request["result_bytes"] - 10, request["result_bytes"] + 10)
+    with clusters.lane("deltaai"), result_archive._exclusive(asset_store._LOCK):
+        campaigns.paths.write_json(asset_store._claim_path(), {"ncsa-work": 11})
+        record = run("delta", request["campaign_id"])["result_archives"][0]
+    assert all(item.get("recovery") for item in record["manifest"]), "the import holds 11 of the free bytes"
+
+
+def test_a_program_must_suit_the_partitions_of_its_task(ncsa):
+    register_image(ncsa, "delta")
+    catalog = campaigns.paths.controller_dir() / "clusters/delta/backend-catalog.json"
+    nodes = json.loads(catalog.read_text())["nodes"] + [{"name": "a1", "cpu_type": "aarch64", "partitions": ["arm"]}]
+    campaigns.paths.write_json(catalog, {"nodes": nodes})
+    campaigns.configure({"cpu_partitions": ["cpu", "arm"]}, "delta")
+    request = ncsa.declaration("prepare", cluster="delta")
+    assert plan(request)[0] == 200
+    request["tasks"][0]["resources"]["partitions"] = ["arm"]
+    status, reply = plan(request)
+    assert status == 400 and "is for x86_64 CPUs, and this cluster has aarch64" in reply["error"], reply
+
+
+def test_a_program_without_a_cpu_type_is_refused_on_another_cluster(ncsa):
+    register_image(ncsa, "delta")
+    assets = on("delta", campaigns.settings)["managed_storage"]["assets"]
+    assets[IMAGE].pop("cpu_type")
+    campaigns.configure({"managed_storage": storage("delta", assets=assets)}, "delta")
+    status, reply = plan(ncsa.declaration("prepare", cluster="delta"))
+    assert status == 400 and f"{IMAGE} has no CPU type. Register it again" in reply["error"], reply
+
+
+def test_two_registrations_at_once_cannot_give_one_runtime_two_cpu_types(ncsa, monkeypatch):
+    store_copy = asset_store._store
+
+    def slow(*args, **kwargs):
+        time.sleep(0.3)  # Both registrations pass the first check before either one saves.
+        return store_copy(*args, **kwargs)
+    monkeypatch.setattr(asset_store, "_store", slow)
+    monkeypatch.setattr(asset_store, "_exclusive", lambda name, wait=2: contextlib.nullcontext())
+    results = {}
+
+    def register(name):
+        try:
+            on(name, asset_store.register, "TOOLS", "runtime", str(ncsa.source))
+            results[name] = "saved"
+        except Conflict as error:
+            results[name] = str(error)
+    threads = [threading.Thread(target=register, args=(name,)) for name in ("delta", "deltaai")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(value == "saved" for value in results.values()) == [False, True], results
+
+
+def test_only_the_default_cluster_asks_the_site_quota_command(ncsa):
+    assert storage_placement.quota_probe("/a", "/a/b", "scratch").endswith(" site scratch")
+    assert not on("delta", storage_placement.quota_probe, "/a", "/a/b", "scratch").endswith(" site scratch")
+
+
+def test_an_import_waits_for_a_short_reader_of_its_claim(ncsa):
+    held = threading.Event()
+
+    def reader():
+        with result_archive._exclusive(asset_store._LOCK):
+            held.set()
+            time.sleep(0.3)
+    thread = threading.Thread(target=reader)
+    thread.start()
+    held.wait(5)
+    with asset_store._exclusive(asset_store._LOCK):
+        pass
+    thread.join()
