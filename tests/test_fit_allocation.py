@@ -2,7 +2,6 @@
 import copy
 import json
 from datetime import datetime, timezone
-from fractions import Fraction
 
 import pytest
 
@@ -22,7 +21,7 @@ OBSERVED = {"observed_at": "2026-01-01T12:00:00+00:00", "allocation": read(QOS +
     (1, [], (["gpuA100x4", "gpuA40x4"], 3600, 1)),
     (0.6, [100] * 5, (["gpuA40x4"], 3600, 0.5)),
     (0.3, [100] * 5, (["gpuA100x4", "gpuA40x4"], 900, 0.25)),
-    (0.3, [1000, *[100] * 4], (["gpuA40x4"], 1500, Fraction(5, 24))),
+    (0.3, [1000, *[100] * 4], (["gpuA40x4"], 1500, pytest.approx(5 / 24))),
     (0.3, [100] * 4, None),
     (0.3, [2300] * 5, None),
     (0.1, [100] * 5, None),
@@ -406,7 +405,7 @@ def test_a_shorter_limit_is_whole_minutes():
     assert allocation.fit(HOUR, ["gpuA40x4"], OBSERVED, SETTINGS, 0.3, lambda: [610] * 5) == (["gpuA40x4"], 900, 0.125)
 
 
-@pytest.mark.parametrize("free, expected", [(0.13, None), (Fraction(2, 15), (["gpuA40x4"], 915, Fraction(2, 15)))], ids=["below", "border"])
+@pytest.mark.parametrize("free, expected", [(0.13, None), (2 / 15, (["gpuA40x4"], 915, pytest.approx(2 / 15)))], ids=["below", "border"])
 def test_a_declared_limit_costs_the_whole_minutes_that_slurm_gives(free, expected):
     """Slurm makes 915 seconds 16 minutes."""
     resources = {**HOUR, "walltime_seconds": 915}
@@ -454,3 +453,35 @@ def test_an_ended_job_costs_its_exact_seconds():
                     {"walltime_seconds": 3600, "partitions": ["gpuA40x4"]})
     exact = balance(10000.0)
     assert allocation.free_hours(exact, SETTINGS, lambda survey: [ended]) == pytest.approx(10000 / 60000 - 500 / 3600 / 1000, abs=1e-12)
+
+
+DECIMAL = {"observed_at": OBSERVED["observed_at"], "partitions": {"whole": {"billing_weights": "CPU=1"}, "tenth": {"billing_weights": "CPU=0.1"}}}
+TEN_CPUS = {"cpus": 10, "memory_mb": 1024, "gpu_count": 0}
+
+
+def decimal(limit, used=0.0, reserved=0.0):
+    limits = [{"owner": "qos", "resource": "billing", "limit": limit, "used": used, "reserved": reserved}]
+    return {**DECIMAL, "allocation": {"limits": limits, "largest_only": False}}
+
+
+def test_decimal_prices_fit_the_balance_exactly():
+    """120 unit-minutes: 10 minutes at CPU=1 cost 100, and 20 minutes at CPU=0.1 cost 20."""
+    observed = decimal(120.0)
+    free = allocation.free_hours(observed, SETTINGS, lambda survey: [])
+    first = allocation.fit({**TEN_CPUS, "walltime_seconds": 600}, ["whole"], observed, SETTINGS, free, lambda: [])
+    second = allocation.fit({**TEN_CPUS, "walltime_seconds": 1200}, ["tenth"], observed, SETTINGS, free - first[2], lambda: [])
+    assert first[:2] == (["whole"], 600) and second[:2] == (["tenth"], 1200)
+
+
+def test_a_decimal_balance_fits_a_job_that_costs_exactly_the_rest():
+    observed = decimal(100.0, 80.2, 0.8)
+    free = allocation.free_hours(observed, SETTINGS, lambda survey: [])
+    assert allocation.fit({"cpus": 1, "memory_mb": 1024, "gpu_count": 0, "walltime_seconds": 1140}, ["whole"], observed, SETTINGS, free, lambda: [])
+
+
+def test_a_shorter_limit_fits_at_the_exact_border():
+    """15 minutes at CPU=0.1 cost 15 unit-minutes, and 100 - 80.2 - 4.8 are free."""
+    observed = decimal(100.0, 80.2, 4.8)
+    free = allocation.free_hours(observed, SETTINGS, lambda survey: [])
+    fitted = allocation.fit({**TEN_CPUS, "walltime_seconds": 3600}, ["tenth"], observed, SETTINGS, free, lambda: [600] * 5)
+    assert fitted and fitted[:2] == (["tenth"], 900)

@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from fractions import Fraction
 
 from controller import campaign_lifecycle as lifecycle
 
 NO_LIMIT = -1
 SHORTEST_LIMIT_SECONDS = 900
 EARLIER_RUNS = 5
+# Far below one billing unit-minute: decimal prices and balances have a small binary error.
+TOLERANCE_UNIT_MINUTES = 1e-6
 _VALUE = re.compile(r"([A-Za-z][\w/:.-]*)=(N|[\d.]+)\(([\d.]+)\)")
 _MEMORY_GB = {"K": 1 / 1024**2, "M": 1 / 1024, "": 1 / 1024, "G": 1, "T": 1024}
 
@@ -61,10 +62,9 @@ def weights(text):
 
 
 def billing(resources, price, largest_only):
-    """The billing units that Slurm counts for one minute of a job: the largest part, or the sum of all parts.
-    The value is exact, so a cost and a balance compare without a rounding error."""
-    parts = (Fraction(resources["cpus"]) * Fraction(price.get("cpu", 0)), Fraction(resources["memory_mb"], 1024) * Fraction(price.get("mem", 0)),
-             Fraction(resources.get("gpu_count", 0)) * Fraction(price.get("gres/gpu", 0)))
+    """The billing units that Slurm counts for one minute of a job: the largest part, or the sum of all parts."""
+    parts = (resources["cpus"] * price.get("cpu", 0), resources["memory_mb"] / 1024 * price.get("mem", 0),
+             resources.get("gpu_count", 0) * price.get("gres/gpu", 0))
     return max(parts) if largest_only else sum(parts)
 
 
@@ -74,14 +74,19 @@ def minutes(seconds):
 
 
 def _hours(resources, partition, observed, settings, seconds):
-    """The exact hours that a job of these seconds costs in this partition. Decisions use only exact values."""
+    """The hours that a job of these seconds costs in this partition, not rounded. Only the display rounds."""
     price = weights(observed["partitions"].get(partition, {}).get("billing_weights"))
     units = billing(resources, price, observed["allocation"]["largest_only"])
-    return units * seconds / 3600 / Fraction(settings["billing_units_per_hour"])
+    return units * seconds / 3600 / settings["billing_units_per_hour"]
+
+
+def _fits(cost, free, settings):
+    """The one comparison of a cost with the free hours."""
+    return cost <= free + TOLERANCE_UNIT_MINUTES / 60 / settings["billing_units_per_hour"]
 
 
 def _limit_hours(resources, partition, observed, settings, seconds):
-    """The exact hours of a time limit, which Slurm makes whole minutes."""
+    """The hours of a time limit, which Slurm makes whole minutes."""
     return _hours(resources, partition, observed, settings, minutes(seconds))
 
 
@@ -100,7 +105,7 @@ def _in_survey(attempt, survey):
 
 
 def _cost(attempt, observed, settings):
-    """An ended job costs its exact elapsed seconds, a job in Slurm the whole minutes of its time limit, in the most
+    """An ended job costs its elapsed seconds, a job in Slurm the whole minutes of its time limit, in the most
     expensive of its partitions. An attempt from before version 0.38.1 has no record, so it costs its declared limit in the most
     expensive allowed partition."""
     resources, seen = attempt["resources"], attempt["observation"] or {}
@@ -114,7 +119,7 @@ def free_hours(observed, settings, attempts):
     reservation of running jobs only, and a survey can come before a job, so this subtracts each attempt that is in
     Slurm or that the controller saw after the survey started, until the survey includes it."""
     # Not the rounded remaining_hours of the report: a value rounded up can let a job in that Slurm holds.
-    remaining = [(Fraction(limit["limit"]) - Fraction(limit["used"]) - Fraction(limit["reserved"])) / 60 / Fraction(settings["billing_units_per_hour"])
+    remaining = [(limit["limit"] - limit["used"] - limit["reserved"]) / 60 / settings["billing_units_per_hour"]
                  for limit in (observed.get("allocation") or {}).get("limits", []) if limit["resource"] == "billing"]
     if not remaining:
         return None
@@ -137,7 +142,7 @@ def fit(resources, partitions, observed, settings, free, earlier_runs):
     first. earlier_runs() is called only when that does not fit."""
     def affordable(seconds):
         cost = {name: _limit_hours(resources, name, observed, settings, seconds) for name in partitions}
-        fitting = [name for name in partitions if cost[name] <= free]
+        fitting = [name for name in partitions if _fits(cost[name], free, settings)]
         return fitting and (fitting, seconds, max(cost[name] for name in fitting))
     declared = affordable(resources["walltime_seconds"])
     if declared:
@@ -148,7 +153,6 @@ def fit(resources, partitions, observed, settings, free, earlier_runs):
 
 def held(resources, partitions, observed, settings, free):
     """Why the task waits, and what would fit now."""
-    free = float(free)
     hour = {name: charge_hours({**resources, "walltime_seconds": 3600}, name, observed, settings) for name in partitions}
     cheapest = min(hour, key=hour.get)
     needed = hour[cheapest] * resources["walltime_seconds"] / 3600
