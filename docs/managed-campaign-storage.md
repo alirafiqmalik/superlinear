@@ -143,6 +143,8 @@ Active jobs use `<scratch>/campaigns/<campaign>/` and share their output path ac
 | `verified` | All selected Drive files verified. Retention and cleanup approval still apply. |
 | `reclaimed` | The operator or `automatic_reclaim` removed the Unity copies. The published destination remains available. |
 
+A verified Route B receipt still needs confirmation through its cluster. When that login is closed or the campaign has no lane, the Drive pass leaves the record queued and skips the local file checks. Later uploads can still run. An interrupted Route B upload can fall back to the controller using the same Drive ID.
+
 With explicit approval to use a protected local copy, run `python3 -m controller.result_archive CAMPAIGN TASK ATTEMPT --use-recovery` on the controller. The recovery copy of a Drive project always requires manual cleanup review. With `local` results the verified controller copy is the final result, so it needs no review. Never move an in-flight attempt.
 
 ### Private project archives

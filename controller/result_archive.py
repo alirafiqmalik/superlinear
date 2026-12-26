@@ -266,8 +266,12 @@ def _deliver(adapter, campaign, record):
     layout = _layout(campaign)
     if layout:
         return _deliver_layout(campaign, record, layout)
-    config = campaign["spec"]["backend"]["managed_storage"]["drive"]
+    backend = campaign["spec"]["backend"]
+    config = backend["managed_storage"]["drive"]
     folder = config["folder_id"]
+    # A verified Route B receipt must be checked through the cluster. An interrupted upload can still fall back.
+    if adapter is not None and any(item.get("verified") and item.get("route") == "B" for item in record["manifest"]):
+        cluster_access.require_login(backend["ssh_host"], backend.get("manual_login"))
     for number, item in enumerate(record["manifest"]):
         local = _local(record) / item["path"]
         _verify(local, item)
