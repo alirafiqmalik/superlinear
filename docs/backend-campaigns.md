@@ -248,7 +248,7 @@ Keep the service on loopback. The CLI uses `--url`, then `UNITY_CONTROLLER`, the
 | POST | `/api/v1/campaigns/{id}/cancel` | Cancel known jobs and prevent new attempts |
 | GET | `/api/v1/jobs` | Recorded job and task IDs |
 | GET | `/api/v1/results` | Managed attempts for `project_id` |
-| GET | `/api/v1/storage` | Storage index by `path` or `pool` |
+| GET | `/api/v1/storage` | [Configured quota pools](guides/clusters.md#check-storage-quotas) and the default cluster's Storage index. Filter by `pool` or inspect an indexed `path`. |
 | GET, PATCH | `/api/v1/storage/policy` | Read or edit limits and cleanup delays |
 | POST | `/api/v1/storage/scan` | Request an owned-root scan |
 | POST | `/api/v1/storage/reclaim` | Preview snapshot removal. Show the plan and obtain approval before `apply: true`. |

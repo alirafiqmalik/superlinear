@@ -38,10 +38,11 @@ import sqlite3
 import tempfile
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 from lib import paths
-from controller import events, storage_scan
+from controller import cluster_access, clusters, events, managed_storage, storage_scan
 
 GIB = 1024 ** 3
 CLASSES = ("controller", "runtime", "model-cache", "dataset", "scratch")
@@ -289,6 +290,8 @@ def _db() -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS largest(scan_id TEXT, path TEXT, allocated INTEGER, mtime INTEGER);
         CREATE TABLE IF NOT EXISTS pool_quota(pool TEXT NOT NULL, at REAL NOT NULL, path TEXT, total INTEGER, used INTEGER,
             free INTEGER, PRIMARY KEY(pool, at));
+        CREATE TABLE IF NOT EXISTS quota_readings(cluster TEXT NOT NULL, pool TEXT NOT NULL, anchor TEXT NOT NULL,
+            at REAL NOT NULL, total TEXT NOT NULL, used TEXT NOT NULL, free TEXT NOT NULL, PRIMARY KEY(cluster, pool));
         CREATE TABLE IF NOT EXISTS reclaims(id TEXT PRIMARY KEY, started_at REAL, finished_at REAL, status TEXT,
             count INTEGER, bytes INTEGER, removed INTEGER, error TEXT);
     """)
@@ -371,6 +374,99 @@ def _previous(con, latest):
 def _latest_quota(con, pool):
     row = con.execute("SELECT at, path, total, used, free FROM pool_quota WHERE pool=? ORDER BY at DESC LIMIT 1", (pool,)).fetchone()
     return dict(zip(("at", "path", "total", "used", "free"), row)) if row else None
+
+
+def remember_quota(location, values):
+    """Keep the latest placement reading even when the cluster login closes."""
+    at = time.time()
+    reading = dict(zip(("total", "used", "free"), values), at=at)
+    try:
+        with closing(_db()) as con, con:
+            con.execute("""INSERT INTO quota_readings VALUES(?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(cluster, pool) DO UPDATE SET anchor=excluded.anchor, at=excluded.at,
+                           total=excluded.total, used=excluded.used, free=excluded.free
+                           WHERE excluded.at >= quota_readings.at""",
+                        (clusters.current() or "", location["quota_pool"], location["quota_anchor"], at, *map(str, values)))
+    except (OSError, sqlite3.Error):
+        pass  # A report cache failure must not change a placement decision.
+    return reading
+
+
+def _quota_members(backend, pools):
+    from controller import campaigns
+    group = {name: {None: (backend, None, None)} for name in pools}
+    missing = []
+    for lane in (None, *clusters.others()):
+        with clusters.lane(lane):
+            settings = campaigns.settings() if lane else backend
+            managed = settings.get("managed_storage") or {}
+            if lane:
+                managed = managed_storage.parse(managed)
+        locations = [(managed[role], role) for role in ("scratch", "home", "pi") if "quota_pool" in managed.get(role, {})]
+        locations += [(location, "location") for location in settings.get("storage_locations", [])]
+        if not locations and (lane or not pools):
+            missing.append(settings["ssh_host"])
+        for location, kind in locations:
+            name = location["quota_pool"]
+            members = group.setdefault(name, {})
+            if lane not in members or (members[lane][1] is None and not pools[name]["quota_path"]):
+                members[lane] = settings, location, kind
+    return group, missing
+
+
+def _quota_report(name, members, indexed, reserved, cached, logins, now):
+    from controller import campaigns
+    hosts, closed, candidates = [], [], []
+    readings = [indexed] if indexed else []
+    for lane, (settings, location, kind) in members.items():
+        host = settings["ssh_host"]
+        hosts.append(host)
+        with clusters.lane(lane):
+            if lane not in logins:
+                logins[lane] = bool(settings.get("manual_login")) and cluster_access.login_closed()
+        if logins[lane]:
+            closed.append(host)
+        elif location is not None:
+            candidates.append((lane, settings, location, kind))
+        if location is not None:
+            if reading := cached.get((lane or "", name, location["quota_anchor"])):
+                readings.append(reading)
+    reading = max(readings, key=lambda item: item["at"], default=None)
+    stale = not reading or now - reading["at"] >= QUOTA_EVERY_S
+    if stale:
+        for lane, settings, location, kind in candidates:
+            with clusters.lane(lane):
+                try:
+                    command = campaigns.slurm_adapter(live=settings).command
+                    values = managed_storage._quota(command, location, kind)
+                except cluster_access.LoginClosed:
+                    logins[lane] = True
+                    closed.append(settings["ssh_host"])
+                    continue
+                if values:
+                    reading = remember_quota(location, values)
+                    stale = False
+                    break
+    note = []
+    if closed:
+        note.append("Manual login closed for " + ", ".join(closed) + ".")
+    if reading is None:
+        note.append("No quota measurement available.")
+    elif stale or (closed and len(closed) == len(hosts)):
+        note.append("Showing the last known quota measurement.")
+    free = max(0, reading["free"] - reserved) if reading else None
+    report = {"clusters": hosts, "at": reading and reading["at"], "total": reading and reading["total"],
+              "used": reading and reading["used"], "reserved": reserved, "free": free}
+    if note:
+        report["note"] = " ".join(note)
+    prefix = f"{name} ({', '.join(hosts)})"
+    if reading:
+        at = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(reading["at"]))
+        summary = f"{prefix}: {_gib(report['used'])} used of {_gib(report['total'])}, {_gib(reserved)} reserved, {_gib(free)} free [{at}]"
+    else:
+        summary = f"{prefix}: quota unknown, {_gib(reserved)} reserved."
+    report["summary"] = [" ".join([summary, *note])]
+    return report
 
 
 _SCAN_KEYS = ("id", "finished_at", "seconds", "dirs", "files", "errors", "allocated", "roots", "pools", "error", "excluded")
@@ -888,8 +984,35 @@ def _unscanned(pool, quota, warnings, now) -> dict:
 def status(path: str | None = None, pool: str | None = None) -> dict:
     backend, cfg = _config()
     pools = _pools(backend, cfg)
+    groups, missing = _quota_members(backend, pools) if not path else (pools, [])
+    if pool is not None and pool not in groups:
+        raise ValueError(f"unknown storage pool {pool!r}; configured: " + ", ".join(groups))
+    report = _index_status(path, pool, backend, cfg, pools)
+    if path:
+        return report
+    from controller import campaign_store
+    reserved = campaign_store.storage_reservations()
+    with closing(_db()) as con:
+        cached = {(lane, name, anchor): {"at": at, "total": int(total), "used": int(used), "free": int(free)}
+                  for lane, name, anchor, at, total, used, free in con.execute("SELECT * FROM quota_readings")}
+    logins, now = {}, time.time()
+    report["quota_pools"] = {
+        name: _quota_report(name, members, report["pools"].get(name, {}).get("quota"),
+                            reserved.get(name, 0), cached, logins, now)
+        for name, members in groups.items() if pool in (None, name)
+    }
+    if pool is None:
+        report["clusters_without_quota"] = missing
     if pool is not None and pool not in pools:
-        raise ValueError(f"unknown storage pool {pool!r}; configured: " + ", ".join(pools))
+        report["summary"] = []
+    for entry in report["quota_pools"].values():
+        report["summary"].extend(entry["summary"])
+    if pool is None and missing:
+        report["summary"].append("No quota pool configured for " + ", ".join(missing) + ".")
+    return report
+
+
+def _index_status(path, pool, backend, cfg, pools):
     now = time.time()
     sig = signal()
     managed = _managed(backend, cfg)

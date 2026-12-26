@@ -16,9 +16,9 @@ import pytest
 
 import worker_pass
 from controller import (asset_store, campaign_store as store, campaigns, cluster_access, clusters, drive_layout, managed_storage,
-                        result_archive, storage_placement)
+                        mcp_tools, result_archive, storage_index, storage_placement)
 from controller.campaign_contract import CampaignError, Conflict
-from test_clusters import DELTA, on
+from test_clusters import DELTA, http, on
 from test_drive_layout import ROOT, FakeDrive
 from test_runner_contract import IMAGE, cluster, pin, plan, submit  # noqa: F401
 
@@ -198,7 +198,7 @@ def test_the_plan_refuses_a_program_for_another_cpu_type(ncsa):
     assert plan(ncsa.declaration("prepare", cluster="delta"))[0] == 200
 
 
-def test_one_quota_is_counted_once_for_both_clusters(ncsa):
+def test_one_quota_is_counted_once_for_both_clusters(ncsa, monkeypatch):
     images = {"delta": sif("x86_64", b"delta"), "deltaai": sif("aarch64", b"deltaai")}
     for name, content in images.items():
         ncsa.catalog[IMAGE]["path"] = str(ncsa.root / f"{name}.sif")
@@ -221,6 +221,20 @@ def test_one_quota_is_counted_once_for_both_clusters(ncsa):
     ncsa.quota["scratch"] = ncsa.quota["pi"] = (each * 4, 0, each * 2)
     assert submit(request("deltaai"))[0] == 202
     assert store.storage_reservations()["ncsa-work"] == each * 2
+    for name in ("delta", "deltaai"):
+        campaigns.configure({"manual_login": True}, name)
+    monkeypatch.setattr(cluster_access, "login_closed", lambda: True)
+    monkeypatch.setattr(campaigns, "slurm_adapter", lambda **kw: pytest.fail("a closed login cannot probe quota"))
+    status, text = mcp_tools.call("unity_storage", {"action": "status", "pool": "ncsa-work"})
+    assert status == 200
+    pools = json.loads(text)["quota_pools"]
+    assert set(pools) == {"ncsa-work"}
+    shared = pools["ncsa-work"]
+    assert shared["clusters"] == ["delta", "deltaai"]
+    assert (shared["total"], shared["used"], shared["reserved"], shared["free"]) == (each * 4, 0, each * 2, 0)
+    assert 0 <= time.time() - shared["at"] < 60
+    assert "Manual login closed for delta, deltaai" in shared["note"]
+    assert "last known" in shared["note"]
 
 
 def test_the_command_line_names_the_cluster(ncsa, monkeypatch, capsys):
@@ -241,6 +255,48 @@ case "$*" in
     *) exit 1 ;;
 esac
 """
+
+
+def test_storage_status_reads_one_lustre_quota_without_a_scan(ncsa, monkeypatch):
+    anchor = ncsa.root / "roots/pi"
+    ncsa.configure(managed_storage={}, storage_index={"roots": [str(anchor / "controller")], "quota_path": str(anchor)})
+    campaigns.configure({"manual_login": True}, "delta")
+    monkeypatch.setattr(cluster_access, "login_closed", lambda: clusters.current() == "delta")
+    monkeypatch.setattr(managed_storage, "_quota", QUOTA)
+    monkeypatch.setattr(storage_index, "transport_factory", lambda: ncsa.shell)
+    indexed = storage_index.read_quotas()["pi"]
+    ncsa.shell.commands.clear()
+    (ncsa.bin / "lfs").write_text(LFS)
+    (ncsa.bin / "lfs").chmod(0o700)
+    device = ncsa.root.stat().st_dev
+    mountinfo = ncsa.root / "mountinfo"
+    mountinfo.write_text(f"1 2 {os.major(device)}:{os.minor(device)} / /work rw - lustre fs rw\n")
+    monkeypatch.setattr(storage_placement, "_PROBE", storage_placement._PROBE.replace("/proc/self/mountinfo", str(mountinfo)))
+    monkeypatch.setattr(storage_index, "start_scan", lambda *a: pytest.fail("status cannot start a scan"))
+    status, report = http("GET", "/api/v1/storage")
+    assert status == 200
+    pools = report["quota_pools"]
+    assert set(pools) == {"pi", "ncsa-work"}
+    assert pools["pi"]["clusters"] == ["unity"] and report["quota"]["at"] == indexed["at"]
+    shared = pools["ncsa-work"]
+    assert shared["clusters"] == ["delta", "deltaai"]
+    assert (shared["total"], shared["used"], shared["reserved"], shared["free"]) == (1000 * 1024, 100 * 1024, 0, 900 * 1024)
+    assert 0 <= time.time() - shared["at"] < 60
+    assert shared["note"] == "Manual login closed for delta."
+    assert report["scan"]["running"] is None
+    assert len(ncsa.shell.commands) == 1 and "deltaai-controller-workspace" in ncsa.shell.commands[0]
+
+
+def test_storage_status_with_closed_login_and_no_measurement(ncsa, monkeypatch):
+    for name in ("delta", "deltaai"):
+        campaigns.configure({"manual_login": True}, name)
+    monkeypatch.setattr(cluster_access, "login_closed", lambda: True)
+    monkeypatch.setattr(campaigns, "slurm_adapter", lambda **kw: pytest.fail("a closed login cannot probe quota"))
+    status, report = http("GET", "/api/v1/storage", pool="ncsa-work")
+    assert status == 200
+    shared = report["quota_pools"]["ncsa-work"]
+    assert all(shared[key] is None for key in ("at", "total", "used", "free"))
+    assert shared["reserved"] == 0 and "No quota measurement available" in shared["note"]
 
 
 def lustre_probe(tmp_path, lfs, kind="pi"):

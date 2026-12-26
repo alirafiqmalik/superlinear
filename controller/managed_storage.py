@@ -176,6 +176,9 @@ def _fit(kind, location, budget, reserved, command, measured=None):
     quota = _quota(command, location, kind)
     if quota is None:
         return f"{kind} writable directory quota could not be verified"
+    if clusters.current():
+        from controller import storage_index
+        storage_index.remember_quota(location, quota)
     failure = _room(kind, location, budget, reserved, quota)
     if measured is not None and not failure:
         measured.append(lambda now: _room(kind, location, budget, now, quota))

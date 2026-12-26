@@ -199,6 +199,12 @@ def test_scan_and_status_keep_every_pool_apart(pooled):
     assert pi["other_users"]["allocated"] == max(0, pi["quota"]["used"] - pi["owned"]["allocated"])
     assert mine["outside_roots"]["allocated"] == max(0, mine["quota"]["used"] - mine["owned"]["allocated"])
     assert mine["quota"]["path"].endswith("/home/u") and pi["quota"]["path"].endswith("/work/pi")
+    assert set(report["quota_pools"]) == {"pi", "personal"}
+    for name, indexed in report["pools"].items():
+        quota = report["quota_pools"][name]
+        assert quota["clusters"] == ["unity"] and quota["reserved"] == 0
+        assert {key: quota[key] for key in ("at", "total", "used", "free")} == {
+            key: indexed["quota"][key] for key in ("at", "total", "used", "free")}
     classes = {i["path"]: i["class"] for i in pi["items"] + mine["items"]}
     assert classes[str(pooled["pi_remote"])] == "controller" and classes[str(pooled["home_remote"])] == "controller"
     assert not {"quota", "owned", "other_users", "outside_roots", "removable"} & report.keys()

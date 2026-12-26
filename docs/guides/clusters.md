@@ -85,6 +85,14 @@ A container or runtime works only on one CPU type. NCSA Delta has `x86_64`, and 
 
 The controller removes no asset and no staged result from these clusters by itself.
 
+## Check storage quotas
+
+Use `unity_storage` with `action: status`, `hpc-storage status`, or `GET /api/v1/storage`. The `quota_pools` field has one entry per configured quota pool and lists all clusters that use it. Each entry gives total, used, reserved, and free bytes. Free space is the measured available space minus current campaign reservations, with a floor of zero. Admission also applies the configured headroom.
+
+`at` is the quota measurement time in Unix seconds. The controller reuses recent admission readings and refreshes older readings with a quota probe when a login is open. With a closed manual login it skips that cluster and reports the last reading or unknown values, with a note. A cluster with no configured quota pool is listed under `clusters_without_quota`.
+
+The default cluster still reports its Storage index fields. A status request starts no scan. Pass `pool` to show one pool or `path` to inspect a folder in the default cluster's Storage index.
+
 ## Results in Google Drive
 
 All clusters use one Google Drive: the one in `managed_storage.drive` of the default cluster, if it has an `rclone_remote`. The controller collects the results of a job, verifies them, and sends them to Drive. The cluster needs no Google credential.
