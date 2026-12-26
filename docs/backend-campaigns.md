@@ -249,7 +249,7 @@ Keep the service on loopback. The CLI uses `--url`, then `UNITY_CONTROLLER`, the
 | POST | `/api/v1/campaigns/{id}/close-uncertain` | Withdraw one uncertain attempt. Send `task_id`, `attempt`, `operator`, and `reason`. |
 | GET | `/api/v1/jobs` | Recorded job and task IDs |
 | GET | `/api/v1/results` | Managed attempts for `project_id` |
-| GET | `/api/v1/storage` | Storage index by `path` or `pool` |
+| GET | `/api/v1/storage` | [Configured quota pools](guides/clusters.md#check-storage-quotas) and the default cluster's Storage index. Filter by `pool` or inspect an indexed `path`. |
 | GET, PATCH | `/api/v1/storage/policy` | Read or edit limits and cleanup delays |
 | POST | `/api/v1/storage/scan` | Request an owned-root scan |
 | POST | `/api/v1/storage/reclaim` | Preview snapshot removal. Show the plan and obtain approval before `apply: true`. |
@@ -296,7 +296,7 @@ State events use the new state as their kind. Only task events have a `task_id`.
 
 ## Failure and recovery
 
-The controller reconciles interrupted submissions by unique job name in the Slurm queue and accounting records. An unrecognized `sbatch` error leaves the attempt uncertain even when the queue is empty. Accounting can show an ended job on a later pass, when the controller can collect its result.
+The controller reconciles interrupted submissions by unique job name in the Slurm queue and accounting records. An ambiguous `sbatch` communication error leaves the attempt uncertain. After other submission errors, an empty queue allows the shell to try to set the withdrawal marker. The shell records rejection only if it sets the marker first. Accounting can show an ended job on a later pass, when the controller can collect its result.
 Never submit the work of an uncertain attempt yourself. Do not create a new campaign while an attempt is uncertain. The controller resolves the attempt.
 
 When Slurm shows no job for an uncertain attempt, the controller looks for proof on Unity 10 minutes after the submission, and then every 10 minutes:
@@ -312,7 +312,7 @@ Until it starts, that job uses one place under the Slurm submit limits.
 The withdrawn attempt stays in `attempts` as `cancelled`. It uses nothing of `max_attempts`.
 The controller cannot withdraw an attempt that a version before 0.33.0 submitted. The task's `error` says so. Look for its `job_name` in Slurm.
 
-An operator can close one uncertain attempt before the next automatic check. Give the current attempt number, your operator name, and a reason.
+An operator can close one uncertain attempt before the next automatic check. Give the current attempt number, an operator name of up to 100 characters, and a reason of up to 500 characters. Control characters are invalid.
 
 ```sh
 scripts/hpc-campaign close-uncertain CAMPAIGN TASK ATTEMPT --operator OPERATOR --reason 'Reviewed the lost submission'

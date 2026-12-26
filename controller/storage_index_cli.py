@@ -26,8 +26,11 @@ from controller.campaign_cli import request
 
 def _one_pool(result, pool):
     """The report of one pool, taken from a status answer. None when the controller names no such pool."""
-    pools = result.get("pools")
-    return pools.get(pool) if isinstance(pools, dict) else None
+    indexed = (result.get("pools") or {}).get(pool)
+    quota = result.get("quota_pools", {}).get(pool)
+    if indexed and quota:
+        return {**indexed, "quota_overview": quota, "summary": indexed["summary"] + quota["summary"]}
+    return indexed or quota
 
 
 def main(argv=None):

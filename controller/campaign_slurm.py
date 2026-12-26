@@ -169,27 +169,9 @@ UNPROVEN = {
 }
 
 
-def refusal(stderr):
-    """Only known Slurm refusals let the controller stop looking for this job."""
-    lines = stderr.splitlines()
-    if "HPC_SUBMISSION_FAILED" not in lines:
-        return "uncertain"
-    prefix = "sbatch: error: "
-    errors = [line.removeprefix(prefix).removeprefix("Batch job submission failed: ")
-              for line in lines if line.startswith(prefix)]
-    policy = "Job violates accounting/QOS policy (job submit limit, user's size and/or time limits)"
-    if not errors or errors == [policy]:
-        return "uncertain"
-    if all(error == policy or re.fullmatch(
-            r"(?:QOS|Assoc)\w*Submit\w*Limit|Unable to contact slurm controller \(connect failure\)", error)
-           for error in errors):
-        return "waiting"
-    if "HPC_QUEUE_UNREAD" not in lines and all(error in {
-            "Invalid generic resource (gres) specification", "Invalid account or account/partition combination specified",
-            "Invalid partition name specified", "Invalid qos specification", "Requested node configuration is not available",
-    } for error in errors):
-        return "rejected"
-    return "uncertain"
+_SUBMIT_RETRY = r"\b(QOS|Assoc)[[:alnum:]_]*Submit[[:alnum:]_]*Limit\b|Unable to contact slurm controller \(connect failure\)"
+_SUBMIT_INTERRUPTED = r"timed out|zero bytes|connection reset|\b(send|receive|shutdown) failure"
+_SUBMIT_OUTCOMES = {"HPC_SUBMISSION_WAITING": "waiting", "HPC_SUBMISSION_REJECTED": "rejected"}
 
 
 def _observation_command(created_at, job_names):
@@ -352,17 +334,39 @@ class SlurmAdapter:
         receipt, lock, pending = (shlex.quote(base + "/receipts/" + task["job_name"] + suffix) for suffix in ("", ".lock", ".tmp"))
         sbatch = "sbatch --parsable --export=NIL " if backend.get("managed_storage") else "sbatch --parsable "
         marker = start_marker(base, task["job_name"])
-        code = "\n".join(["set -u", "exec 9>" + lock, "flock 9 || exit 1", "if test -s " + receipt + "; then cat " + receipt + "; exit 0; fi",
-                           "test ! -L " + marker + " || exit 1",
-                           sbatch + path + " >" + pending, "HPC_RC=$?",
-                           "if test \"$HPC_RC\" -ne 0; then timeout 20 squeue -h -o %A -n " + shlex.quote(task["job_name"]) + " >" + pending + " 2>/dev/null || echo HPC_QUEUE_UNREAD >&2;"
-                           " test -s " + pending + " || { test -L " + marker + " || echo HPC_SUBMISSION_FAILED >&2; exit \"$HPC_RC\"; }; fi",
-                           "mv " + pending + " " + receipt, "cat " + receipt])
+        code = "\n".join([
+            "set -u; umask 077",
+            f"exec 9>{lock}; flock 9 || exit 1",
+            f"if test -s {receipt}; then cat {receipt}; exit 0; fi",
+            f"test ! -L {marker} || exit 1",
+            f'HPC_ERROR=$(exec {sbatch}{path} </dev/null 2>&1 >{pending})',
+            'HPC_RC=$?',
+            """if [[ -n "$HPC_ERROR" ]]; then printf '%s\\n' "$HPC_ERROR" >&2; fi""",
+            'if (( HPC_RC != 0 )); then',
+            '  HPC_QUEUE_OK=1',
+            f'  timeout 20 squeue -h -o %A -n {shlex.quote(task["job_name"])} >{pending} 2>/dev/null || HPC_QUEUE_OK=0',
+            f"  if ! test -s {pending}; then",
+            f"    test ! -L {marker} || exit 1",
+            f"    HPC_INTERRUPTED={shlex.quote(_SUBMIT_INTERRUPTED)}",
+            "    shopt -s nocasematch",
+            '    [[ ! "$HPC_ERROR" =~ $HPC_INTERRUPTED ]] || exit 1',
+            "    shopt -u nocasematch",
+            f"    HPC_RETRY={shlex.quote(_SUBMIT_RETRY)}",
+            '    if [[ "$HPC_ERROR" =~ $HPC_RETRY ]]; then echo HPC_SUBMISSION_WAITING; exit 0; fi',
+            '    (( HPC_QUEUE_OK )) || exit 1',
+            f"    ln -sT withdrawn {marker} || exit 1",
+            "    echo HPC_SUBMISSION_REJECTED; exit 0",
+            "  fi",
+            "fi",
+            f"mv -- {pending} {receipt} && cat {receipt}",
+        ])
         result = self.command("bash -c " + shlex.quote(code))
-        match = re.fullmatch(r"\s*(\d+)(?:;[A-Za-z0-9_.-]+)?\s*", result.stdout)
+        output = result.stdout.strip()
+        match = re.fullmatch(r"(\d+)(?:;[A-Za-z0-9_.-]+)?", output)
         if result.returncode == 0 and match:
             return {"outcome": "accepted", "job_id": match[1]}
-        return {"outcome": refusal(result.stderr), "error": result.stderr[-1500:] or "submission receipt missing"}
+        outcome = _SUBMIT_OUTCOMES.get(output, "uncertain") if result.returncode == 0 else "uncertain"
+        return {"outcome": outcome, "error": result.stderr[-1500:] or "submission receipt missing"}
 
     def withdraw(self, campaign, tasks, *, check_slurm_since=None):
         """Take back uncertain attempts that Slurm does not show. The receipt lock excludes a submission

@@ -7,6 +7,7 @@ import io
 import json
 import os
 import shutil
+import shlex
 import subprocess
 import threading
 import time
@@ -1133,31 +1134,53 @@ def test_replaying_remote_submit_intent_consumes_one_sbatch(setup, tmp_path):
     assert counter.read_text().splitlines() == ["accepted"]
 
 
-@pytest.mark.parametrize("stderr, outcome", [
-    ("sbatch: error: Batch job submission failed: Unexpected message received\nHPC_SUBMISSION_FAILED\n", "uncertain"),
-    ("sbatch: error: Batch job submission failed: Invalid generic resource (gres) specification\nHPC_SUBMISSION_FAILED\n", "rejected"),
-    ("sbatch: error: Batch job submission failed: Connection reset by peer\nHPC_SUBMISSION_FAILED\n", "uncertain"),
-    ("sbatch: error: Batch job submission failed: Socket timed out on send/recv operation\nHPC_SUBMISSION_FAILED\n", "uncertain"),
-    ("sbatch: error: Batch job submission failed: Zero Bytes were transmitted or received\nHPC_SUBMISSION_FAILED\n", "uncertain"),
-    ("sbatch: error: Batch job submission failed: Unable to contact slurm controller (receive failure)\nHPC_SUBMISSION_FAILED\n", "uncertain"),
-    ("sbatch: error: QOSMaxSubmitJobPerUserLimit\nsbatch: error: Batch job submission failed: Job violates accounting/QOS policy "
-     "(job submit limit, user's size and/or time limits)\nHPC_SUBMISSION_FAILED\n", "waiting"),
-    ("sbatch: error: AssocMaxSubmitJobLimit\nHPC_SUBMISSION_FAILED\n", "waiting"),
-    ("sbatch: error: AssocMaxSubmitJobLimit\nHPC_QUEUE_UNREAD\nHPC_SUBMISSION_FAILED\n", "waiting"),
-    ("sbatch: error: Batch job submission failed: Socket timed out on send/recv operation\nHPC_QUEUE_UNREAD\nHPC_SUBMISSION_FAILED\n", "uncertain"),
-    ("sbatch: error: Batch job submission failed: Unable to contact slurm controller (connect failure)\nHPC_SUBMISSION_FAILED\n", "waiting"),
-    ("sbatch: error: QOSMaxSubmitJobPerUserLimit\n", "uncertain"),
-    ("connection lost\n", "uncertain"),
+@pytest.mark.parametrize("message", [
+    "Invalid generic resource (gres) specification",
+    "Invalid time limit", "Invalid memory specification", "Invalid CPU count",
+    "Invalid feature specification", "Job dependency problem",
+    "Job violates accounting/QOS policy (job submit limit, user's size and/or time limits)",
+    "site job_submit: a project tag is required",
+    "site job_submit: checking request\nsbatch: error: Invalid partition name specified",
+    "Unexpected message received",
 ])
-def test_failed_submit_needs_an_explicit_refusal_to_be_rejected(setup, monkeypatch, stderr, outcome):
-    spec, _ = setup
-    campaign = campaigns.create(spec)
-    task = campaigns._intent(campaign, campaign["tasks"][0])
-    adapter = SlurmAdapter(campaign["spec"]["backend"], transport=Canned(""))
-    replies = iter([subprocess.CompletedProcess([], 0, "", ""), subprocess.CompletedProcess([], 1, "", stderr)])
-    monkeypatch.setattr(adapter.transport, "run", lambda *args, **kwargs: next(replies))
-    placement = campaigns.planner.select(task["spec"]["resources"], campaigns.settings())
-    assert adapter.submit(campaign, task, placement)["outcome"] == outcome
+def test_permanent_sbatch_error_rejects_once_and_fences_late_work(lost, message):
+    lost.tool("sbatch", "printf '%s\\n' " + shlex.quote(message) + " >&2; exit 1")
+    lost.tool("squeue", "exit 0")
+    receipt = lost.submit()
+    assert receipt["outcome"] == "rejected" and receipt["error"].strip() == message
+    step = lifecycle.submitted(receipt, now=1000, retry_backoff_seconds=1)
+    store.record_submission("study", "model-a", 1, receipt, step)
+    clock = FakeClock(wall=1000)
+    for _ in range(3):
+        clock.now += lifecycle.WITHDRAW_SECONDS
+        campaigns.tick("study", adapter=lost.adapter, clock=clock)
+    campaign = store.read("study")
+    assert campaign["state"] == "failed"
+    attempt, = campaign["attempts"]
+    assert attempt["state"] == "rejected"
+    assert campaign["tasks"][0]["error"].strip() == message
+    assert Path(str(lost.receipt) + ".start").readlink() == Path("withdrawn")
+    assert lost.run() == 1 and not lost.worked()
+
+
+@pytest.mark.parametrize("message, queue_rc, outcome", [
+    ("Connection reset by peer", 0, "uncertain"),
+    ("Socket timed out on send/recv operation", 0, "uncertain"),
+    ("Zero Bytes were transmitted or received", 0, "uncertain"),
+    ("Unable to contact slurm controller (receive failure)", 0, "uncertain"),
+    ("Unable to contact slurm controller (send failure)", 0, "uncertain"),
+    ("Unable to contact slurm controller (shutdown failure)", 0, "uncertain"),
+    ("Invalid time limit", 1, "uncertain"),
+    ("QOSMaxSubmitJobPerUserLimit\nJob violates accounting/QOS policy", 0, "waiting"),
+    ("AssocMaxSubmitJobLimit", 1, "waiting"),
+    ("Unable to contact slurm controller (connect failure)", 0, "waiting"),
+    ("QOSMaxSubmitJobPerUserLimit\nConnection reset by peer", 0, "uncertain"),
+])
+def test_ambiguous_or_retryable_sbatch_errors_do_not_set_a_marker(lost, message, queue_rc, outcome):
+    lost.tool("sbatch", "printf '%s\\n' " + shlex.quote(message) + " >&2; exit 1")
+    lost.tool("squeue", f"exit {queue_rc}")
+    assert lost.submit()["outcome"] == outcome
+    assert not Path(str(lost.receipt) + ".start").is_symlink()
 
 
 @pytest.mark.parametrize("reply", [subprocess.CompletedProcess([], 255, "", "ssh: connection timed out"), subprocess.TimeoutExpired("ssh", 60)])
@@ -1435,6 +1458,18 @@ def test_an_attempt_whose_job_started_cannot_be_withdrawn(lost):
     answer = lost.withdraw()
     assert answer["outcome"] == "uncertain" and "started" in answer["error"]
     assert lost.run() == 0, "a job that Slurm starts again keeps its attempt"
+
+
+@pytest.mark.parametrize("field, invalid", [
+    ("operator", "x" * 101), ("reason", "x" * 501),
+    ("operator", "person\nname"), ("reason", "reason\x00text"),
+])
+def test_close_uncertain_rejects_invalid_audit_text(lost, field, invalid):
+    lost.mark_uncertain()
+    body = {"task_id": "model-a", "attempt": 1, "operator": "operator-test", "reason": "checked", field: invalid}
+    reply = handle(Request("POST", "/api/v1/campaigns/study/close-uncertain", body=json.dumps(body).encode()))
+    assert reply.status == 400
+    assert not Path(str(lost.receipt) + ".start").is_symlink()
 
 
 @pytest.mark.parametrize("evidence", [None, "squeue", "sacct", "marker", "receipt", "query-failed"])

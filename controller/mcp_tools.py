@@ -82,13 +82,14 @@ TOOLS: list[dict[str, Any]] = [
      "description": "Fetch the latest account-wide Unity GPU Usage Report from the controller's configured mailbox.",
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "unity_storage",
-     "description": ("Answer storage and quota questions from the Storage index, never with du or find over the allocation. "
-                     "status: quota, owned roots versus other users, size and growth by item and class, removable bytes, index age; add path to list what is inside an indexed folder. "
-                     "scan: start a fresh parallel scan of the owned roots (minutes; poll status). "
+     "description": ("Answer storage and quota questions without scanning the allocation. "
+                     "status: total, used, reserved, and free bytes and measurement time for each configured quota pool, with its cluster names and any closed-login notes. "
+                     "The default cluster also reports Storage index details. Add path to list an indexed folder. "
+                     "scan: start a fresh scan of the default cluster's owned roots (minutes; poll status). "
                      "reclaim: list controller source snapshots that no unfinished campaign uses; with apply=true remove them on the cluster."),
      "inputSchema": {"type": "object", "properties": {
          "action": {"type": "string", "enum": ["status", "scan", "reclaim"]},
-         "pool": {"type": "string", "description": "Limit status or source reclamation to one configured quota pool."},
+         "pool": {"type": "string", "description": "Limit status to one quota pool. Source reclamation accepts pools from the default cluster's Storage index."},
          "path": {"type": "string", "description": "status only: an absolute indexed folder to list."},
          "apply": {"type": "boolean", "description": "reclaim only: remove the listed items. Default false (plan only)."}}}},
     {"name": "unity_doctor",

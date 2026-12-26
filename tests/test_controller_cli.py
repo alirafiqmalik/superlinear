@@ -238,6 +238,45 @@ sys.exit(serve.main(["--fg", "--port", str(port)]))
             proc.kill()
 
 
+def test_sigterm_does_not_wait_for_a_quota_probe(tmp_data_dir, tmp_path):
+    entered = tmp_path / "quota-started"
+    program = f"""
+import socket, sys, threading, time
+from pathlib import Path
+from controller import campaigns, managed_storage, serve, storage_index, telemetry
+from lib import paths
+
+def hang(*args):
+    Path({str(entered)!r}).touch()
+    threading.Event().wait(15)
+
+def start_probe(*args, **kwargs):
+    members = {{"example": ({{"ssh_host": "example"}}, {{"quota_pool": "work"}}, "scratch")}}
+    storage_index._schedule_quota(paths.controller_dir(), "work", members, True, time.monotonic() + 2)
+
+for service in (campaigns, storage_index):
+    service.start = service.stop = lambda: None
+telemetry.start_scheduler = telemetry.stop_scheduler = lambda: None
+managed_storage._quota = hang
+serve._print_urls = start_probe
+with socket.socket() as free:
+    free.bind(("127.0.0.1", 0))
+    port = free.getsockname()[1]
+sys.exit(serve.main(["--fg", "--no-tailscale", "--port", str(port)]))
+"""
+    with subprocess.Popen([sys.executable, "-c", program], stdout=subprocess.DEVNULL) as proc:
+        try:
+            deadline = time.monotonic() + 5
+            while not entered.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert entered.exists()
+            proc.send_signal(signal.SIGTERM)
+            assert proc.wait(timeout=1) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
 def test_status_when_not_running(tmp_data_dir, capsys):
     assert serve.main(["--status"]) == 0
     out = capsys.readouterr().out.lower()

@@ -121,7 +121,7 @@ class World:
         self.names[name] = (campaign["id"], task["task_id"], task["attempt"])
         self.fault()
         outcome = self.rng.choice(["accepted", "accepted", "lost-after-sbatch", "lost-after-job-ended",
-                                   "lost-in-flight", "lost-before-sbatch", "refused", "limit"])
+                                   "lost-in-flight", "lost-before-sbatch", "refused", "refused-late-job", "limit"])
         self.log.append(f"    submit {task['task_id']}#{task['attempt']}: {outcome}")
         if outcome in ("accepted", "lost-after-sbatch", "lost-after-job-ended"):
             self._job(name)
@@ -129,10 +129,14 @@ class World:
                 self.jobs[name].update(state="COMPLETED", started=True, accounting_delay=1)
         elif outcome == "lost-in-flight":
             self.inflight.add(name)
+        elif outcome in ("refused", "refused-late-job"):
+            self.withdrawn.add(name)
+            if outcome == "refused-late-job":
+                self.inflight.add(name)
         self.fault()
         if outcome == "accepted":
             return {"outcome": "accepted", "job_id": self.jobs[name]["job_id"]}
-        if outcome == "refused":
+        if outcome in ("refused", "refused-late-job"):
             return {"outcome": "rejected", "error": "HPC_SUBMISSION_REJECTED"}
         if outcome == "limit":
             return {"outcome": "waiting", "error": "QOSMaxSubmitJobPerUserLimit"}
