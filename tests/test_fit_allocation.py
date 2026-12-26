@@ -399,3 +399,37 @@ def test_an_older_catalog_uses_the_time_of_its_observation():
     seen = [attempt({"state": "RUNNING", "seen_at": "2026-01-01T11:30:00+00:00"})]
     assert allocation.free_hours(OBSERVED, SETTINGS, lambda survey: seen) == 238
     assert allocation.free_hours(started, SETTINGS, lambda survey: seen) == 237
+
+
+def test_a_shorter_limit_is_whole_minutes():
+    assert allocation.fit(HOUR, ["gpuA40x4"], OBSERVED, SETTINGS, 0.3, lambda: [610] * 5) == (["gpuA40x4"], 900, 0.125)
+
+
+@pytest.mark.parametrize("free, expected", [(0.13, None), (960 / 3600 / 2, (["gpuA40x4"], 915, 0.1333))], ids=["below", "border"])
+def test_a_declared_limit_costs_the_whole_minutes_that_slurm_gives(free, expected):
+    """Slurm makes 915 seconds 16 minutes."""
+    resources = {**HOUR, "walltime_seconds": 915}
+    assert allocation.fit(resources, ["gpuA40x4"], OBSERVED, SETTINGS, free, lambda: []) == expected
+
+
+def test_the_free_hours_are_not_rounded_up(limited):
+    """0.2651 h are free: 16 minutes in gpuA100x4 cost 0.2667 h and do not fit."""
+    slurm = Slurm()
+    leave(0.2651)
+    campaign(limited, "one", 960)
+    tick(slurm)
+    assert slurm.jobs == [("t0", 960, ["gpuA40x4"])]
+
+
+def test_granted_has_the_minutes_that_slurm_gives(limited):
+    slurm = Slurm()
+    leave(1)
+    campaign(limited, "one", 915)
+    tick(slurm)
+    assert task("one")["granted"]["walltime_seconds"] == 960
+
+
+def test_a_limit_that_an_administrator_lowered_uses_an_attempt():
+    granted = {"spec": {"resources": HOUR}, "granted": {"walltime_seconds": 900, "partitions": ["gpu"]}}
+    assert not lifecycle.ran_out_of_shorter_limit(granted, {"state": "TIMEOUT", "elapsed_seconds": 870})
+    assert lifecycle.ran_out_of_shorter_limit(granted, {"state": "TIMEOUT", "elapsed_seconds": 900})

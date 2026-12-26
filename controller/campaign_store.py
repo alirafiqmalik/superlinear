@@ -174,7 +174,7 @@ _GRANTED = "(SELECT json_extract(a.receipt,'$.granted') FROM attempts a WHERE a.
 _SHORTENED = ("(SELECT MIN(a.attempt) FROM attempts a WHERE a.campaign_id=t.campaign_id AND a.task_id=t.task_id"
               " AND json_extract(a.observation,'$.state')='TIMEOUT'"
               " AND json_extract(a.receipt,'$.granted.walltime_seconds')<json_extract(t.spec,'$.resources.walltime_seconds')"
-              " AND json_extract(a.observation,'$.elapsed_seconds')+60>=json_extract(a.receipt,'$.granted.walltime_seconds')) AS shortened")
+              " AND json_extract(a.observation,'$.elapsed_seconds')>=json_extract(a.receipt,'$.granted.walltime_seconds')) AS shortened")
 
 
 def _decode(row):

@@ -66,11 +66,16 @@ def billing(resources, price, largest_only):
     return max(parts) if largest_only else sum(parts)
 
 
+def minutes(seconds):
+    """Slurm rounds a time limit up to whole minutes."""
+    return -(-seconds // 60) * 60
+
+
 def charge_hours(resources, partition, observed, settings):
     """The hours that one attempt costs in this partition if it uses its whole time limit."""
     price = weights(observed["partitions"].get(partition, {}).get("billing_weights"))
     units = billing(resources, price, observed["allocation"]["largest_only"])
-    return round(units * resources["walltime_seconds"] / 3600 / settings["billing_units_per_hour"], 4)
+    return round(units * minutes(resources["walltime_seconds"]) / 3600 / settings["billing_units_per_hour"], 4)
 
 
 def _in_survey(attempt, survey):
@@ -96,7 +101,9 @@ def free_hours(observed, settings, attempts):
     """The hours that a new job can still reserve, or None for a cluster without a limit on billing. Slurm reports the
     reservation of running jobs only, and a survey can come before a job, so this subtracts each attempt that is in
     Slurm or that the controller saw after the survey started, until the survey includes it."""
-    remaining = [row["remaining_hours"] for row in report(observed, settings) if row.get("resource") == "billing"]
+    # Not the rounded remaining_hours of the report: a value rounded up can let a job in that Slurm holds.
+    remaining = [(limit["limit"] - limit["used"] - limit["reserved"]) / 60 / settings["billing_units_per_hour"]
+                 for limit in (observed.get("allocation") or {}).get("limits", []) if limit["resource"] == "billing"]
     if not remaining:
         return None
     survey = observed.get("survey_started_at") or observed["observed_at"]
@@ -105,10 +112,11 @@ def free_hours(observed, settings, attempts):
 
 def shorter_limit(resources, earlier_runs):
     """A time limit from the seconds of earlier runs of the same model class, or None. It is at least five minutes
-    below the declared limit, so a TIMEOUT before the declared limit always comes from it."""
+    below the declared limit, so a TIMEOUT before the declared limit always comes from it. It is whole minutes,
+    rounded down, so Slurm does not make it longer."""
     if len(earlier_runs) < EARLIER_RUNS:
         return None
-    seconds = max(SHORTEST_LIMIT_SECONDS, int(1.5 * max(earlier_runs)))
+    seconds = max(SHORTEST_LIMIT_SECONDS, int(1.5 * max(earlier_runs)) // 60 * 60)
     return seconds if seconds <= resources["walltime_seconds"] - 300 else None
 
 

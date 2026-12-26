@@ -375,7 +375,8 @@ def _intent(campaign, task, placement=None):
     digest = hashlib.sha256(f"{campaign['id']}/{task['task_id']}/{attempt}".encode()).hexdigest()[:20]
     name = f"{campaign['id'][:64]}-{task['task_id'][:10]}-{digest}"
     step = lifecycle.intent(attempt, name)
-    granted = placement and {"walltime_seconds": task["spec"]["resources"]["walltime_seconds"], "partitions": placement["selected_partitions"]}
+    granted = placement and {"walltime_seconds": allocation.minutes(task["spec"]["resources"]["walltime_seconds"]),
+                             "partitions": placement["selected_partitions"]}
     store.record_intent(campaign["id"], task["task_id"], step, granted)
     return {**task, "attempt": attempt, "job_name": name, "state": step.state, "job_id": None,
             "observation": None, "eligible_at": 0.0, "granted": granted}

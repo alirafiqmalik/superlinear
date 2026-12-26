@@ -117,7 +117,8 @@ def ran_out_of_shorter_limit(task, observation):
     declared = task["spec"]["resources"]["walltime_seconds"]
     if task.get("granted"):
         granted = task["granted"]["walltime_seconds"]
-        return granted < declared and observation.get("elapsed_seconds", 0) + 60 >= granted
+        # Slurm ends a job at a time limit of whole minutes only at or after the limit.
+        return granted < declared and observation.get("elapsed_seconds", 0) >= granted
     return 0 < observation.get("elapsed_seconds", 0) < declared
 
 
