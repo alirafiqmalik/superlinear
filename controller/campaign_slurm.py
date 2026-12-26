@@ -172,7 +172,13 @@ UNPROVEN = {
 _SUBMIT_RETRY = r"\b(QOS|Assoc)[[:alnum:]_]*Submit[[:alnum:]_]*Limit\b|Unable to contact slurm controller \(connect failure\)"
 _SUBMIT_INTERRUPTED = r"timed out|zero bytes|connection reset|\b(send|receive|shutdown) failure"
 _SUBMIT_OUTCOMES = {"HPC_SUBMISSION_WAITING": "waiting", "HPC_SUBMISSION_REJECTED": "rejected"}
-_SSH_CONNECT_ERROR = re.compile(r"ssh: (?:connect to host .+ port [0-9]+|Could not resolve hostname .+): .+")
+# The bare packet errors can also occur after login. Require the banner diagnostic.
+_SSH_CONNECT_ERROR = re.compile(
+    r"ssh: Could not resolve hostname .+: .+"
+    r"|ssh: connect to host .+ port [0-9]+: .+(?:\r?\nssh: connect to host .+ port [0-9]+: .+)*"
+    r"|kex_exchange_identification: .+(?:\r?\nConnection (?:closed|reset) by .+ port [0-9]+)?"
+    r"|Connection timed out during banner exchange(?:\r?\nConnection to .+ port [0-9]+ timed out)?"
+)
 
 
 def _observation_command(created_at, job_names):

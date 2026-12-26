@@ -8,6 +8,8 @@ import json
 import os
 import shutil
 import shlex
+import socket
+import struct
 import subprocess
 import threading
 import time
@@ -1213,6 +1215,74 @@ def test_only_confirmed_ssh_connect_failures_retry_the_same_attempt(lost, monkey
         store.record_submission("study", "model-a", 1, receipt, step)
         task, = store.read("study")["tasks"]
         assert (task["attempt"], task["eligible_at"]) == (0, 1060)
+
+
+@pytest.mark.parametrize("failure, outcome", [
+    ("reset-before-banner", "waiting"),
+    ("banner-timeout", "waiting"),
+    ("multiple-connect-errors", "waiting"),
+    ("close-after-banner", "uncertain"),
+    ("reset-without-exchange-line", "uncertain"),
+    ("timeout-without-exchange-line", "uncertain"),
+    ("mux-then-banner-timeout", "uncertain"),
+])
+def test_openssh_submission_failures(lost, monkeypatch, failure, outcome):
+    # Bypass the test suite's SSH stub and the operator's SSH configuration.
+    ssh = shutil.which("ssh", path=os.defpath)
+    if ssh is None:
+        pytest.skip("OpenSSH client required")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        if failure != "multiple-connect-errors":
+            listener.listen()
+        listener.settimeout(5)
+        command = [ssh, "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ConnectTimeout=1",
+                   "-p", str(listener.getsockname()[1]), "test@127.0.0.1", "true"]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              env={**os.environ, "LC_ALL": "C"}) as client:
+            try:
+                if failure == "multiple-connect-errors":
+                    stdout, stderr = client.communicate(timeout=5)
+                else:
+                    connection, _ = listener.accept()
+                    with connection:
+                        connection.settimeout(5)
+                        if failure.startswith("reset-"):
+                            assert connection.recv(4096)
+                            connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                            connection.close()
+                        elif failure == "close-after-banner":
+                            connection.sendall(b"SSH-2.0-loopback-test\r\n")
+                            connection.shutdown(socket.SHUT_WR)
+                        stdout, stderr = client.communicate(timeout=5)
+            finally:
+                client.kill()
+        assert client.returncode == 255 and stdout == ""
+
+    lines = stderr.splitlines(keepends=True)
+    if failure.startswith("reset-"):
+        assert len(lines) == 2 and lines[0].startswith("kex_exchange_identification: ")
+        assert lines[1].startswith("Connection reset by ")
+    elif "timeout" in failure:
+        assert len(lines) == 2 and lines[0].strip() == "Connection timed out during banner exchange"
+        assert lines[1].startswith("Connection to ") and lines[1].strip().endswith(" timed out")
+    elif failure == "close-after-banner":
+        assert len(lines) == 1 and lines[0].startswith("Connection closed by ")
+    else:
+        assert len(lines) == 1 and lines[0].startswith("ssh: connect to host ")
+
+    if failure == "multiple-connect-errors":
+        stderr *= 2
+    elif failure.endswith("-without-exchange-line"):
+        stderr = lines[-1]
+    elif failure == "mux-then-banner-timeout":
+        stderr = "mux_client_request_session: read from master failed: Broken pipe\n" + stderr
+    monkeypatch.setattr(lost.adapter.transport, "run",
+                        lambda *args, **kwargs: subprocess.CompletedProcess(command, client.returncode, stdout, stderr))
+    receipt = lost.submit()
+    assert receipt["outcome"] == outcome
+    step = lifecycle.submitted(receipt, now=1000, retry_backoff_seconds=60)
+    assert (step.state, step.fields["eligible_at"]) == (outcome, 1060 if outcome == "waiting" else 1600)
 
 
 def test_a_full_submit_limit_keeps_the_task_and_its_attempt_budget(setup):
