@@ -412,7 +412,7 @@ def _accept(specification, bundle, request_hash):
                 from controller import asset_store
                 placement = managed_storage.select(
                     managed, scratch_bytes, result_bytes, assets, asset_store.reservations(),
-                    store.active_assets(scratch["path"]), command,
+                    store.active_assets(scratch), command,
                     walltime_seconds=max(task["resources"]["walltime_seconds"] for task in specification["tasks"]),
                     measured=measured,
                 )

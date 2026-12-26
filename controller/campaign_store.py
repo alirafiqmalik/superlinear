@@ -161,15 +161,30 @@ def _mine(spec="spec", *, local=False):
       reclamation, cancel): _mine(). No lane finds a laneless campaign, so it waits for its cluster.
     - Local work that needs only the controller (the Drive upload of results that are already local):
       _mine(local=True). The default lane also does it for laneless campaigns.
+      A record that needs the cluster (_NEEDS_CLUSTER) waits while the login is closed or the campaign has no lane.
     - Protection and counting (asset pins and eviction, bundle cleanup, scratch roots, quota reservations,
-      name and model class conflicts): no _mine. All campaigns count, with or without a lane."""
+      name and model class conflicts): no _mine. All campaigns count, with or without a lane, whose storage is
+      the same storage: the same quota pool and path (_same_storage). Clusters that share a pool share its count."""
     others, host = clusters.others(), f"json_extract({spec},'$.backend.ssh_host')"
     if clusters.current():
         return f"{host}=?", (clusters.current(),)
+    default = f"coalesce({host},'') NOT IN ({','.join('?' for _ in others)})"
     if local:
-        return f"coalesce({host},'') NOT IN ({','.join('?' for _ in others)})", tuple(others)
-    known = f"(coalesce(json_extract({spec},'$.backend.manual_login'),0)=0 OR {host}=?)"
-    return f"coalesce({host},'') NOT IN ({','.join('?' for _ in others)}) AND {known}", (*others, clusters.names()[0])
+        return default, tuple(others)
+    laneless, names = _laneless(spec)
+    return f"{default} AND NOT {laneless}", (*others, *names)
+
+
+def _laneless(spec):
+    """The SQL form of clusters.laneless, and its arguments."""
+    names = clusters.names()
+    return (f"(coalesce(json_extract({spec},'$.backend.manual_login'),0)=1 AND"
+            f" coalesce(json_extract({spec},'$.backend.ssh_host'),'') NOT IN ({','.join('?' for _ in names)}))", tuple(names))
+
+
+# A result record with an item that goes or went through the cluster (Route B). Its Drive upload verifies the item
+# over SSH. The other records need only the controller.
+_NEEDS_CLUSTER = "EXISTS(SELECT 1 FROM json_each(manifest) WHERE json_extract(value,'$.route')='B')"
 
 
 def _event(connection, campaign_id, task_id, kind, payload=None):
@@ -398,9 +413,14 @@ def request_archive(identity, task_id, attempt, *, state="pending", manifest=())
             "SELECT * FROM result_archives WHERE campaign_id=? AND task_id=? AND attempt=?", key).fetchone())
 
 
-def archive_queue(states, limit=32, *, due_only=False, local=False):
-    """The oldest result records in these states. local: the Drive upload, which runs without the cluster (_mine)."""
-    mine, cluster = _mine("(SELECT spec FROM campaigns c WHERE c.id=campaign_id)", local=local)
+def archive_queue(states, limit=32, *, due_only=False, local=False, closed=False):
+    """The oldest result records in these states. local: the Drive upload (_mine). Its records that need the
+    cluster wait while the login is closed (closed) or the campaign has no lane, so they fill no batch."""
+    spec = "(SELECT spec FROM campaigns c WHERE c.id=campaign_id)"
+    mine, cluster = _mine(spec, local=local)
+    if local:
+        laneless, names = _laneless(spec)
+        mine, cluster = f"{mine} AND NOT ({_NEEDS_CLUSTER} AND ({int(closed)} OR {laneless}))", (*cluster, *names)
     with _read() as con:
         return [_archive(row) for row in con.execute(
             f"SELECT * FROM result_archives WHERE state IN ({','.join('?' for _ in states)}) AND retry_at<=? AND {mine} ORDER BY updated LIMIT ?",
@@ -447,10 +467,17 @@ def consumed_result_budget(identity):
                            (identity,)).fetchone()[0]
 
 
-def at_root(root):
+def at_root(location):
+    """The campaigns whose storage is this location (_same_storage)."""
     with _read() as con:
         return [row["id"] for row in con.execute(
-            "SELECT id FROM campaigns WHERE json_extract(spec, '$.backend.remote_root')=?", (root,))]
+            "SELECT id FROM campaigns WHERE json_extract(spec, '$.backend.remote_root')=? AND json_extract(spec, '$.backend.quota_pool') IS ?",
+            (location["path"], location["quota_pool"]))]
+
+
+def _same_storage(row, location):
+    """One storage is one quota pool and one path. Two pools can use the same path text on different file systems."""
+    return row["root"] == location["path"] and row["pool"] == location["quota_pool"]
 
 
 def _storage_claims():
@@ -478,8 +505,9 @@ def _new_assets(row):
     return [asset for asset in json.loads(row["assets"] or "[]") if not asset.get("cache_hit") or asset["sha256"] in replaced]
 
 
-def active_assets(scratch_path):
-    return {asset["sha256"] for row in _storage_claims() if row["root"] == scratch_path for asset in _new_assets(row)}
+def active_assets(scratch):
+    """The new assets that unfinished campaigns reserved in this scratch location (_same_storage)."""
+    return {asset["sha256"] for row in _storage_claims() if _same_storage(row, scratch) for asset in _new_assets(row)}
 
 
 def active_unity_assets():

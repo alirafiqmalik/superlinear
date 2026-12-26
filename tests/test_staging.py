@@ -319,13 +319,13 @@ def test_an_asset_replacement_is_reserved_under_the_lock_and_uploaded_without_it
         con.execute("UPDATE campaigns SET spec=json_set(spec,'$.backend.remote_root','/scratch','$.backend.assets',json(?),"
                     "'$.backend.managed_storage',json(?),'$.result_bytes',0) WHERE id='study'",
                     (json.dumps([{**asset, "cache_hit": True}]), json.dumps({"results": {"quota_pool": "results"}})))
-    assert store.storage_reservations()["pool"] == 1000 and store.active_assets("/scratch") == set()
+    assert store.storage_reservations()["pool"] == 1000 and store.active_assets(scratch) == set()
     managed_storage.reserve_asset_replacement("study", scratch, asset, "/scratch/lock", None)
     with campaigns.lock():
         pass
     campaigns.cancel("study", adapter=fake)
     assert store.storage_reservations()["pool"] == 1500
-    assert store.active_assets("/scratch") == {"d" * 64}
+    assert store.active_assets(scratch) == {"d" * 64}
     assert "/scratch/lock" in store.staging_claims()["study"]["fences"]
 
 

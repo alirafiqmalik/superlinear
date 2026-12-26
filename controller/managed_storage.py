@@ -228,7 +228,7 @@ def reserve_asset_replacement(identity, scratch, asset, fence, command):
     staging claim."""
     from controller import asset_store, bundle_storage, campaign_store as store, campaigns
     with campaigns.lock():
-        increment = 0 if asset["sha256"] in store.active_assets(scratch["path"]) else asset["size_bytes"]
+        increment = 0 if asset["sha256"] in store.active_assets(scratch) else asset["size_bytes"]
         measured = []
         failure = _fit("scratch", scratch, increment, asset_store.reservations(), command, measured)
         with bundle_storage.lock():

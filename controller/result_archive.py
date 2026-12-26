@@ -337,7 +337,8 @@ def process(adapter_for, *, upload=False, due_only=False):
     with _exclusive("drive.lock" if upload else "staging.lock") as available:
         if not available:
             return
-        for record in store.archive_queue(states, due_only=due_only, local=upload):
+        closed = upload and cluster_access.login_closed()
+        for record in store.archive_queue(states, due_only=due_only, local=upload, closed=closed):
             try:
                 campaign = store.worker_read(record["campaign_id"])
                 adapter = adapter_for(campaign)
@@ -352,7 +353,7 @@ def process(adapter_for, *, upload=False, due_only=False):
                     _stage(adapter, campaign, task, record)
             except cluster_access.LoginClosed:
                 # The record keeps its state and its retry time. Result staging needs the login for each record.
-                # Most Drive uploads need only the controller, so they go on.
+                # The login closed during the Drive upload: the other records can need only the controller.
                 if upload:
                     continue
                 break

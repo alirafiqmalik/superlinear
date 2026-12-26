@@ -700,7 +700,8 @@ def test_unity_asset_survives_fresh_scratch_and_missing_local_source(cluster):
     status, response = submit(req)
     assert status == 202, response
     assert store.storage_reservations()["scratch"] == req["storage_bytes"]
-    assert not store.active_assets(response["campaign"]["spec"]["backend"]["remote_root"])
+    backend = response["campaign"]["spec"]["backend"]
+    assert not store.active_assets({"path": backend["remote_root"], "quota_pool": backend["quota_pool"]})
     assert run(req["campaign_id"])["state"] == "completed"
     assert f"{image}:{image}:ro" in cluster.apptainer()[0]
     scratch = cluster.root / "roots/scratch/controller"

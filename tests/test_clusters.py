@@ -8,7 +8,7 @@ import time
 import pytest
 
 import worker_pass
-from controller import campaign_store as store, campaigns, cluster_access, clusters, events, scratch_lease, staging
+from controller import campaign_store as store, campaigns, cluster_access, clusters, events, managed_storage, scratch_lease, staging
 from controller.campaign_contract import CampaignError, Conflict
 from controller.campaign_slurm import script
 from controller.http import Request, handle
@@ -526,13 +526,13 @@ def test_a_closed_login_stops_result_staging_but_not_the_drive_upload(tmp_data_d
     assert seen == tried
 
 
-def laneless(delta, archive="local"):
+def laneless(delta, archive="local", manifest=()):
     """A campaign of delta with one submitted attempt, one asset, and a quota pool, after delta was removed."""
     campaigns.create(delta)
     remote = FakeSlurm()
     on("delta", staging.stage_next, adapter=remote)
     on("delta", campaigns.Worker(adapter=remote, refresh_catalog=lambda: None).run_pass)
-    store.request_archive("on-delta", "model-a", 1, state=archive)
+    store.request_archive("on-delta", "model-a", 1, state=archive, manifest=manifest)
     with store._write() as con:
         con.execute("UPDATE campaigns SET spec=json_set(spec,'$.backend.assets',json(?),'$.backend.quota_pool','example-pool','$.storage_bytes',7)"
                     " WHERE id='on-delta'", (json.dumps([{"sha256": "a" * 64, "size_bytes": 5}]),))
@@ -562,7 +562,83 @@ def test_each_kind_of_query_follows_one_rule_for_a_campaign_without_a_lane(delta
                    "results": {record["campaign_id"] for record in store.archive_queue(("local",))}}
     assert not any("on-delta" in found for found in remote_work.values()), remote_work
     assert [record["campaign_id"] for record in store.archive_queue(("local",), local=True)] == ["on-delta"]
-    assert "a" * 64 in store.asset_uses(0)[0] and store.at_root(DELTA["remote_root"]) == ["on-delta"]
+    assert "a" * 64 in store.asset_uses(0)[0] and store.at_root({"path": DELTA["remote_root"], "quota_pool": "example-pool"}) == ["on-delta"]
     assert store.storage_reservations()["example-pool"] == 7
     with pytest.raises(Conflict):
         campaigns.create({**spec, "campaign_id": "on-delta"})
+
+
+def item(route):
+    return {"path": "results.jsonl", "size_bytes": 1, "sha256": "c" * 64, "route": route, "verified": True, "drive_id": "example"}
+
+
+def deliver_unless_closed(delivered, login):
+    """A Drive upload: an item of Route B is verified through the cluster."""
+    def deliver(adapter, campaign, record):
+        if any(entry["route"] == "B" for entry in record["manifest"]) and login["closed"]:
+            raise cluster_access.LoginClosed(campaign["spec"]["backend"]["ssh_host"])
+        delivered.append((campaign["id"], record["attempt"]))
+        store.update_archive(record, "verified")
+    return deliver
+
+
+def test_a_closed_login_lets_a_controller_only_upload_pass_and_the_others_go_on_when_it_opens(delta, ssh_tools, monkeypatch):
+    from controller import result_archive
+    campaigns.create(delta)
+    with store._write() as con:
+        con.executemany("INSERT INTO attempts(campaign_id,task_id,attempt) VALUES('on-delta','model-a',?)", [(n,) for n in range(1, 35)])
+    for attempt in range(1, 35):
+        store.request_archive("on-delta", "model-a", attempt, state="local", manifest=[item("B" if attempt < 34 else "A")])
+    delivered, login = [], {"closed": True}
+    monkeypatch.setattr(result_archive, "_deliver", deliver_unless_closed(delivered, login))
+    ssh_tools.respond("ssh -O", {"rc": 255})
+    on("delta", result_archive.process, lambda campaign: None, upload=True)
+    assert delivered == [("on-delta", 34)]
+    login["closed"] = False
+    ssh_tools.respond("ssh -O", {"rc": 0})
+    for _ in range(2):
+        on("delta", result_archive.process, lambda campaign: None, upload=True)
+    assert sorted(attempt for _, attempt in delivered) == list(range(1, 35))
+
+
+def test_the_default_lane_leaves_a_route_b_receipt_of_a_campaign_without_a_lane(delta, monkeypatch):
+    from controller import result_archive
+    laneless(delta, manifest=[item("B")])
+    monkeypatch.setattr(result_archive, "_deliver", lambda *args: pytest.fail("Route B needs the cluster"))
+    result_archive.process(lambda campaign: None, upload=True)
+    assert [record["campaign_id"] for record in store.archive_queue(("local",))] == []
+    assert len(store.archive_queue(("local",), local=True, closed=False)) == 0
+
+
+def storage_of(identity, path, pool, asset=None):
+    with store._write() as con:
+        con.execute("UPDATE campaigns SET spec=json_set(spec,'$.backend.remote_root',?,'$.backend.quota_pool',?,'$.backend.assets',json(?),"
+                    "'$.storage_bytes',0) WHERE id=?", (path, pool, json.dumps([asset] if asset else []), identity))
+
+
+def test_a_new_asset_in_one_pool_hides_no_charge_in_another_pool_with_the_same_path(delta, setup, monkeypatch):
+    spec, _ = setup
+    campaigns.create(spec)
+    campaigns.create(delta)
+    asset = {"sha256": "d" * 64, "size_bytes": 5}
+    storage_of("on-delta", "/work/example/scratch", "pool-a", asset)
+    storage_of("study", "/work/example/scratch", "pool-b")
+    with store._write() as con:
+        con.execute("INSERT INTO staging_claims(campaign_id,slot,started) VALUES('study',1,1)")
+    monkeypatch.setattr(managed_storage, "_quota", lambda command, location, kind: (10**9, 0, 1))
+    scratch = {"path": "/work/example/scratch", "quota_pool": "pool-b", "quota_anchor": "/work/example", "eligible": True, "headroom_bytes": 0}
+    with pytest.raises(CampaignError, match="insufficient quota"):
+        managed_storage.reserve_asset_replacement("study", scratch, asset, "fence", None)
+    assert store.at_root(scratch) == ["study"]
+
+
+def test_one_pool_on_two_clusters_with_one_path_shares_its_assets(delta, setup):
+    spec, _ = setup
+    campaigns.create(spec)
+    campaigns.create(delta)
+    asset = {"sha256": "d" * 64, "size_bytes": 5}
+    storage_of("on-delta", "/work/example/scratch", "pool-a", asset)
+    storage_of("study", "/work/example/scratch", "pool-a")
+    scratch = {"path": "/work/example/scratch", "quota_pool": "pool-a"}
+    assert store.active_assets(scratch) == on("delta", store.active_assets, scratch) == {"d" * 64}
+    assert sorted(store.at_root(scratch)) == ["on-delta", "study"]
