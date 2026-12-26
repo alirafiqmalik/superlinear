@@ -176,7 +176,7 @@ An identifier starts with an ASCII letter or digit and can also contain dots, un
 | `retry_backoff_seconds` | 60 | 1 to 86400 for the initial delay | New |
 | `max_fetch_attempts` | 5 | 1 to 100 retrieval attempts | New |
 
-For another cluster, `allowed_partitions`, `cpu_partitions`, and `gpu_models` have no default. It does not accept `managed_storage`, `storage_index`, `automatic_scratch`, `automatic_reclaim`, or the idle delays.
+For another cluster, `allowed_partitions`, `cpu_partitions`, and `gpu_models` have no default. Its `managed_storage` has [two locations and no lease](guides/clusters.md#shared-models-datasets-and-containers). It does not accept `storage_index`, `automatic_scratch`, `automatic_reclaim`, or the idle delays.
 Service overrides for the default cluster are `UNITY_ACCOUNT` for `account` and `UNITY_CONTROLLER_REMOTE_ROOT` for `remote_root`.
 Automatic scratch defaults missing `storage_index.reclaim_grace_hours` and `managed_storage.drive.retention_seconds` to zero.
 The [catalog](../ARCHITECTURE.md#catalog) refreshes every 15 minutes during work. A missing or stale catalog blocks only new submissions.

@@ -106,7 +106,9 @@ def script(settings, campaign, task, placement):
     lines = ["#!/bin/bash" if managed else "#!/usr/bin/env bash", *(f"#SBATCH --{k}" + (f"={v}" if v is not None else "") for k, v in headers.items()), "set -euo pipefail", "umask 077",
              start_guard(start_marker(base, task["job_name"]))]
     if guard:
-        lines.append(guard)
+        # NIL also removes PATH. The shell then has a default PATH that programs do not get,
+        # and apptainer --nv needs it to put nvidia-smi in the container.
+        lines.extend(["export PATH", guard])
     env = {**({} if managed else spec["env"]), "HPC_TASK_ID": task["task_id"], "HPC_OUTPUT_DIR": output, "HPC_ATTEMPT": str(task["attempt"]),
            "HPC_CAMPAIGN_ID": campaign["id"], "HPC_HARDWARE_PROFILE_ID": spec.get("model_class", "cpu"),
            "HPC_EXPECT_GPU_NAME": resources.get("expected_gpu_name", ""), "HPC_EXPECT_GPU_MEMORY_MB": str(resources.get("expected_gpu_memory_mb", ""))}
@@ -183,7 +185,8 @@ class SlurmAdapter:
 
     def __init__(self, settings, transport=None):
         self.settings = settings
-        self.transport = transport if transport is not None else cluster_access.Ssh(settings["ssh_host"], settings.get("ssh_identity", ""))
+        self.transport = transport if transport is not None else cluster_access.Ssh(
+            settings["ssh_host"], settings.get("ssh_identity", ""), settings.get("manual_login"))
 
     def command(self, command, timeout=90, input=None):
         return self.transport.run("export PAGER=NONE TZ=UTC LC_ALL=C; " + command, timeout=timeout, input=input)

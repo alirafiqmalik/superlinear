@@ -400,7 +400,9 @@ def test_scratch_reclaim_logs_survive_release(setup):
     assert storage_index.classify(data, live, cfg) == "dataset"
 
 
-def test_protected_manual_configuration_and_omitted_obligation(setup):
+@pytest.mark.parametrize("pool", ["scratch", None, "other-pool"], ids=["same-pool", "no-pool", "other-pool"])
+def test_protected_manual_configuration_and_omitted_obligation(setup, pool):
+    """Protection matches the path alone: a campaign without a pool or with another pool name holds the scratch."""
     site, raw = setup
     live = campaigns.settings()
     scratch = live["managed_storage"]["scratch"]
@@ -409,6 +411,9 @@ def test_protected_manual_configuration_and_omitted_obligation(setup):
             quota_path=scratch["quota_anchor"], remote_root=scratch["path"])
     campaigns.configure(dict(live, automatic_scratch=False))
     campaigns.create(raw)
+    with store._write() as con:
+        con.execute("UPDATE campaigns SET spec=" + ("json_remove(spec,'$.backend.quota_pool')" if pool is None else
+                                                    "json_set(spec,'$.backend.quota_pool',?)"), () if pool is None else (pool,))
     campaigns.configure({"automatic_scratch": True})
     with pytest.raises(contract.CampaignError, match="protected"):
         campaigns.configure({"automatic_scratch": False})

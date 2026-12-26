@@ -62,6 +62,12 @@ def find(name):
 
 def of(backend):
     """The cluster that serves a campaign, from its frozen backend. The default cluster also serves an SSH
-    alias that is not configured any more."""
+    alias that is not configured any more. It runs no laneless campaign: the queries of its lane skip them."""
     host = backend["ssh_host"]
     return host if host in others() else None
+
+
+def laneless(backend):
+    """True when the campaign needs a manual login to a cluster that is not configured any more. No lane runs it.
+    It waits, and goes on when the cluster is configured again."""
+    return bool(backend.get("manual_login")) and backend["ssh_host"] not in names()

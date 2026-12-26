@@ -70,6 +70,8 @@ def _recover(slot, adapter):
                 continue
             try:
                 stopped = (adapter or campaigns.slurm_adapter(store.read(identity))).writers_stopped(claim["fences"])
+            except cluster_access.LoginClosed:
+                continue  # The claim waits for the login. Other campaigns can upload.
             except Exception as exc:
                 events.record("campaign-error", f"{identity}: staging claim: {exc}", ok=False, campaign_id=identity)
                 continue
@@ -127,6 +129,9 @@ def stage_next(slot=0, adapter=None, clock=None):
         try:
             with cluster_access.tracked(partial(store.add_staging_process, identity)):
                 receipt = slurm.stage(campaign)
+        except cluster_access.LoginClosed:
+            _recover(slot, adapter)  # No backoff: the upload starts again when the login opens.
+            return None
         except Exception as exc:
             _failed(campaign, str(exc) or type(exc).__name__, clock.wall())
             _recover(slot, adapter)

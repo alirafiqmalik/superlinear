@@ -392,7 +392,7 @@ def test_squota_cannot_consume_ssh_upload(tmp_path):
     program = storage_placement._PROBE.replace("/modules/user-resources/bin/squota", str(helper))
     program = program.replace("total > 15_000_000_000_000", "total > 0")
     program = program.replace('anchor.split("/")[1]', '"scratch4"')
-    command = shlex.join(["python3", "-I", "-c", program, str(tmp_path), str(tmp_path), "scratch"])
+    command = shlex.join(["python3", "-I", "-c", program, str(tmp_path), str(tmp_path), "site", "scratch"])
     payload = bytes(range(256)) * 64
     result = subprocess.run(["bash", "-ec", command + " >/dev/null; cat"], input=payload,
                             capture_output=True, check=True, timeout=10)

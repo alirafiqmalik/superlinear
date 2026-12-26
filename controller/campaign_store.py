@@ -1,7 +1,7 @@
 """Campaign journal: the only code that opens campaigns.db. One transaction for each operation; transactions precede remote effects.
 
-All clusters share the journal. The queries that find work or count storage and capacity use _mine(), so they give a
-thread only the campaigns of its cluster. Reads by identity, pages, and bundle queries cover every campaign."""
+All clusters share the journal. The queries that find work for a lane use _mine(), which also holds the rule for
+campaigns without a lane. Reads by identity, pages, protection, and counting cover every campaign."""
 
 from __future__ import annotations
 
@@ -152,12 +152,39 @@ def _read():
         connection.close()
 
 
-def _mine(spec="spec"):
-    """An SQL condition that keeps the campaigns of this thread's cluster (clusters.of), and its arguments."""
+def _mine(spec="spec", *, local=False):
+    """An SQL condition that keeps the campaigns of this thread's cluster (clusters.of), and its arguments.
+
+    A campaign is laneless (clusters.laneless) when it needs a manual login to a cluster that is not configured.
+    One rule for each kind of query:
+    - Remote work (admission, capacity, hours, observation, staging, fetch, result staging, checkpoints,
+      reclamation, cancel): _mine(). No lane finds a laneless campaign, so it waits for its cluster.
+    - Local work that needs only the controller (the Drive upload of results that are already local):
+      _mine(local=True). The default lane also does it for laneless campaigns. A remote call inside it refuses at
+      once for a laneless campaign or a closed login (cluster_access.one_pass), and the record waits.
+    - Protection and counting: no _mine. All campaigns count, with or without a lane. Two matches have a different
+      safe direction:
+      - Protection from deletion or change (scratch roots, at_root, asset pins, lease holds, upload fences)
+        matches by path alone. One match too many only keeps a file longer.
+      - Charging (reservations, claims, totals, and their duplicates) matches by storage_identity. A match across
+        pools hides a charge."""
     others, host = clusters.others(), f"json_extract({spec},'$.backend.ssh_host')"
     if clusters.current():
         return f"{host}=?", (clusters.current(),)
-    return (f"coalesce({host},'') NOT IN ({','.join('?' for _ in others)})", tuple(others)) if others else ("1", ())
+    default = f"coalesce({host},'') NOT IN ({','.join('?' for _ in others)})"
+    if local:
+        return default, tuple(others)
+    names = clusters.names()
+    laneless = (f"(coalesce(json_extract({spec},'$.backend.manual_login'),0)=1 AND"
+                f" coalesce({host},'') NOT IN ({','.join('?' for _ in names)}))")
+    return f"{default} AND NOT {laneless}", (*others, *names)
+
+
+def storage_identity(pool, path):
+    """The storage that a charge uses: its quota pool and its path. Two pools can use the same path text on
+    different file systems, and clusters that share one pool share its count. A location without a pool has
+    no known identity (None) and matches nothing, so each of its charges counts."""
+    return (pool, path) if pool else None
 
 
 def _event(connection, campaign_id, task_id, kind, payload=None):
@@ -386,12 +413,33 @@ def request_archive(identity, task_id, attempt, *, state="pending", manifest=())
             "SELECT * FROM result_archives WHERE campaign_id=? AND task_id=? AND attempt=?", key).fetchone())
 
 
-def archive_queue(states, limit=32, *, due_only=False):
-    mine, cluster = _mine("(SELECT spec FROM campaigns c WHERE c.id=campaign_id)")
+def archive_queue(states, limit=32, *, due_only=False, local=False):
+    """The oldest result records in these states. local: the Drive upload (_mine)."""
+    mine, cluster = _mine("(SELECT spec FROM campaigns c WHERE c.id=campaign_id)", local=local)
     with _read() as con:
         return [_archive(row) for row in con.execute(
-            f"SELECT * FROM result_archives WHERE state IN ({','.join('?' for _ in states)}) AND retry_at<=? AND {mine} ORDER BY updated LIMIT ?",
+            f"SELECT * FROM result_archives WHERE state IN ({','.join('?' for _ in states)}) AND retry_at<=? AND {mine}"
+            " ORDER BY updated,campaign_id,task_id,attempt LIMIT ?",
             (*states, time.time() if due_only else float("inf"), *cluster, limit))]
+
+
+def archive_keys(states, *, due_only=False, local=False):
+    """The keys of the whole queue of archive_queue, in its order, without the manifests."""
+    mine, cluster = _mine("(SELECT spec FROM campaigns c WHERE c.id=campaign_id)", local=local)
+    with _read() as con:
+        return [tuple(row) for row in con.execute(
+            f"SELECT campaign_id,task_id,attempt FROM result_archives WHERE state IN ({','.join('?' for _ in states)})"
+            f" AND retry_at<=? AND {mine} ORDER BY updated,campaign_id,task_id,attempt",
+            (*states, time.time() if due_only else float("inf"), *cluster))]
+
+
+def archive_record(key, states, *, due_only=False):
+    """One record of archive_keys, or None when it left the queue."""
+    with _read() as con:
+        row = con.execute(f"SELECT * FROM result_archives WHERE campaign_id=? AND task_id=? AND attempt=?"
+                          f" AND state IN ({','.join('?' for _ in states)}) AND retry_at<=?",
+                          (*key, *states, time.time() if due_only else float("inf"))).fetchone()
+    return _archive(row) if row else None
 
 
 def update_archive(record, state, *, error=None):
@@ -435,19 +483,18 @@ def consumed_result_budget(identity):
 
 
 def at_root(root):
-    mine, cluster = _mine()
+    """The campaigns at this path. Protection: the path alone (_mine)."""
     with _read() as con:
         return [row["id"] for row in con.execute(
-            f"SELECT id FROM campaigns WHERE json_extract(spec, '$.backend.remote_root')=? AND {mine}", (root, *cluster))]
+            "SELECT id FROM campaigns WHERE json_extract(spec, '$.backend.remote_root')=?", (root,))]
 
 
 def _storage_claims():
     states = tuple(sorted(lifecycle.CAMPAIGN_TERMINAL))
     placeholders = ",".join("?" for _ in states)
-    mine, cluster = _mine()
     with _read() as con:
         return list(con.execute(f"""
-            SELECT json_extract(spec, '$.backend.quota_pool') AS pool,
+            SELECT id, json_extract(spec, '$.backend.quota_pool') AS pool,
                    json_extract(spec, '$.storage_bytes') AS budget,
                    json_extract(spec, '$.backend.remote_root') AS root,
                    json_extract(spec, '$.backend.assets') AS assets,
@@ -456,8 +503,8 @@ def _storage_claims():
                    (SELECT coalesce(sum(staged_bytes-extra_bytes),0) FROM result_archives WHERE campaign_id=c.id) AS consumed,
                    (SELECT replaced FROM staging_claims WHERE campaign_id=c.id) AS replaced
               FROM campaigns c
-             WHERE (state NOT IN ({placeholders}) OR id IN (SELECT campaign_id FROM staging_claims)) AND pool IS NOT NULL AND {mine}
-        """, (*states, *cluster)))
+             WHERE (state NOT IN ({placeholders}) OR id IN (SELECT campaign_id FROM staging_claims)) AND pool IS NOT NULL
+        """, states))
 
 
 def _new_assets(row):
@@ -467,8 +514,11 @@ def _new_assets(row):
     return [asset for asset in json.loads(row["assets"] or "[]") if not asset.get("cache_hit") or asset["sha256"] in replaced]
 
 
-def active_assets(scratch_path):
-    return {asset["sha256"] for row in _storage_claims() if row["root"] == scratch_path for asset in _new_assets(row)}
+def active_assets(scratch):
+    """The new assets that unfinished campaigns reserved in this scratch location. Charging: storage_identity (_mine)."""
+    mine = storage_identity(scratch["quota_pool"], scratch["path"])
+    return {asset["sha256"] for row in _storage_claims() if mine and storage_identity(row["pool"], row["root"]) == mine
+            for asset in _new_assets(row)}
 
 
 def active_unity_assets():
@@ -483,15 +533,14 @@ def asset_uses(since):
     marks = ",".join("?" for _ in states)
     limit = datetime.fromtimestamp(max(0, since), timezone.utc).isoformat()
     active, last = set(), {}
-    mine, cluster = _mine("c.spec")
     with _read() as con:
         for digest, state, used in con.execute(f"""
             SELECT json_extract(asset.value,'$.sha256'), c.state,
                    unixepoch(coalesce((SELECT max(a.created_at) FROM attempts a WHERE a.campaign_id=c.id), c.created_at))
               FROM campaigns c, json_each(c.spec,'$.backend.assets') asset
              WHERE (c.state NOT IN ({marks}) OR c.created_at>=?
-                OR c.id IN (SELECT campaign_id FROM attempts WHERE created_at>=?)) AND {mine}
-        """, (*states, limit, limit, *cluster)):
+                OR c.id IN (SELECT campaign_id FROM attempts WHERE created_at>=?))
+        """, (*states, limit, limit)):
             last[digest] = max(last.get(digest, 0), used)
             if state not in lifecycle.CAMPAIGN_TERMINAL:
                 active.add(digest)
@@ -509,14 +558,18 @@ def asset_project(digest):
         return row[0] if row else None
 
 
-def storage_reservations():
+def storage_reservations(running=None):
+    """The reserved bytes of each quota pool. Clusters that share a file system use one pool name, so this counts
+    the campaigns of all clusters. The run files and assets of the campaign `running` are already in the used
+    bytes of its pool, so only its remaining result bytes count."""
     reserved, seen = Counter(), set()
     for row in _storage_claims():
-        reserved[row["pool"]] += row["budget"]
+        if row["id"] != running:
+            reserved[row["pool"]] += row["budget"]
         if row["retained_pool"]:
             reserved[row["retained_pool"]] += max(0, row["retained"] - row["consumed"])
-            for asset in _new_assets(row):
-                key = row["root"], asset["sha256"]
+            for asset in _new_assets(row) if row["id"] != running else ():
+                key = storage_identity(row["pool"], row["root"]), asset["sha256"]
                 if key not in seen:
                     reserved[row["pool"]] += asset["size_bytes"]
                     seen.add(key)

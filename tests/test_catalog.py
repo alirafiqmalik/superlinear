@@ -42,11 +42,11 @@ SURVEY = (
 )
 EXPECTED = {
     "nodes": [
-        {"name": "gpu013", "cpus": 112, "memory_mb": 2000000, "features": ["a100-80g", "sapphirerapids"], "partitions": ["gpu", "gpu-preempt"],
+        {"name": "gpu013", "cpu_type": "x86_64", "cpus": 112, "memory_mb": 2000000, "features": ["a100-80g", "sapphirerapids"], "partitions": ["gpu", "gpu-preempt"],
          "gpus": {"a100": 8}, "state": "MIXED", "alloc_tres": "cpu=16,mem=256G,gres/gpu=2", "free_memory_mb": None},
-        {"name": "gpu042", "cpus": 64, "memory_mb": 515000, "features": ["l40s", "intel"], "partitions": ["gpu-preempt"],
+        {"name": "gpu042", "cpu_type": None, "cpus": 64, "memory_mb": 515000, "features": ["l40s", "intel"], "partitions": ["gpu-preempt"],
          "gpus": {"l40s": 4, "a16": 2}, "state": "IDLE", "alloc_tres": "", "free_memory_mb": 401234},
-        {"name": "cpu001", "cpus": 128, "memory_mb": 1031000, "features": ["amd", "zen4"], "partitions": ["cpu", "cpu-preempt"],
+        {"name": "cpu001", "cpu_type": None, "cpus": 128, "memory_mb": 1031000, "features": ["amd", "zen4"], "partitions": ["cpu", "cpu-preempt"],
          "gpus": {}, "state": "ALLOCATED+DRAIN", "alloc_tres": "cpu=128", "free_memory_mb": 900000},
     ],
     "partitions": {

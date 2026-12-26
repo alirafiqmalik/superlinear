@@ -34,7 +34,7 @@ DEFAULTS = {"ssh_host": "unity", "ssh_identity": "", "manual_login": False, "acc
 # What a cluster other than the default one starts with. Its operator names the account, the partitions, the GPU models,
 # and the storage. The settings in DEFAULT_CLUSTER_ONLY use commands that only the first cluster has.
 NEW_CLUSTER = {**DEFAULTS, "allowed_partitions": [], "cpu_partitions": []}
-DEFAULT_CLUSTER_ONLY = ("managed_storage", "automatic_scratch", "scratch_idle_seconds", "asset_idle_seconds", "automatic_reclaim", "storage_index")
+DEFAULT_CLUSTER_ONLY = ("automatic_scratch", "scratch_idle_seconds", "asset_idle_seconds", "automatic_reclaim", "storage_index")
 MAX_STAGERS = 8
 OBSERVE_BATCH = 200
 SLOW_PASS_SECONDS = 60
@@ -63,6 +63,7 @@ class Signal:
 upload_wanted = Signal()
 pass_wanted = Signal()
 _lanes = {}
+_lanes_lock = threading.Lock()  # Never held with campaigns.lock. It covers only the start and the stop of threads.
 
 
 def _scratch_defaults(value):
@@ -110,8 +111,9 @@ def configure(changes, cluster=None):
             cluster = clean_ssh_host(cluster)
     with clusters.lane(cluster), lock():
         value = _configure(changes)
-    if _lanes and cluster not in _lanes:
-        _start_lane(cluster)
+    with _lanes_lock:
+        if _lanes and cluster not in _lanes:
+            _start_lane(cluster)
     return value
 
 
@@ -168,9 +170,24 @@ def _configure(changes):
         if not isinstance(value[key], bool):
             raise contract.CampaignError(f"{key} must be boolean")
     scratch_lease.configure(value, settings())
-    paths.write_json(clusters.directory() / "backend.json", value)
+    with settings_lock():
+        _check_quota_pools(cluster, value)
+        _check_asset_directories(cluster, value)
+        _check_cpu_types(cluster, value)
+        paths.write_json(clusters.directory() / "backend.json", value)
     value.pop("_lease", None)
     return value
+
+
+@contextmanager
+def settings_lock():
+    """One check and write of the settings of any cluster at a time, because a check reads all clusters.
+    Take it after campaigns.lock. It is short and local: no network inside."""
+    directory = paths.controller_dir() / "locks"
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "settings.lock").open("a+b") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
 
 
 def _check_new_cluster(cluster, value):
@@ -180,9 +197,55 @@ def _check_new_cluster(cluster, value):
     if changed:
         raise contract.CampaignError(f"only the default cluster supports {', '.join(changed)}")
     workspace = cluster + "-controller-workspace"
-    roots = [value["remote_root"], *(location["path"] for location in value["storage_locations"])]
+    managed = value["managed_storage"]
+    roots = [value["remote_root"], *(location["path"] for location in (*value["storage_locations"], *filter(None, [managed.get("scratch")])))]
     if any(root and workspace not in Path(root).parts for root in roots):
         raise contract.CampaignError(f"each storage path of cluster {cluster!r} must be in a directory with the name {workspace}")
+
+
+def _check_quota_pools(cluster, value):
+    """The same pool name on two clusters means one shared quota, whose reservations are counted together."""
+    def anchors(value):
+        managed = value["managed_storage"]
+        locations = [*value["storage_locations"], *(managed[role] for role in ("scratch", "home", "pi") if role in managed)]
+        return {location["quota_pool"]: location["quota_anchor"] for location in locations}
+    mine = anchors(value)
+    for other in {None, *clusters.others()} - {cluster}:
+        with clusters.lane(other):
+            for pool, anchor in anchors(settings()).items():
+                if mine.get(pool, anchor) != anchor:
+                    raise contract.CampaignError(f"another cluster uses the name {pool!r} for a different quota_pool")
+
+
+def _check_asset_directories(cluster, value):
+    """Only the default cluster removes assets by itself, so no other cluster may use one of its asset directories."""
+    def roots(value, roles):
+        managed = value["managed_storage"]
+        return {managed[role]["path"] for role in roles if isinstance(managed.get(role), dict)}
+    if cluster:
+        with clusters.lane():
+            shared = roots(value, ("scratch", "pi")) & roots(settings(), ("home", "pi"))
+    else:
+        mine, shared = roots(value, ("home", "pi")), set()
+        for other in clusters.others():
+            with clusters.lane(other):
+                shared |= mine & roots(settings(), ("scratch", "pi"))
+    if shared:
+        raise contract.CampaignError("another cluster cannot use an asset directory of the default cluster, because "
+                                     "the default cluster removes assets there by itself")
+
+
+def _check_cpu_types(cluster, value):
+    """The same file cannot be a program for two CPU types on two clusters."""
+    types = {entry["sha256"]: entry["cpu_type"] for entry in value["managed_storage"].get("assets", {}).values()
+             if isinstance(entry, dict) and "cpu_type" in entry}
+    for other in {None, *clusters.others()} - {cluster}:
+        with clusters.lane(other):
+            for name, entry in settings()["managed_storage"].get("assets", {}).items():
+                mine = types.get(entry.get("sha256"))
+                if mine and entry.get("cpu_type", mine) != mine:
+                    raise contract.Conflict(f"managed asset {name} is a program for {entry['cpu_type']} CPUs on cluster "
+                                            f"{other or settings()['ssh_host']!r}")
 
 
 def slurm_adapter(campaign=None, live=None):
@@ -219,15 +282,22 @@ def _shared_drive():
     return {"drive": drive} if drive.get("rclone_remote") else {}
 
 
+def _managed(backend):
+    """The managed storage of this thread's cluster, with the Drive that all clusters share, or {}."""
+    managed = managed_storage.parse(backend["managed_storage"])
+    return {**managed, **_shared_drive()} if managed else {}
+
+
 def plan(raw):
     with _requested_lane(raw):
         backend = settings()
         planned = planner.plan(raw, backend)
-        managed = managed_storage.parse(backend["managed_storage"])
+        managed = _managed(backend)
         planned["result_storage"] = managed_storage.destination(managed or _shared_drive(), raw)
         if managed:
             specification = contract.validate(raw)
             _, _, assets = managed_storage.declaration(managed, specification, planned["bundle"]["size_bytes"])
+            managed_assets.require_task_cpu_types(assets, specification["tasks"], catalog.load(), backend)
             planned["assets"] = managed_assets.public(assets)
         else:
             managed_assets.reject_unmanaged(raw)
@@ -272,6 +342,18 @@ def create(raw):
             return _accept(specification, bundle, request_hash)
 
 
+def _still_fits(measured):
+    """Compare the free bytes that acceptance measured with the reservations now. Another cluster can share
+    the pool and accept during the slow measurement. Local only: it reads the journal and the import claims."""
+    from controller import asset_store
+    if measured:
+        reserved = asset_store.reservations()
+        for check in measured:
+            failure = check(reserved)
+            if failure:
+                raise contract.Unavailable(failure)
+
+
 def _already_accepted(identity, request_hash, hardware):
     """True when the journal has this campaign. A different one with its name, or a Model class that is locked to
     other hardware or to another cluster, is a conflict."""
@@ -296,10 +378,11 @@ def _accept(specification, bundle, request_hash):
             planner.fit_to_cluster(specification, live)
             backend = live.copy()
             automatic = backend.pop("automatic_scratch")
-            for key in ("scratch_idle_seconds", "asset_idle_seconds", "automatic_reclaim", "manual_login", "gpu_models", "billing_units_per_hour"):
+            for key in ("scratch_idle_seconds", "asset_idle_seconds", "automatic_reclaim", "gpu_models", "billing_units_per_hour"):
                 backend.pop(key)
             locations = storage_placement.parse_locations(backend.pop("storage_locations"))
-            managed = managed_storage.parse(backend.pop("managed_storage"))
+            managed = _managed(backend)
+            backend.pop("managed_storage")
             backend.pop("storage_index", None)
             shared = {} if managed else _shared_drive()
             destination = managed_storage.destination(managed or shared, specification)
@@ -310,10 +393,12 @@ def _accept(specification, bundle, request_hash):
             if not backend["account"]:
                 raise contract.CampaignError("configure controller backend account before accepting campaigns")
             budget = contract.validate_storage_bytes(specification)
+            measured = []
             if managed:
                 if locations:
                     raise contract.CampaignError("managed_storage requires empty storage_locations")
                 scratch_bytes, result_bytes, assets = managed_storage.declaration(managed, specification, bundle["size_bytes"])
+                managed_assets.require_task_cpu_types(assets, specification["tasks"], catalog.load(), backend)
                 command = slurm_adapter(live=backend).command
                 managed_assets.require_unity(command, assets)
                 if automatic:
@@ -327,8 +412,9 @@ def _accept(specification, bundle, request_hash):
                 from controller import asset_store
                 placement = managed_storage.select(
                     managed, scratch_bytes, result_bytes, assets, asset_store.reservations(),
-                    store.active_assets(scratch["path"]), command,
+                    store.active_assets(scratch), command,
                     walltime_seconds=max(task["resources"]["walltime_seconds"] for task in specification["tasks"]),
+                    measured=measured,
                 )
                 placement["result_storage"] = destination
                 backend.update(remote_root=scratch["path"], quota_anchor=scratch["quota_anchor"],
@@ -337,13 +423,14 @@ def _accept(specification, bundle, request_hash):
                 if budget is None or budget < bundle["size_bytes"]:
                     raise contract.CampaignError(f"storage_bytes must be declared and cover the {bundle['size_bytes']}-byte bundle")
                 location = storage_placement.select(locations, budget, store.storage_reservations(),
-                                                    slurm_adapter(live=backend).command)
+                                                    slurm_adapter(live=backend).command, measured)
                 backend.update(remote_root=location.path, quota_anchor=location.quota_anchor, quota_pool=location.quota_pool)
             elif not backend["remote_root"]:
                 raise contract.CampaignError("configure controller backend remote_root or storage_locations before accepting campaigns")
             with bundle_storage.lock():
                 # The checks above can be slow, and another cluster can accept in the meantime.
                 _already_accepted(identity, request_hash, hardware)
+                _still_fits(measured)
                 bundle_storage.publish(specification["bundle"], bundle)
                 specification["bundle_manifest"] = bundle
                 specification["backend"] = backend
@@ -574,6 +661,8 @@ def _reconcile(campaign, looks, adapter, clock):
                 if look is None or look.task != _identity(task):
                     continue
                 raw = look.observation
+            if isinstance(raw, cluster_access.LoginClosed):
+                continue  # No error: the task waits for the login.
             if isinstance(raw, Exception):
                 failure = failure or raw
                 continue
@@ -587,6 +676,8 @@ def _reconcile(campaign, looks, adapter, clock):
         if late:
             try:
                 answers = adapter.withdraw(campaign, late)
+            except cluster_access.LoginClosed:
+                answers, late = {}, []
             except Exception as exc:
                 answers = dict.fromkeys((task["job_name"] for task in late), lifecycle.uncertain_receipt(str(exc)))
             for task in late:
@@ -596,7 +687,7 @@ def _reconcile(campaign, looks, adapter, clock):
             try:
                 adapter.cancel(ending)
             except Exception as exc:
-                failure = failure or exc
+                failure = failure or (None if isinstance(exc, cluster_access.LoginClosed) else exc)
                 decisions = [(task, decision) for task, decision in decisions if decision.effect != lifecycle.CANCEL_JOB]
         for task, decision in decisions:
             if decision.step:
@@ -615,6 +706,8 @@ def _reconcile(campaign, looks, adapter, clock):
                     if not backend.get("managed_storage"):
                         adapter.collect(campaign, task)
                     diagnostics = record_controller_artifacts(campaign, task)
+                except cluster_access.LoginClosed:
+                    continue  # The task stays in fetching, and the next pass after the login opens repeats it.
                 except Exception:
                     pass
                 idle = any(receipt["path"] == gpu_idle.evidence(task["attempt"]) for receipt in diagnostics)
@@ -624,6 +717,8 @@ def _reconcile(campaign, looks, adapter, clock):
                 try:
                     _collect(campaign, task, adapter, lifecycle.scheduler_succeeded(observation), archive)
                     continue
+                except cluster_access.LoginClosed:
+                    continue  # No fetch attempt is used.
                 except Exception as exc:
                     step = lifecycle.undelivered(observation, str(exc), conflict=isinstance(exc, contract.Conflict),
                                                  max_fetch_attempts=backend["max_fetch_attempts"],
@@ -801,6 +896,8 @@ def cancel(identity, adapter=None):
         jobs = [t["job_id"] for t in campaign["tasks"] if t["state"] in lifecycle.IN_SLURM and t["job_id"]]
         try:
             slurm.cancel(jobs)
+        except cluster_access.LoginClosed:
+            pass  # The Worker sends it again when the login is open.
         except Exception as exc:
             _campaign_failed(identity, "reconcile", exc)
         for task in campaign["tasks"]:
@@ -866,14 +963,15 @@ class Worker:
 
 
 def start():
-    if _lanes:
-        return
-    try:
-        store.prepare()
-    except Exception:
-        pass
-    for cluster in (None, *clusters.others()):
-        _start_lane(cluster)
+    with _lanes_lock:
+        if _lanes:
+            return
+        try:
+            store.prepare()
+        except Exception:
+            pass
+        for cluster in (None, *clusters.others()):
+            _start_lane(cluster)
 
 
 def _start_lane(cluster):
@@ -889,15 +987,31 @@ def _start_lane(cluster):
         started.start()
         return started
 
-    _lanes[cluster] = (worker, thread("portable-campaigns", worker.run), [
-        *(thread("campaign-" + mode, result_archive.run, worker.stop, slurm_adapter, mode) for mode in ("staging", "drive", "checkpoints")),
-        *(thread(f"campaign-staging-{slot}", staging.run, worker.stop, slot) for slot in range(MAX_STAGERS)),
-        thread("campaign-assets", asset_store.run, worker.stop)])
+    started = []
+    try:
+        started.append(thread("portable-campaigns", worker.run))
+        for mode in ("staging", "drive", "checkpoints"):
+            started.append(thread("campaign-" + mode, result_archive.run, worker.stop, slurm_adapter, mode))
+        for slot in range(MAX_STAGERS):
+            started.append(thread(f"campaign-staging-{slot}", staging.run, worker.stop, slot))
+        started.append(thread("campaign-assets", asset_store.run, worker.stop))
+    except BaseException:
+        # The threads that run already end, so that the next settings change starts the whole lane again.
+        worker.stop.set()
+        pass_wanted.set()
+        upload_wanted.set()
+        raise
+    _lanes[cluster] = (worker, started[0], started[1:])
 
 
 def stop():
     """Let each Worker end its pass, so no Slurm call loses its reply. Uploads and transfers can take
     hours, and the next start repeats them, so they get a short wait."""
+    with _lanes_lock:
+        _stop_lanes()
+
+
+def _stop_lanes():
     for worker, _, _ in _lanes.values():
         worker.stop.set()
     pass_wanted.set()

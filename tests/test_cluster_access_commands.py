@@ -117,3 +117,66 @@ def test_a_directory_that_cannot_hold_the_socket_gives_separate_connections(monk
         monkeypatch.setattr(cluster_access.os, "access", lambda path, mode: True)
     monkeypatch.setenv("XDG_RUNTIME_DIR", directory)
     assert cluster_access._connection_options("alias-x") == ()
+
+
+@pytest.mark.parametrize("code, stderr, manual, login, closed", [
+    (255, "The SSH login to delta is closed. Run this command in a terminal: ssh delta\n", True, 255, True),
+    (255, "Connection to delta closed by remote host.\n", True, 255, True),
+    (255, "Connection to delta closed by remote host.\n", True, 0, False),
+    (1, "The SSH login to delta is closed. Run this command in a terminal: ssh delta\n", True, 255, False),
+    (255, "Connection to delta closed by remote host.\n", None, 255, False)],
+    ids=["proxy-command", "expired", "network-error", "remote-text", "automatic"])
+def test_a_closed_login_is_known_from_a_lost_connection(monkeypatch, tmp_data_dir, ssh_tools, code, stderr, manual, login, closed):
+    monkeypatch.setattr(cluster_access, "_laneless", lambda host: False)  # delta has a lane here.
+    failed = subprocess.CompletedProcess([], code, "", stderr)
+    monkeypatch.setattr(cluster_access, "_run_command", lambda *args, **kwargs: failed)
+    monkeypatch.setattr(cluster_access, "_ssh_config", lambda host: ({}, None))
+    ssh_tools.respond("ssh -O", {"rc": login})
+    transport = cluster_access.Ssh("delta", manual=manual)
+    if closed:
+        with pytest.raises(cluster_access.LoginClosed, match="The SSH login to delta is closed. Run: ssh delta"):
+            transport.run("true", timeout=5)
+    else:
+        assert transport.run("true", timeout=5).returncode == code
+    assert cluster_access.known_closed("delta") is closed
+
+
+@pytest.mark.parametrize("login", [255, 0], ids=["closed", "open"])
+@pytest.mark.parametrize("step", ["run", "run_script", "transfer"])
+def test_a_timeout_at_a_manual_login_checks_the_login_once(monkeypatch, tmp_data_dir, ssh_tools, step, login):
+    monkeypatch.setattr(cluster_access, "_laneless", lambda host: False)  # delta has a lane here.
+    def late(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, 5)
+    monkeypatch.setattr(cluster_access, "_run_command", late)
+    monkeypatch.setattr(cluster_access, "_run_transfer", late)
+    monkeypatch.setattr(cluster_access.subprocess, "run", lambda argv, **kwargs: (
+        subprocess.CompletedProcess(argv, login) if argv[:2] == ["ssh", "-O"] else subprocess.CompletedProcess(argv, 124, "", "")))
+    monkeypatch.setattr(cluster_access, "_ssh_config", lambda host: ({}, None))
+    transport = cluster_access.Ssh("delta", manual=True)
+    call = {"run": lambda: transport.run("true", timeout=5), "run_script": lambda: transport.run_script("true", timeout=5),
+            "transfer": lambda: transport.transfer("/tmp/example", "/work/example", timeout=5)}[step]
+    if login:
+        with pytest.raises(cluster_access.LoginClosed):
+            call()
+    elif step == "run_script":
+        assert call().returncode == 124
+    else:
+        with pytest.raises(subprocess.TimeoutExpired):
+            call()
+
+
+def test_after_a_closed_login_the_same_pass_refuses_at_once(monkeypatch, tmp_data_dir, ssh_tools):
+    monkeypatch.setattr(cluster_access, "_laneless", lambda host: False)  # delta has a lane here.
+    started = []
+    monkeypatch.setattr(cluster_access, "_run_command", lambda *args, **kwargs: started.append(1) or subprocess.CompletedProcess([], 255, "", ""))
+    monkeypatch.setattr(cluster_access, "_ssh_config", lambda host: ({}, None))
+    ssh_tools.respond("ssh -O", {"rc": 255})
+    transport = cluster_access.Ssh("delta", manual=True)
+    with cluster_access.one_pass():
+        for _ in range(3):
+            with pytest.raises(cluster_access.LoginClosed):
+                transport.run("true", timeout=5)
+    assert started == [1]
+    with pytest.raises(cluster_access.LoginClosed):
+        transport.run("true", timeout=5)
+    assert started == [1, 1]

@@ -6,6 +6,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
+from controller import clusters
 from controller.campaign_contract import CampaignError, Unavailable, safe_id
 
 
@@ -87,6 +88,40 @@ def scratch_quota(mount, output, free):
     return total, used, min(free, total - used)
 """
 
+_LUSTRE_QUOTA = r"""
+import stat
+
+def lustre_quota(path, fd):
+    # Lustre can limit a user, a group, or a project, each also for one pool of disks.
+    # The file system query shows only the project limit for all pools. Return each (limit, used) for path.
+    info = os.fstat(fd)
+    device = "%d:%d" % (os.major(info.st_dev), os.minor(info.st_dev))
+    with open("/proc/self/mountinfo") as mounts:
+        kinds = {line.split(" - ", 1)[1].split()[0] for line in mounts if line.split()[2] == device}
+    if "lustre" not in kinds:
+        return []
+
+    def lfs(*args):
+        return subprocess.check_output(("lfs",) + args, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       universal_newlines=True, timeout=5).split()
+
+    owners = [("-u", os.getuid()), ("-g", info.st_gid if info.st_mode & stat.S_ISGID else os.getegid())]
+    project = lfs("project", "-d", path)
+    if len(project) != 3:
+        raise ValueError("unknown Lustre project")
+    if project[1] == "P" and project[0] != "0":
+        owners.append(("-p", int(project[0])))
+    pools = lfs("getstripe", "-d", "--pool", path)
+    limits = []
+    for flag, owner in owners:
+        for pool in [None] + pools:
+            words = lfs("quota", "-q", flag, str(owner), *(["--pool", pool] if pool else []), path)
+            used, soft, hard = (int(word.rstrip("*")) * 1024 for word in words[1:4])
+            if soft or hard:
+                limits.append((soft or hard, used))
+    return limits
+"""
+
 SQUOTA_SECONDS = 20
 SQUOTA_TIMEOUT = f"personal scratch quota timed out after {SQUOTA_SECONDS} seconds"
 
@@ -95,12 +130,14 @@ def quota_probe_seconds(kind):
     return SQUOTA_SECONDS + 2 if kind == "scratch" else 8
 
 
-_PROBE = _SCRATCH_QUOTA + f"""\
+_PROBE = _SCRATCH_QUOTA + _LUSTRE_QUOTA + f"""\
 from contextlib import ExitStack
 import os
 import sys
 
 anchor, path, *managed = sys.argv[1:]
+site = managed[:1] == ["site"]  # The default cluster has a quota command for its scratch.
+managed = managed[1:] if site else managed
 flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
 with ExitStack() as stack:
     def open_dir(name, parent=None):
@@ -118,6 +155,7 @@ with ExitStack() as stack:
             sys.exit("quota anchor is not owned by the operator")
         device = root_stat.st_dev
         relative = path[len(anchor) + 1:]
+        existing = anchor
         for part in relative.split("/") if relative else ():
             try:
                 directory = open_dir(part, directory)
@@ -125,6 +163,7 @@ with ExitStack() as stack:
                 if managed == ["scratch"]:
                     sys.exit("scratch workspace does not exist")
                 break
+            existing += "/" + part
             if os.fstat(directory).st_dev != device:
                 sys.exit("campaign base crosses a filesystem boundary")
         if not os.access(".", os.W_OK | os.X_OK, dir_fd=directory):
@@ -134,28 +173,37 @@ with ExitStack() as stack:
         sys.exit(exc.strerror)
     if quota.f_flag & os.ST_RDONLY or not (0 <= quota.f_bavail <= quota.f_blocks and quota.f_blocks > 0 and quota.f_frsize > 0):
         sys.exit("anchor has no writable filesystem with known capacity")
+    total = quota.f_blocks * quota.f_frsize
+    used = (quota.f_blocks - quota.f_bfree) * quota.f_frsize
+    free = quota.f_bavail * quota.f_frsize
+    try:
+        limits = lustre_quota(existing, directory)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        sys.exit("the Lustre quota of the directory could not be read")
+    for limit, spent in limits:
+        if limit - spent < free:
+            total, used, free = limit, min(spent, limit), max(0, limit - spent)
     if managed:
         if managed == ["scratch"] and os.fstat(directory).st_uid != os.getuid():
             sys.exit("scratch workspace is not owned by the operator")
-        total = quota.f_blocks * quota.f_frsize
-        free = quota.f_bavail * quota.f_frsize
-        if managed == ["scratch"] and total > 15_000_000_000_000:
+        if site and total > 15_000_000_000_000:
             try:
                 output = subprocess.check_output(["/modules/user-resources/bin/squota"],
-                                                 stdin=subprocess.DEVNULL, text=True, timeout={SQUOTA_SECONDS})
+                                                 stdin=subprocess.DEVNULL, universal_newlines=True, timeout={SQUOTA_SECONDS})
             except subprocess.TimeoutExpired:
                 sys.exit({SQUOTA_TIMEOUT!r})
             print(*scratch_quota(anchor.split("/")[1], output, free))
         else:
-            print(total, (quota.f_blocks - quota.f_bfree) * quota.f_frsize, free)
+            print(total, used, free)
     else:
-        print(quota.f_bavail * quota.f_frsize)
+        print(free)
 """
 
 
 def quota_probe(anchor, path, kind=None):
+    site = ["site"] if kind == "scratch" and not clusters.current() else []
     return shlex.join(["timeout", "--kill-after=1s", f"{quota_probe_seconds(kind)}s", "python3", "-I", "-B", "-S", "-c", _PROBE,
-                       anchor, path, *([kind] if kind else [])])
+                       anchor, path, *site, *([kind] if kind else [])])
 
 
 def _free_bytes(command, location):
@@ -169,7 +217,7 @@ def _free_bytes(command, location):
     return int(value)
 
 
-def select(locations, budget, reserved, command):
+def select(locations, budget, reserved, command, measured=None):
     reasons = []
     for location in locations:
         if not location.job_io:
@@ -180,6 +228,9 @@ def select(locations, budget, reserved, command):
             continue
         available = max(0, free - location.headroom_bytes - reserved.get(location.quota_pool, 0))
         if available >= budget:
+            if measured is not None:
+                measured.append(lambda now, free=free, location=location: "" if free - location.headroom_bytes - now.get(
+                    location.quota_pool, 0) >= budget else f"{location.path}: another campaign reserved the free space")
             return location
         reasons.append(f"{location.path}: {available} bytes available after headroom and reservations")
     detail = "; ".join(reasons) or "no location has job_io enabled"

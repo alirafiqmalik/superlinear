@@ -11,7 +11,7 @@ from pathlib import Path
 from stat import S_ISREG
 
 from controller.campaign_contract import CampaignError, Conflict, Unavailable
-from controller import storage_placement, storage_scan
+from controller import clusters, storage_placement, storage_scan
 from lib import paths
 
 
@@ -92,8 +92,7 @@ def resolve(catalog, specification, *, config=None):
         if type(size) is not int or size <= 0 or lengths.setdefault(digest, size) != size:
             raise CampaignError(f"invalid managed asset size for {name}")
         record = dict(name=name, kind=kind, sha256=digest, size_bytes=size)
-        if asset.get("format"):
-            record["format"] = asset["format"]
+        record.update({key: asset[key] for key in ("format", "cpu_type") if asset.get(key)})
         if asset.get("source") == "unity":
             record["unity_root"] = config[asset.get("location", "pi")]["path"]
         else:
@@ -114,6 +113,37 @@ def require_pins(specification, assets):
     for asset in assets:
         if pins[asset["name"]] != asset["sha256"]:
             raise Conflict(f"managed asset {asset['name']} catalog digest differs from asset_sha256")
+
+
+def cpu_types(observed, settings, partitions=()):
+    """The CPU types of the nodes in these partitions, else in all partitions that the controller uses. A cluster
+    can also have service nodes of another type."""
+    used = set(partitions) or {*settings["allowed_partitions"], *settings["cpu_partitions"]}
+    return {node["cpu_type"] for node in observed.get("nodes", []) if node.get("cpu_type") and used.intersection(node["partitions"])}
+
+
+def require_cpu_type(assets, types):
+    """Refuse a program for another CPU type than the nodes of this cluster have."""
+    for asset in assets:
+        if types and asset.get("cpu_type", next(iter(types))) not in types:
+            raise CampaignError(f"managed asset {asset['name']} is for {asset['cpu_type']} CPUs, and this cluster has {', '.join(sorted(types))}")
+
+
+def require_task_cpu_types(assets, tasks, observed, settings):
+    """Refuse a program that a task cannot run on the nodes of its own partitions. On a cluster that is not the
+    default, each program needs a CPU type."""
+    programs = [asset for asset in assets if asset["kind"] in ("image", "runtime")]
+    if clusters.current():
+        for asset in programs:
+            if not asset.get("cpu_type"):
+                raise CampaignError(f"managed asset {asset['name']} has no CPU type. Register it again on this cluster.")
+    for task in tasks:
+        types = cpu_types(observed, settings, task["resources"].get("partitions") or ())
+        require_cpu_type(assets, types)
+        if clusters.current() and programs and len(types) > 1:
+            # Slurm can start the task on any node of its partitions, so all of them need the type of the program.
+            raise CampaignError(f"task {task['task_id']} can run on nodes with CPU types {', '.join(sorted(types))}. "
+                                "Name partitions of one CPU type in resources.partitions.")
 
 
 def require_sources(assets):
@@ -150,7 +180,7 @@ def path(root, asset):
 
 _CACHE_PROGRAM = """\
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 import json
@@ -238,13 +268,15 @@ def receive(stream, size, origin):
     if origin.read(1):
         raise ValueError("asset source exceeds the pin")
 
+@contextmanager
 def open_origin():
     if operation == "upload":
-        return nullcontext(sys.stdin.buffer)
-    stream = os.fdopen(os.open(source[0], read_flags), "rb")
-    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-        raise ValueError("asset source is not a regular file")
-    return stream
+        yield sys.stdin.buffer
+        return
+    with os.fdopen(os.open(source[0], read_flags), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("asset source is not a regular file")
+        yield stream
 
 def evict(digest, size):
     try:
@@ -323,7 +355,12 @@ with ExitStack() as stack:
         directory = open_directory(component, directory)
     if os.fstat(directory).st_uid != uid:
         sys.exit("asset root is not owned by the operator")
-    cache = open_directory("asset-cache", directory, create=operation in ("probe", "upload", "copy"), private=True)
+    try:
+        cache = open_directory("asset-cache", directory, create=operation in ("probe", "upload", "copy"), private=True)
+    except FileNotFoundError:
+        if operation != "admit":
+            raise
+        sys.exit(0)  # No cache yet, so no asset is there.
     if os.fstat(cache).st_dev != os.fstat(directory).st_dev:
         sys.exit("asset cache crosses a filesystem boundary")
     if operation == "verify":
@@ -335,8 +372,10 @@ with ExitStack() as stack:
             try:
                 if verified_stamp(digest, size):
                     print(digest)
-            except OSError:
+            except FileNotFoundError:
                 continue
+            except OSError as error:
+                print("HPC_ASSET_UNREADABLE", digest, error.strerror)
     else:
         locks = open_directory("locks", cache, create=True, private=True)
         for digest, size in json.loads(requested).items():
@@ -358,7 +397,8 @@ def job_checks(assets):
     return [_cache_command(root, "verify", pins) for root, pins in by_root.items()]
 
 
-def verified_cache(command, root, assets, *, seconds=8):
+def verified_cache(command, root, assets, *, seconds=8, strict=False):
+    """The digests with a verified copy in root. With strict, a cache that cannot be read is an error, not a miss."""
     requested = {asset["sha256"]: asset["size_bytes"] for asset in assets}
     if not requested:
         return set()
@@ -366,8 +406,13 @@ def verified_cache(command, root, assets, *, seconds=8):
     try:
         result = command(probe, timeout=seconds + 4)
     except (OSError, subprocess.SubprocessError, UnicodeError):
-        return set()
-    return set() if result.returncode else requested.keys() & set(result.stdout.splitlines())
+        result = None
+    lines = result.stdout.splitlines() if result else []
+    unreadable = [line.split(" ", 2)[-1] for line in lines if line.startswith("HPC_ASSET_UNREADABLE ")]
+    if strict and (result is None or result.returncode or unreadable):
+        cause = unreadable[0] if unreadable else (result.stderr.strip().splitlines() or ["no answer"])[-1] if result else "no answer"
+        raise Unavailable(f"a managed asset cache cannot be read: {cause[-200:]}")
+    return set() if result is None or result.returncode else requested.keys() & set(lines)
 
 
 class MissingUnity(Unavailable):
@@ -381,7 +426,7 @@ def require_unity(command, assets):
     missing = []
     for root in dict.fromkeys(a["unity_root"] for a in remote):
         selected = [a for a in remote if a["unity_root"] == root]
-        hits = verified_cache(command, root, selected)
+        hits = verified_cache(command, root, selected, strict=True)
         missing.extend(a for a in selected if a["sha256"] not in hits)
     if missing:
         raise MissingUnity(missing)

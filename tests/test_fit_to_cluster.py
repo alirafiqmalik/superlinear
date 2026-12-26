@@ -65,7 +65,8 @@ def test_a_minimum_memory_becomes_the_gpu_models_of_the_cluster(setup):
     assert "#SBATCH --constraint=(a100-80g|h100|h200_nvl|rtx_pro_6000_blackwell_server_edition)\n" in text
     stored = store.read("study")["spec"]["tasks"][0]["resources"]
     assert stored["min_gpu_memory_mb"] == 48000 and models(stored) == expected
-    assert not {"gpu_models", "manual_login"} & campaign["spec"]["backend"].keys()
+    assert "gpu_models" not in campaign["spec"]["backend"]
+    assert campaign["spec"]["backend"]["manual_login"] is False, "a removed cluster follows the frozen login setting"
 
 
 def test_the_model_class_locks_the_request_and_not_the_models_of_one_cluster(setup):

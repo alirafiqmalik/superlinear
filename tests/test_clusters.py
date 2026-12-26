@@ -1,12 +1,14 @@
 """Several clusters: each has its own settings, catalog, limits, locks, and Worker. One journal holds all campaigns."""
 import copy
 import json
+import shutil
 import threading
+import time
 
 import pytest
 
 import worker_pass
-from controller import campaign_store as store, campaigns, clusters, events, scratch_lease, staging
+from controller import campaign_store as store, campaigns, cluster_access, clusters, events, managed_storage, scratch_lease, staging
 from controller.campaign_contract import CampaignError, Conflict
 from controller.campaign_slurm import script
 from controller.http import Request, handle
@@ -102,7 +104,7 @@ def test_a_declaration_runs_only_on_the_cluster_that_it_names(delta, setup):
     assert planned["tasks"][0]["placement"]["selected_partitions"] == ["gpuA100x4", "gpuA40x4"]
     assert campaigns.plan(spec)["cluster"] == "unity"
     campaign = campaigns.create(delta)
-    assert campaign["spec"]["backend"]["ssh_host"] == "delta" and "manual_login" not in campaign["spec"]["backend"]
+    assert campaign["spec"]["backend"]["ssh_host"] == "delta" and campaign["spec"]["backend"]["manual_login"] is True
     unity, remote = FakeSlurm(), FakeSlurm()
     worker_pass.tick(adapter=unity)
     assert not unity.staged and not unity.submissions
@@ -173,7 +175,7 @@ def test_a_cluster_that_does_not_answer_holds_back_only_its_own_campaigns(delta,
     assert store.read("on-delta")["tasks"][0]["state"] == "accepted"
 
 
-def test_a_closed_login_pauses_only_its_cluster_and_uses_up_no_attempt(delta, setup, ssh_tools):
+def test_a_closed_login_pauses_only_its_cluster_and_uses_up_no_attempt(delta, setup, ssh_tools, monkeypatch):
     spec, _ = setup
     campaigns.create(delta)
     campaigns.create(spec)
@@ -190,10 +192,15 @@ def test_a_closed_login_pauses_only_its_cluster_and_uses_up_no_attempt(delta, se
     messages = [event["message"] for event in events.recent(50) if event["kind"] == "cluster-login"]
     assert messages == ["the login to delta is closed, so its campaigns wait. Run: ssh delta"]
     assert http("GET", "/api/v1/health")[1]["clusters"] == [{"name": "unity", "login": "automatic"}, {"name": "delta", "login": "closed"}]
+    with monkeypatch.context() as patch:
+        patch.setattr(cluster_access, "login_closed", lambda: pytest.fail("the status starts no login check"))
+        assert http("GET", "/api/v1/campaigns/on-delta")[1]["campaign"]["login"] == "The SSH login to delta is closed. Run: ssh delta"
+        assert http("GET", "/api/v1/campaigns/study")[1]["campaign"]["login"] is None
     ssh_tools.respond("ssh -O", {"rc": 0})
     assert on("delta", staging.stage_next, adapter=remote) == "on-delta"
     assert on("delta", worker.run_pass)["admission_progress"] == 1
     assert store.read("on-delta")["tasks"][0]["attempt"] == 1
+    assert http("GET", "/api/v1/campaigns/on-delta")[1]["campaign"]["login"] is None
     assert http("GET", "/api/v1/health")[1]["clusters"][1]["login"] == "open"
 
 
@@ -270,16 +277,21 @@ def test_a_cancel_uses_the_lock_of_the_cluster_of_the_campaign(delta):
     assert clusters.current() is None
 
 
-def test_storage_of_two_clusters_with_the_same_pool_name_is_counted_apart(delta, setup, monkeypatch):
+def test_a_pool_name_stands_for_one_quota_on_all_clusters(delta, setup, monkeypatch):
     spec, _ = setup
-    place = {"quota_pool": "work", "headroom_bytes": 0, "job_io": True}
-    campaigns.configure({"storage_locations": [{**place, "path": "/work/pi_test/controller", "quota_anchor": "/work/pi_test"}]})
-    campaigns.configure({"storage_locations": [{**place, "path": DELTA["remote_root"], "quota_anchor": "/work/example"}]}, "delta")
+
+    def place(pool, root, anchor):
+        return {"storage_locations": [{"quota_pool": pool, "headroom_bytes": 0, "job_io": True, "path": root, "quota_anchor": anchor}]}
+    campaigns.configure(place("work", "/work/pi_test/controller", "/work/pi_test"))
+    with pytest.raises(CampaignError, match="another cluster uses the name 'work' for a different quota_pool"):
+        campaigns.configure(place("work", DELTA["remote_root"], "/work/example"), "delta")
+    campaigns.configure(place("ncsa", DELTA["remote_root"], "/work/example"), "delta")
+    with pytest.raises(CampaignError, match="another cluster uses the name 'ncsa'"):
+        campaigns.configure(place("ncsa", "/work/pi_test/controller", "/work/pi_test"))
     monkeypatch.setattr(campaigns.storage_placement, "_free_bytes", lambda command, location: 10_000)
     campaigns.create({**spec, "storage_bytes": 4000})
     campaigns.create({**delta, "storage_bytes": 7000})
-    assert store.storage_reservations() == {"work": 4000}
-    assert on("delta", store.storage_reservations) == {"work": 7000}
+    assert store.storage_reservations() == on("delta", store.storage_reservations) == {"work": 4000, "ncsa": 7000}
     assert store.claim_staging("on-delta", 0, 1.0) and not store.staging_claims()["on-delta"]["mine"]
 
 
@@ -331,3 +343,340 @@ def test_a_campaign_of_an_alias_that_is_not_configured_stays_with_the_default_cl
 def test_a_route_for_no_single_cluster_refuses_a_cluster_name(delta, method, path):
     status, reply = http(method, path, {}, cluster="delta")
     assert status == 400 and "only the backend routes accept cluster" in reply["error"]
+
+
+@pytest.mark.parametrize("manual", [True, False])
+def test_a_removed_cluster_follows_the_frozen_login_setting_of_its_campaign(delta, setup, manual):
+    campaigns.configure({"manual_login": manual}, "delta")
+    campaigns.create(delta)
+    shutil.move(campaigns.paths.controller_dir() / "clusters/delta", campaigns.paths.controller_dir() / "removed")
+    assert clusters.names() == ["unity"]
+    words = " ".join(campaigns.slurm_adapter(store.read("on-delta")).transport._words())
+    assert ("ProxyCommand" in words) is manual
+    assert "ProxyCommand" not in " ".join(cluster_access.Ssh("telemetry-alias")._words())
+
+
+def test_two_first_settings_of_a_new_cluster_start_one_lane(delta, monkeypatch):
+    started = []
+
+    def start_lane(cluster):
+        started.append(cluster)
+        time.sleep(0.2)
+        campaigns._lanes[cluster] = None
+    monkeypatch.setattr(campaigns, "_start_lane", start_lane)
+    monkeypatch.setitem(campaigns._lanes, None, None)
+    workspace = {**DELTA, "remote_root": "/work/example/deltaai-controller-workspace"}
+    threads = [threading.Thread(target=campaigns.configure, args=(workspace, "deltaai")) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    campaigns._lanes.pop("deltaai", None)
+    assert started == ["deltaai"]
+
+
+class Closing(FakeSlurm):
+    """A cluster whose login closes once, in the middle of one step."""
+
+    def __init__(self):
+        super().__init__()
+        self.closes = None
+
+    def _step(self, name):
+        if self.closes == name:
+            self.closes = None
+            raise cluster_access.LoginClosed("delta")
+
+    def stage(self, campaign):
+        self._step("stage")
+        return super().stage(campaign)
+
+    def collect(self, campaign, task):
+        self._step("collect")
+        self.collected = getattr(self, "collected", 0) + 1
+        return super().collect(campaign, task)
+
+
+def test_a_login_that_closes_during_the_work_costs_nothing(delta):
+    campaigns.configure({"max_fetch_attempts": 1}, "delta")
+    campaigns.create(delta)
+    remote = Closing()
+    remote.closes = "stage"
+    assert on("delta", staging.stage_next, adapter=remote) is None
+    waiting = store.read("on-delta")
+    assert waiting["error"] is None and waiting["stage_failures"] == 0 and waiting["stage_retry_at"] == 0
+    assert on("delta", staging.stage_next, adapter=remote) == "on-delta"
+    worker = campaigns.Worker(adapter=remote, refresh_catalog=lambda: None)
+    assert on("delta", worker.run_pass)["admission_progress"] == 1
+    remote.terminal()
+    remote.closes = "collect"
+    on("delta", worker.run_pass)
+    task = store.read("on-delta")["tasks"][0]
+    assert task["state"] == "fetching" and task["observation"]["fetch_attempts"] == 0, task
+    on("delta", worker.run_pass)
+    assert remote.collected == 1 and "login" not in (store.read("on-delta")["tasks"][0]["error"] or "")
+
+
+def test_a_lane_whose_threads_do_not_all_start_stops_the_others(delta, monkeypatch):
+    stops = []
+
+    class Idle:
+        def __init__(self):
+            self.stop = threading.Event()
+            stops.append(self.stop)
+
+        def run(self):
+            self.stop.wait(30)
+
+    monkeypatch.setattr(campaigns, "Worker", Idle)
+    monkeypatch.setattr(staging, "run", lambda stop, slot: stop.wait(30))
+    monkeypatch.setattr("controller.result_archive.run", lambda stop, *args: stop.wait(30))
+    monkeypatch.delattr("controller.asset_store.run")
+    with pytest.raises(AttributeError):
+        campaigns._start_lane("delta")
+    assert "delta" not in campaigns._lanes and stops[0].is_set()
+
+
+def test_a_waiting_campaign_of_a_removed_cluster_can_be_cancelled(delta, setup):
+    campaigns.create(delta)
+    shutil.move(campaigns.paths.controller_dir() / "clusters/delta", campaigns.paths.controller_dir() / "removed")
+    campaigns.cancel("on-delta")
+    assert store.read("on-delta")["state"] == "cancelled"
+
+
+def remove(cluster):
+    shutil.move(campaigns.paths.controller_dir() / "clusters" / cluster, campaigns.paths.controller_dir() / "removed")
+
+
+def restore(cluster):
+    shutil.move(campaigns.paths.controller_dir() / "removed", campaigns.paths.controller_dir() / "clusters" / cluster)
+
+
+def test_a_campaign_of_a_removed_cluster_with_a_manual_login_is_in_no_lane(delta, setup):
+    """Its records come first in the result queue, and its staged campaign is ready for admission."""
+    spec, _ = setup
+    remote, unity = FakeSlurm(), FakeSlurm()
+    campaigns.create(delta)
+    on("delta", staging.stage_next, adapter=remote)
+    on("delta", campaigns.Worker(adapter=remote, refresh_catalog=lambda: None).run_pass)
+    store.request_archive("on-delta", "model-a", 1)
+    campaigns.create({**delta, "campaign_id": "later"})
+    on("delta", staging.stage_next, adapter=remote)
+    remove("delta")
+    campaigns.create(spec)
+    assert staging.stage_next(adapter=unity) == "study"
+    campaigns.Worker(adapter=unity, refresh_catalog=lambda: None).run_pass()
+    store.request_archive("study", "model-a", 1)
+    waiting = store.read("later")
+    assert len(unity.submissions) == 1 and waiting["tasks"][0]["attempt"] == 0 and waiting["error"] is None
+    assert store.identities_excluding(()) == ["study"]
+    assert [record["campaign_id"] for record in store.archive_queue(("pending",), limit=1)] == ["study"]
+    assert http("GET", "/api/v1/campaigns/later")[1]["campaign"]["login"] == (
+        "The cluster delta is not configured, so the campaign waits until it is configured again.")
+    restore("delta")
+    assert on("delta", store.identities_excluding, ()) == ["on-delta", "later"]
+    assert http("GET", "/api/v1/campaigns/later")[1]["campaign"]["login"] is None
+
+
+def test_a_cancel_of_a_job_on_a_removed_cluster_waits_for_the_cluster(delta):
+    campaigns.create(delta)
+    remote = FakeSlurm()
+    on("delta", staging.stage_next, adapter=remote)
+    on("delta", campaigns.Worker(adapter=remote, refresh_catalog=lambda: None).run_pass)
+    remove("delta")
+
+    class Closed(FakeSlurm):
+        def cancel(self, job_ids):
+            raise cluster_access.LoginClosed("delta")
+    campaign = campaigns.cancel("on-delta", adapter=Closed())
+    assert campaign["state"] == "cancelling" and campaign["error"] is None
+    assert "not configured" in http("GET", "/api/v1/campaigns/on-delta")[1]["campaign"]["login"]
+
+
+def test_a_direct_cancel_at_a_closed_login_records_no_error(delta):
+    campaigns.create(delta)
+    remote = FakeSlurm()
+    on("delta", staging.stage_next, adapter=remote)
+    on("delta", campaigns.Worker(adapter=remote, refresh_catalog=lambda: None).run_pass)
+
+    class Closed(FakeSlurm):
+        def cancel(self, job_ids):
+            raise cluster_access.LoginClosed("delta")
+    campaign = campaigns.cancel("on-delta", adapter=Closed())
+    assert campaign["state"] == "cancelling" and campaign["error"] is None
+
+
+@pytest.mark.parametrize("upload, tried", [(False, ["first"]), (True, ["first", "second"])], ids=["staging", "drive"])
+def test_a_closed_login_stops_result_staging_but_not_the_drive_upload(tmp_data_dir, monkeypatch, upload, tried):
+    """A lane has one cluster with a manual login. Result staging needs it for each record, a Drive upload only sometimes."""
+    from controller import result_archive
+    records = [{"campaign_id": name, "task_id": "t", "attempt": 1, "state": "pending"} for name in ("first", "second")]
+    monkeypatch.setattr(store, "archive_queue", lambda states, *args, **kwargs: records)
+    monkeypatch.setattr(store, "archive_keys", lambda states, **kwargs: [record["campaign_id"] for record in records])
+    monkeypatch.setattr(store, "archive_record", lambda key, states, **kwargs: next(r for r in records if r["campaign_id"] == key))
+    monkeypatch.setattr(store, "worker_read", lambda name: {"id": name, "spec": {"backend": {"ssh_host": "delta"}},
+                                                            "tasks": [{"task_id": "t", "attempt": 1, "state": "fetching"}]})
+    seen = []
+
+    def work(adapter, campaign, *args):
+        seen.append(campaign["id"])
+        if campaign["id"] == "first":
+            raise cluster_access.LoginClosed("delta")
+    monkeypatch.setattr(result_archive, "_stage", work)
+    monkeypatch.setattr(result_archive, "_deliver", work)
+    result_archive.process(lambda campaign: None, upload=upload)
+    assert seen == tried
+
+
+def laneless(delta, archive="local", manifest=()):
+    """A campaign of delta with one submitted attempt, one asset, and a quota pool, after delta was removed."""
+    campaigns.create(delta)
+    remote = FakeSlurm()
+    on("delta", staging.stage_next, adapter=remote)
+    on("delta", campaigns.Worker(adapter=remote, refresh_catalog=lambda: None).run_pass)
+    store.request_archive("on-delta", "model-a", 1, state=archive, manifest=manifest)
+    with store._write() as con:
+        con.execute("UPDATE campaigns SET spec=json_set(spec,'$.backend.assets',json(?),'$.backend.quota_pool','example-pool','$.storage_bytes',7)"
+                    " WHERE id='on-delta'", (json.dumps([{"sha256": "a" * 64, "size_bytes": 5}]),))
+    remove("delta")
+
+
+def test_the_default_lane_uploads_the_local_results_of_a_campaign_without_a_lane(delta, monkeypatch):
+    from controller import result_archive
+    laneless(delta)
+    delivered = []
+    monkeypatch.setattr(result_archive, "_deliver", lambda adapter, campaign, record: delivered.append(campaign["id"]))
+    result_archive.process(lambda campaign: None, upload=True)
+    assert delivered == ["on-delta"]
+
+
+def test_the_assets_of_a_campaign_without_a_lane_stay_pinned(delta):
+    laneless(delta)
+    assert "a" * 64 in store.asset_uses(0)[0]
+
+
+def test_each_kind_of_query_follows_one_rule_for_a_campaign_without_a_lane(delta, setup):
+    """The table in the docstring of campaign_store._mine."""
+    spec, _ = setup
+    laneless(delta)
+    remote_work = {"admission": store.identities_excluding(()), "staging": store.staging_queue(time.time()),
+                   "capacity": {task["campaign_id"] for task in store.tasks_in_states(campaigns.lifecycle.IN_SLURM)},
+                   "results": {record["campaign_id"] for record in store.archive_queue(("local",))}}
+    assert not any("on-delta" in found for found in remote_work.values()), remote_work
+    assert [record["campaign_id"] for record in store.archive_queue(("local",), local=True)] == ["on-delta"]
+    assert "a" * 64 in store.asset_uses(0)[0] and store.at_root(DELTA["remote_root"]) == ["on-delta"]
+    assert store.storage_reservations()["example-pool"] == 7
+    with pytest.raises(Conflict):
+        campaigns.create({**spec, "campaign_id": "on-delta"})
+
+
+def item(route):
+    return {"path": "results.jsonl", "size_bytes": 1, "sha256": "c" * 64, "route": route, "verified": True, "drive_id": "example"}
+
+
+def deliver_unless_closed(delivered, login):
+    """A Drive upload: an item of Route B is verified through the cluster."""
+    def deliver(adapter, campaign, record):
+        if any(entry["route"] == "B" for entry in record["manifest"]) and login["closed"]:
+            raise cluster_access.LoginClosed(campaign["spec"]["backend"]["ssh_host"])
+        delivered.append((campaign["id"], record["attempt"]))
+        store.update_archive(record, "verified")
+    return deliver
+
+
+def test_33_refused_records_let_a_later_record_run_and_run_when_the_login_opens(delta, ssh_tools, monkeypatch):
+    from controller import result_archive
+    campaigns.create(delta)
+    with store._write() as con:
+        con.executemany("INSERT INTO attempts(campaign_id,task_id,attempt) VALUES('on-delta','model-a',?)", [(n,) for n in range(1, 35)])
+    for attempt in range(1, 35):
+        store.request_archive("on-delta", "model-a", attempt, state="local", manifest=[item("B" if attempt < 34 else "A")])
+    delivered, login = [], {"closed": True}
+    monkeypatch.setattr(result_archive, "_deliver", deliver_unless_closed(delivered, login))
+    ssh_tools.respond("ssh -O", {"rc": 255})
+    on("delta", result_archive.process, lambda campaign: None, upload=True)
+    assert delivered == [("on-delta", 34)]
+    login["closed"] = False
+    ssh_tools.respond("ssh -O", {"rc": 0})
+    for _ in range(2):
+        on("delta", result_archive.process, lambda campaign: None, upload=True)
+    assert sorted(attempt for _, attempt in delivered) == list(range(1, 35))
+
+
+def storage_of(identity, path, pool, asset=None):
+    with store._write() as con:
+        con.execute("UPDATE campaigns SET spec=json_set(spec,'$.backend.remote_root',?,'$.backend.quota_pool',?,'$.backend.assets',json(?),"
+                    "'$.storage_bytes',0,'$.result_bytes',0,'$.backend.managed_storage',json('{\"results\":{\"quota_pool\":\"results\"}}'))"
+                    " WHERE id=?", (path, pool, json.dumps([asset] if asset else []), identity))
+
+
+def test_a_new_asset_in_one_pool_hides_no_charge_in_another_pool_with_the_same_path(delta, setup, monkeypatch):
+    spec, _ = setup
+    campaigns.create(spec)
+    campaigns.create(delta)
+    asset = {"sha256": "d" * 64, "size_bytes": 5}
+    storage_of("on-delta", "/work/example/scratch", "pool-a", asset)
+    storage_of("study", "/work/example/scratch", "pool-b")
+    with store._write() as con:
+        con.execute("INSERT INTO staging_claims(campaign_id,slot,started) VALUES('study',1,1)")
+    monkeypatch.setattr(managed_storage, "_quota", lambda command, location, kind: (10**9, 0, 1))
+    scratch = {"path": "/work/example/scratch", "quota_pool": "pool-b", "quota_anchor": "/work/example", "eligible": True, "headroom_bytes": 0}
+    with pytest.raises(CampaignError, match="insufficient quota"):
+        managed_storage.reserve_asset_replacement("study", scratch, asset, "fence", None)
+    assert sorted(store.at_root(scratch["path"])) == ["on-delta", "study"]  # Protection: the path alone.
+
+
+def test_one_pool_on_two_clusters_with_one_path_shares_its_assets(delta, setup):
+    spec, _ = setup
+    campaigns.create(spec)
+    campaigns.create(delta)
+    asset = {"sha256": "d" * 64, "size_bytes": 5}
+    storage_of("on-delta", "/work/example/scratch", "pool-a", asset)
+    storage_of("study", "/work/example/scratch", "pool-a")
+    scratch = {"path": "/work/example/scratch", "quota_pool": "pool-a"}
+    assert store.active_assets(scratch) == on("delta", store.active_assets, scratch) == {"d" * 64}
+    assert sorted(store.at_root(scratch["path"])) == ["on-delta", "study"]
+
+
+def test_two_pools_with_one_path_and_digest_each_charge_the_asset(delta, setup, monkeypatch):
+    spec, _ = setup
+    campaigns.create(spec)
+    campaigns.create(delta)
+    asset = {"sha256": "d" * 64, "size_bytes": 5}
+    storage_of("on-delta", "/work/example/scratch", "pool-a", asset)
+    storage_of("study", "/work/example/scratch", "pool-b", asset)
+    assert store.storage_reservations() == {"pool-a": 5, "pool-b": 5, "results": 0}
+    monkeypatch.setattr(managed_storage, "_quota", lambda command, location, kind: (10**9, 0, 5))
+    scratch = {"path": "/work/example/scratch", "quota_pool": "pool-b", "quota_anchor": "/work/example", "eligible": True, "headroom_bytes": 0}
+    assert "insufficient quota" in managed_storage._fit("scratch", scratch, 1, store.storage_reservations(), None)
+
+
+def queued(routes):
+    """One result record for each route, in this order, of the campaign on-delta."""
+    with store._write() as con:
+        con.executemany("INSERT INTO attempts(campaign_id,task_id,attempt) VALUES('on-delta','model-a',?)", [(n,) for n in range(1, len(routes) + 1)])
+    for attempt, route in enumerate(routes, 1):
+        store.request_archive("on-delta", "model-a", attempt, state="local", manifest=[item(route)])
+
+
+def test_a_pass_finds_every_ready_upload_after_31_refused_ones(delta, ssh_tools, monkeypatch):
+    from controller import result_archive
+    campaigns.create(delta)
+    queued(["B"] * 31 + ["A"] * 4)
+    delivered = []
+    monkeypatch.setattr(result_archive, "_deliver", deliver_unless_closed(delivered, {"closed": True}))
+    ssh_tools.respond("ssh -O", {"rc": 255})
+    on("delta", result_archive.process, lambda campaign: None, upload=True)
+    assert [attempt for _, attempt in delivered] == [32, 33, 34, 35]
+
+
+def test_a_pass_works_on_32_records_in_queue_order_and_the_next_pass_on_the_rest(delta, monkeypatch):
+    from controller import result_archive
+    campaigns.create(delta)
+    queued(["A"] * 40)
+    delivered = []
+    monkeypatch.setattr(result_archive, "_deliver", deliver_unless_closed(delivered, {"closed": False}))
+    on("delta", result_archive.process, lambda campaign: None, upload=True)
+    assert [attempt for _, attempt in delivered] == list(range(1, 33))
+    on("delta", result_archive.process, lambda campaign: None, upload=True)
+    assert [attempt for _, attempt in delivered] == list(range(1, 41))

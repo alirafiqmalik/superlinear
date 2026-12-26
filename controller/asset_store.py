@@ -1,4 +1,4 @@
-"""Keep pinned assets in the operator's persistent Unity storage: home first, PI when home is full.
+"""Keep pinned assets in the operator's persistent cluster storage: home first, PI when home is full.
 
 An asset leaves Unity only when no campaign used it for `asset_idle_seconds`, and only after a
 verified copy exists in private Drive. The next campaign that needs it brings it back.
@@ -18,30 +18,40 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
 from lib import paths
-from controller import campaign_contract as contract, campaign_store, campaigns, cluster_access, clusters, events
-from controller import drive_catalog, drive_layout, managed_assets, managed_storage, result_archive
+from controller import campaign_contract as contract, campaign_store, campaigns, catalog as cluster_catalog, cluster_access, clusters, events
+from controller import bundle_storage, drive_catalog, drive_layout, managed_assets, managed_storage, result_archive
 
 ROLES = ("home", "pi")
 _LOCK = "asset-import.lock"
 _ERRORS = (ValueError, OSError, RuntimeError, subprocess.SubprocessError)
+# An Apptainer image names its CPU type after the 32 bytes of its launcher, the magic, and the version.
 _DESCRIBE = """\
 import hashlib, os, stat, sys
 with os.fdopen(os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
     if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
         sys.exit("not a regular file")
+    header = stream.read(47)
+    cpu = {b"02": "x86_64", b"04": "aarch64"}.get(header[45:47], "-") if header[32:41] == b"SIF_MAGIC" else "-"
+    stream.seek(0)
     digest = hashlib.sha256()
     for block in iter(lambda: stream.read(1024 * 1024), b""):
         digest.update(block)
-    print(digest.hexdigest(), stream.tell())
+    print(digest.hexdigest(), stream.tell(), cpu)
 """
 
 
 @contextlib.contextmanager
-def _exclusive(name):
-    with result_archive._exclusive(name) as acquired:
-        if not acquired:
+def _exclusive(name, wait=2):
+    """The lock, or Unavailable. The wait lets a short reader of the import claim of another cluster pass."""
+    deadline = time.monotonic() + wait
+    while True:
+        with result_archive._exclusive(name) as acquired:
+            if acquired:
+                yield
+                return
+        if time.monotonic() >= deadline:
             raise contract.Unavailable("another asset or Drive transfer is active")
-        yield
+        time.sleep(0.05)
 
 
 def _drive(config):
@@ -86,13 +96,22 @@ def _claim_path():
     return clusters.directory() / "asset-import.json"
 
 
-def reservations():
-    """Journal reservations plus the asset copy that runs now. Call under campaigns.lock."""
-    reserved = Counter(campaign_store.storage_reservations())
-    with result_archive._exclusive(_LOCK) as idle:
-        if not idle:
-            with contextlib.suppress(FileNotFoundError, ValueError):
-                reserved.update(json.loads(_claim_path().read_text()))
+def _imports(lanes):
+    """The bytes of the asset copies that run now in these lanes. A pool name is one quota on all clusters."""
+    reserved = Counter()
+    for cluster in lanes:
+        with clusters.lane(cluster), result_archive._exclusive(_LOCK) as idle:
+            if not idle:
+                with contextlib.suppress(FileNotFoundError, ValueError):
+                    reserved.update(json.loads(_claim_path().read_text()))
+    return reserved
+
+
+def reservations(running=None):
+    """Journal reservations plus the asset copies that run now on all clusters. Call under campaigns.lock.
+    `running` is a campaign whose run files are already on the cluster (campaign_store.storage_reservations)."""
+    reserved = Counter(campaign_store.storage_reservations(running))
+    reserved.update(_imports([None, *clusters.others()]))
     return dict(reserved)
 
 
@@ -102,8 +121,10 @@ def _placed(config, asset, adapter):
     import lock. Yields the role. A verified file in home, or in PI when home is full, needs no space."""
     reasons = []
     with campaigns.lock():
-        reserved = campaign_store.storage_reservations()
-        for role in ROLES:
+        others = [cluster for cluster in [None, *clusters.others()] if cluster != clusters.current()]
+        reserved = Counter(campaign_store.storage_reservations())
+        reserved.update(_imports(others))
+        for role in filter(config.get, ROLES):
             location = config[role]
             if not location["eligible"]:
                 reasons.append(f"{role} is ineligible")
@@ -111,14 +132,23 @@ def _placed(config, asset, adapter):
             if managed_assets.verified_cache(adapter.command, location["path"], [asset]):
                 claim = {}
                 break
-            reason = managed_storage._fit(role, location, asset["size_bytes"], reserved, adapter.command)
+            measured = []
+            reason = managed_storage._fit(role, location, asset["size_bytes"], reserved, adapter.command, measured)
             if not reason:
                 claim = {location["quota_pool"]: asset["size_bytes"]}
                 break
             reasons.append(reason)
         else:
             raise contract.Unavailable("no persistent location fits the asset: " + ", ".join(reasons))
-        paths.write_json(_claim_path(), claim)
+        with bundle_storage.lock():
+            # An acceptance on another cluster can reserve the same free bytes during the measurement.
+            if claim:
+                again = Counter(campaign_store.storage_reservations())
+                again.update(_imports(others))
+                failure = measured[0](again)
+                if failure:
+                    raise contract.Unavailable("no persistent location fits the asset: " + failure)
+            paths.write_json(_claim_path(), claim)
     try:
         yield role
     finally:
@@ -132,7 +162,7 @@ def _cached(location, asset):
 def _store(config, asset, adapter, upload, copies=()):
     """One verified persistent copy at the place the policy gives. Returns its role and how it got there."""
     with _placed(config, asset, adapter) as role:
-        others = [config[name] for name in (*ROLES, "scratch") if name != role and config[name]["eligible"]]
+        others = [config[name] for name in filter(config.get, (*ROLES, "scratch")) if name != role and config[name]["eligible"]]
         found = [_cached(location, asset) for location in others
                  if managed_assets.verified_cache(adapter.command, location["path"], [asset])]
         return role, managed_assets.publish(adapter, config[role]["path"], asset,
@@ -160,7 +190,7 @@ def _activate(settings, replacements, expected):
 
 def _drop_other_copies(config, asset, role, adapter):
     """After the catalog names one location, remove the same file from the other persistent root."""
-    for name in ROLES:
+    for name in filter(config.get, ROLES):
         location = config[name]
         if name == role or not location["eligible"]:
             continue
@@ -271,8 +301,31 @@ def publish(names, *, backup=None, activate=False):
     return [{**record, "location": roles[record["name"]]} for record in managed_assets.public(remote)]
 
 
+def _cpu_type(name, kind, digest, image, nodes):
+    """The CPU type of a program on a cluster that is not the default: what an image names, else the one of the nodes.
+    The same file cannot be a program for two CPU types."""
+    if not clusters.current() or kind not in ("image", "runtime"):
+        return None
+    if kind == "image" and image == "-":
+        raise contract.CampaignError(f"managed asset {name} is no Apptainer SIF image that names its CPU type. "
+                                     "Build a SIF image for the CPU type of this cluster, then register it again.")
+    if kind == "runtime" and len(nodes) != 1:
+        found = ", ".join(sorted(nodes)) or "no CPU type"
+        raise contract.CampaignError(f"the Catalog gives {found} for the nodes of cluster {clusters.current()!r}, so runtime "
+                                     f"{name} has no CPU type. Run POST /api/v1/backend/probe?cluster={clusters.current()}, "
+                                     "then register it again.")
+    found = image if kind == "image" else next(iter(nodes))
+    for other in clusters.others():
+        with clusters.lane(other):
+            entries = campaigns.settings()["managed_storage"].get("assets", {}).values()
+        for entry in entries:
+            if entry["sha256"] == digest and entry.get("cpu_type", found) != found:
+                raise contract.Conflict(f"managed asset {name} is a program for {entry['cpu_type']} CPUs on cluster {other!r}")
+    return found
+
+
 def register(name, kind, source, *, format=None):
-    """Pin a file that is already on Unity as a new asset. The copy stays inside the cluster."""
+    """Pin a file that is already on the cluster as a new asset. The copy stays inside the cluster."""
     settings = campaigns.settings()
     config = managed_storage.parse(settings["managed_storage"])
     if not config:
@@ -281,11 +334,16 @@ def register(name, kind, source, *, format=None):
         raise contract.CampaignError("the Unity source must be a canonical absolute path")
     adapter = campaigns.slurm_adapter(live=settings)
     result = adapter.command(shlex.join(["python3", "-I", "-S", "-c", _DESCRIBE, source]), timeout=3600)
-    match = re.fullmatch(r"([a-f0-9]{64}) ([0-9]+)\s*", result.stdout)
+    match = re.fullmatch(r"([a-f0-9]{64}) ([0-9]+) (-|x86_64|aarch64)\s*", result.stdout)
     if result.returncode or not match:
         raise contract.Unavailable("the Unity source cannot be read: " + result.stderr.strip()[-180:])
     entry = {"kind": kind, "source": "unity", "sha256": match[1], "size_bytes": int(match[2]),
              **({"format": format} if format else {})}
+    nodes = managed_assets.cpu_types(cluster_catalog.load(), settings)
+    cpu_type = _cpu_type(name, kind, match[1], match[3], nodes)
+    if cpu_type:
+        entry["cpu_type"] = cpu_type
+        managed_assets.require_cpu_type([{"name": name, "cpu_type": cpu_type}], nodes)
     current = config.get("assets", {}).get(name)
     if current and any(current.get(k) != entry.get(k) for k in ("kind", "sha256", "size_bytes", "format")):
         raise contract.Conflict(f"managed asset {name} already pins a different file")
@@ -393,17 +451,19 @@ def main():
     parser.add_argument("names", nargs="+")
     parser.add_argument("--backup", metavar="PROJECT", help="also verify a private Drive backup")
     parser.add_argument("--activate", action="store_true", help="switch selected catalog entries after verification")
-    parser.add_argument("--from-unity", metavar="PATH", help="pin this file, already on Unity, as a new asset")
+    parser.add_argument("--cluster", metavar="NAME", help="a configured cluster, if it is not the default one")
+    parser.add_argument("--from-unity", "--from-cluster", metavar="PATH", help="pin this file, already on the cluster, as a new asset")
     parser.add_argument("--kind", choices=sorted(managed_assets._KINDS), help="the kind of a new asset")
     parser.add_argument("--squashfs", action="store_true", help="the new asset is a squashfs directory image")
     args = parser.parse_args()
     if args.from_unity and (len(args.names) != 1 or not args.kind or args.backup or args.activate):
         parser.error("--from-unity takes one name and --kind, and activates it")
     try:
-        if args.from_unity:
-            verified = register(args.names[0], args.kind, args.from_unity, format="squashfs" if args.squashfs else None)
-        else:
-            verified = publish(args.names, backup=args.backup, activate=args.activate)
+        with clusters.lane(clusters.find(args.cluster) if args.cluster else None):
+            if args.from_unity:
+                verified = register(args.names[0], args.kind, args.from_unity, format="squashfs" if args.squashfs else None)
+            else:
+                verified = publish(args.names, backup=args.backup, activate=args.activate)
     except subprocess.SubprocessError:
         parser.error("asset transfer failed or timed out")
     except (OSError, RuntimeError, ValueError) as error:

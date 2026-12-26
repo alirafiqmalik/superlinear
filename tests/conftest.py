@@ -99,4 +99,6 @@ def ssh_tools(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("PATH", f"{d}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("UNITY_TEST_TOOLS", str(d))
     monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    from controller import cluster_access
+    monkeypatch.setattr(cluster_access, "_closed_hosts", set())  # Each test starts without a known closed login.
     return handle

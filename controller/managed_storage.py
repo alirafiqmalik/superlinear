@@ -6,14 +6,16 @@ import subprocess
 import time
 from itertools import combinations
 
-from controller import campaign_contract as contract, storage_placement, storage_scan
+from controller import campaign_contract as contract, clusters, storage_placement, storage_scan
 
 SCRATCH_CAP_BYTES = 15_000_000_000_000
 COMMON_KEYS = {"path", "quota_anchor", "quota_pool", "headroom_bytes", "eligible"}
 
 
 def _location(raw, name):
-    required = COMMON_KEYS | ({"expires_at", "margin_seconds"} if name == "scratch" else set())
+    # Only the default cluster has a scratch lease and known mounts.
+    leased = name == "scratch" and not clusters.current()
+    required = COMMON_KEYS | ({"expires_at", "margin_seconds"} if leased else set())
     optional = {"buffer_percent"} if name == "home" else set()
     if not isinstance(raw, dict) or required - raw.keys() or raw.keys() - required - optional:
         raise contract.CampaignError(f"invalid managed_storage.{name} fields")
@@ -28,13 +30,13 @@ def _location(raw, name):
         raise contract.CampaignError(f"{label}.eligible must be boolean")
     value = dict(raw)
     mount = {"scratch": r"scratch[0-9]*", "home": "home", "pi": "work"}[name]
-    if not re.fullmatch(mount, anchor.parts[1]):
+    if not clusters.current() and not re.fullmatch(mount, anchor.parts[1]):
         raise contract.CampaignError(f"{label} has the wrong quota anchor mount")
     if name == "pi" and len(anchor.parts) < 4:
         raise contract.CampaignError(f"{label} quota anchor must be inside an owned allocation folder")
     if name == "home" and len(path.parts) < 4:
         raise contract.CampaignError(f"{label} path must be a dedicated directory under home")
-    if name == "scratch":
+    if leased:
         contract._positive(value["expires_at"], f"{label}.expires_at", 2**53 - 1)
         contract._positive(value["margin_seconds"], f"{label}.margin_seconds", 2**31 - 1, 0)
     if name == "home":
@@ -42,20 +44,31 @@ def _location(raw, name):
     return value
 
 
+def _nested(left, right):
+    left, right = (storage_placement._path(value, "path") for value in (left, right))
+    return left.is_relative_to(right) or right.is_relative_to(left)
+
+
 def parse(raw):
+    """The managed storage of this thread's cluster. The default cluster has scratch with a lease, home, and pi, each
+    with its own quota. Another cluster has scratch without a lease and pi, which can share one quota and can be the
+    same directory on several clusters. Its results go to the Drive of the default cluster."""
     if raw == {}:
         return {}
-    required = {"scratch", "home", "pi"}
-    if not isinstance(raw, dict) or required - raw.keys() or raw.keys() - required - {"assets", "drive"}:
-        raise contract.CampaignError("managed_storage must specify scratch, home and pi")
+    default = not clusters.current()
+    roles = ("scratch", "home", "pi") if default else ("scratch", "pi")
+    if not isinstance(raw, dict) or set(roles) - raw.keys() or raw.keys() - {*roles, "assets", *(["drive"] if default else [])}:
+        raise contract.CampaignError("managed_storage must specify scratch, home and pi" if default else
+                                     "managed_storage of this cluster takes scratch, pi, and optional assets")
     contract.reject_credentials(raw)
-    value = {name: _location(raw[name], name) for name in ("scratch", "home", "pi")}
+    value = {name: _location(raw[name], name) for name in roles}
     for left, right in combinations(value.values(), 2):
-        left_anchor = storage_placement._path(left["quota_anchor"], "quota_anchor")
-        right_anchor = storage_placement._path(right["quota_anchor"], "quota_anchor")
-        if (left["quota_pool"] == right["quota_pool"] or left_anchor.is_relative_to(right_anchor)
-                or right_anchor.is_relative_to(left_anchor)):
+        one_quota = left["quota_pool"] == right["quota_pool"]
+        if default and one_quota or not one_quota and _nested(left["quota_anchor"], right["quota_anchor"]):
             raise contract.CampaignError("managed scratch, home, and PI require independent quota pools")
+        if one_quota and (_nested(left["path"], right["path"])
+                          or any(left[key] != right[key] for key in ("quota_anchor", "headroom_bytes"))):
+            raise contract.CampaignError("locations with one quota_pool need the same quota_anchor and headroom_bytes, and separate paths")
     from controller import result_archive
     drive = raw.get("drive", {})
     if isinstance(drive, dict) and drive.keys() <= {"retention_seconds"}:
@@ -75,11 +88,11 @@ def parse(raw):
                 raise contract.CampaignError("managed asset format must be squashfs, and an image has no format")
             if entry.keys() - {"format"} == {"kind", "path", "sha256", "size_bytes"}:
                 continue
-            optional = {"backup", "format", "location", "published_at", "retired_at"}
+            optional = {"backup", "format", "location", "published_at", "retired_at"} | (set() if default else {"cpu_type"})
             if entry.get("source") != "unity" or entry.keys() - optional != {"kind", "source", "sha256", "size_bytes"}:
                 raise contract.CampaignError("managed_storage.assets must contain only pinned asset records")
-            if entry.get("location", "pi") not in ("home", "pi"):
-                raise contract.CampaignError("a persistent asset location must be home or pi")
+            if entry.get("location", "pi") not in roles[1:]:
+                raise contract.CampaignError(f"a persistent asset location must be {' or '.join(roles[1:])}")
             for key in ("published_at", "retired_at"):
                 if key in entry:
                     contract._positive(entry[key], f"managed asset {key}", 2**53 - 1)
@@ -131,7 +144,7 @@ def declaration(config, spec, bundle_size):
     result_bytes = contract._positive(spec.get("result_bytes"), "result_bytes", 2**63 - 1)
     assets = managed_assets.resolve(config.get("assets", {}), spec, config=config)
     managed_assets.require_pins(spec, assets)
-    closed = {config[role]["path"]: role for role in ("home", "pi") if not config[role]["eligible"]}
+    closed = {config[role]["path"]: role for role in ("home", "pi") if role in config and not config[role]["eligible"]}
     for asset in assets:
         if asset.get("unity_root") in closed:
             raise contract.Unavailable(f"managed asset {asset['name']} is in the {closed[asset['unity_root']]} "
@@ -150,17 +163,26 @@ def _quota(command, location, kind):
     if result.returncode or not re.fullmatch(r"[0-9]{1,39}( [0-9]{1,39}){2}", value):
         return None
     total, used, available = map(int, value.split())
-    if total <= 0 or used + available > total or kind == "scratch" and total > SCRATCH_CAP_BYTES:
+    if total <= 0 or used + available > total or kind == "scratch" and not clusters.current() and total > SCRATCH_CAP_BYTES:
         return None
     return total, used, available
 
 
-def _fit(kind, location, budget, reserved, command):
+def _fit(kind, location, budget, reserved, command, measured=None):
+    """Why the location cannot take budget more bytes, or "". With a list in measured, a location that fits adds
+    a check of the same reading against later reservations."""
     if not location["eligible"]:
         return f"{kind} is ineligible"
     quota = _quota(command, location, kind)
     if quota is None:
         return f"{kind} writable directory quota could not be verified"
+    failure = _room(kind, location, budget, reserved, quota)
+    if measured is not None and not failure:
+        measured.append(lambda now: _room(kind, location, budget, now, quota))
+    return failure
+
+
+def _room(kind, location, budget, reserved, quota):
     total, used, available = quota
     demand = budget + reserved.get(location["quota_pool"], 0)
     if demand + location["headroom_bytes"] > available:
@@ -170,19 +192,21 @@ def _fit(kind, location, budget, reserved, command):
     return ""
 
 
-def select(config, scratch_bytes, result_bytes, assets, reserved, active_assets, command, *, walltime_seconds=0):
+def select(config, scratch_bytes, result_bytes, assets, reserved, active_assets, command, *, walltime_seconds=0, measured=None):
     scratch = config["scratch"]
     _require_lease(scratch, time.time(), walltime_seconds)
     incremental = {asset["sha256"]: asset["size_bytes"] for asset in assets
                    if not asset.get("cache_hit") and asset["sha256"] not in active_assets}
-    failure = _fit("scratch", scratch, scratch_bytes + sum(incremental.values()), reserved, command)
+    demand = scratch_bytes + sum(incremental.values())
+    failure = _fit("scratch", scratch, demand, reserved, command, measured)
     if failure:
         raise contract.Unavailable(failure)
-    reason = _fit("home", config["home"], result_bytes, reserved, command)
+    reason = _fit("home", config["home"], result_bytes, reserved, command, measured) if "home" in config else "no home location"
     selected = "home"
     if reason:
         selected = "pi"
-        failure = _fit("pi", config["pi"], result_bytes, reserved, command)
+        shared = demand if config["pi"]["quota_pool"] == scratch["quota_pool"] else 0
+        failure = _fit("pi", config["pi"], shared + result_bytes, reserved, command, measured)
         if failure:
             raise contract.Unavailable(f"no result staging pool fits ({reason}, {failure})")
     _require_lease(scratch, time.time(), walltime_seconds)
@@ -198,20 +222,25 @@ def verify_result_capacity(results, reserved, command):
 
 def reserve_asset_replacement(identity, scratch, asset, fence, command):
     """Check and reserve the space of a cached asset that disappeared, before its upload. The campaign
-    lock covers both steps, so no acceptance counts the same free space. The upload itself needs no
-    lock: its bytes stay reserved in the staging claim."""
-    from controller import campaign_store as store, campaigns
+    lock keeps out the acceptances of this cluster. Another cluster can share the pool and reserve
+    during the slow measurement, so the reservations are read again under bundle_storage.lock, which
+    also covers the reservation. The upload itself needs no lock: its bytes stay reserved in the
+    staging claim."""
+    from controller import asset_store, bundle_storage, campaign_store as store, campaigns
     with campaigns.lock():
-        increment = 0 if asset["sha256"] in store.active_assets(scratch["path"]) else asset["size_bytes"]
-        failure = _fit("scratch", scratch, increment, store.storage_reservations(), command)
-        if failure:
-            raise contract.CampaignError(failure)
-        store.reserve_replacement(identity, asset["sha256"], fence)
+        increment = 0 if asset["sha256"] in store.active_assets(scratch) else asset["size_bytes"]
+        measured = []
+        failure = _fit("scratch", scratch, increment, asset_store.reservations(), command, measured)
+        with bundle_storage.lock():
+            failure = failure or "".join(check(asset_store.reservations()) for check in measured)
+            if failure:
+                raise contract.CampaignError(failure)
+            store.reserve_replacement(identity, asset["sha256"], fence)
 
 
 def _require_lease(scratch, now, walltime_seconds):
     duration = ((walltime_seconds + 59) // 60) * 60
-    if not scratch["eligible"] or now + duration + scratch["margin_seconds"] >= scratch["expires_at"]:
+    if not scratch["eligible"] or "expires_at" in scratch and now + duration + scratch["margin_seconds"] >= scratch["expires_at"]:
         raise contract.Unavailable("scratch lease does not cover the attempt and expiry margin")
 
 
@@ -224,7 +253,7 @@ def refresh_lease(backend, live, now, walltime_seconds):
     if any(current.get(key) != frozen[key] for key in ("path", "quota_anchor", "quota_pool")):
         raise contract.CampaignError("configure the same scratch workspace before starting another attempt")
     _require_lease(current, now, walltime_seconds)
-    config["scratch"] = {**frozen, **{key: current[key] for key in ("expires_at", "margin_seconds")}}
+    config["scratch"] = {**frozen, **{key: current[key] for key in ("expires_at", "margin_seconds") if key in current}}
 
 
 def job_guard(backend, walltime_seconds):
@@ -233,6 +262,6 @@ def job_guard(backend, walltime_seconds):
         return ""
     lease = config["scratch"]
     path = shlex.quote(lease["path"])
-    last_start = lease["expires_at"] - lease["margin_seconds"] - walltime_seconds
-    return (f'test -d {path} && ! test -L {path} && test -O {path} && test "$(date +%s)" -lt {last_start}'
+    in_time = f' && test "$(date +%s)" -lt {lease["expires_at"] - lease["margin_seconds"] - walltime_seconds}' if "expires_at" in lease else ""
+    return (f'test -d {path} && ! test -L {path} && test -O {path}{in_time}'
             ' || { echo "Scratch workspace unavailable or lease cannot cover attempt" >&2; exit 1; }')

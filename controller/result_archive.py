@@ -131,7 +131,8 @@ def _staging_budget(campaign, record, results, adapter, actual):
     with campaigns.lock():
         remaining = campaign["spec"]["result_bytes"] - store.consumed_result_budget(campaign["id"])
         additional = max(0, actual - remaining) if record["attempt"] > 1 else 0
-        reserved = store.storage_reservations().get(results["quota_pool"], 0)
+        from controller import asset_store
+        reserved = asset_store.reservations(running=campaign["id"]).get(results["quota_pool"], 0)
         managed_storage.verify_result_capacity(results, reserved + additional, adapter.command)
         if additional:
             store.reserve_retry_bytes(record, additional)
@@ -185,11 +186,13 @@ def _stage(adapter, campaign, task, record):
             if manifest != expected:
                 raise ValueError("unverified result snapshot")
         except Exception as exc:
-            if record["state"] == "protected":
+            if record["state"] == "protected" or isinstance(exc, cluster_access.LoginClosed):
                 raise
             blocked = _cause(exc)
             manifest = expected
             target = source
+        if clusters.current():
+            manifest = [{**item, "cluster": clusters.current()} for item in manifest]
         if not blocked:
             record["manifest"] = manifest
             store.update_archive(record, "staged")
@@ -328,36 +331,66 @@ def _discard_transfer(record):
             events.record("result-archive-error", "retained unexpected transfer file", ok=False)
 
 
+BATCH = 32
+
+
 def process(adapter_for, *, upload=False, due_only=False):
-    """Separate queues keep a slow or unavailable Drive from delaying retrieval or Slurm."""
+    """Separate queues keep a slow or unavailable Drive from delaying retrieval or Slurm. A pass works on at most
+    BATCH records. Result staging needs the login for each record, so a closed login ends its pass. A Drive upload
+    that a closed login or a missing lane refuses (cluster_access.one_pass) is skipped and does not count."""
     states = ("local",) if upload else ("pending", "staged", "protected")
-    with _exclusive("drive.lock" if upload else "staging.lock") as available:
+    with _exclusive("drive.lock" if upload else "staging.lock") as available, cluster_access.one_pass():
         if not available:
             return
-        for record in store.archive_queue(states, due_only=due_only):
+        done = 0
+        for record in _queue(states, due_only) if upload else store.archive_queue(states, BATCH, due_only=due_only):
+            if done == BATCH:
+                break
             try:
-                campaign = store.worker_read(record["campaign_id"])
-                adapter = adapter_for(campaign)
+                _work(adapter_for, record, upload)
+            except cluster_access.LoginClosed:
+                # The record keeps its state and its retry time.
                 if upload:
-                    _deliver(adapter, campaign, record)
-                    if _stored(campaign) == "gdrive":
-                        _discard_transfer(record)
-                else:
-                    task = next(t for t in campaign["tasks"] if t["task_id"] == record["task_id"])
-                    if task["attempt"] != record["attempt"] or task["state"] != "fetching":
-                        raise contract.CampaignError("the attempt is not ready for staging")
-                    _stage(adapter, campaign, task, record)
-            except Exception as exc:
-                from controller.drive_transfer_remote import DriveTransferError, CODES
-                message = ("Drive unverified, retaining all copies" if upload else
-                           f"result staging or local verification failed: {_cause(exc)}. The scratch copy stays until its lease ends")
-                if upload and isinstance(exc, DriveTransferError) and exc.code in CODES:
-                    message += f" ({exc.code})"
-                    if exc.code in {"conflict", "verification", "input"}:
-                        message += ". Repair the archive and run --retry-drive"
-                        store.update_archive(record, "blocked", error=message)
-                        continue
-                store.update_archive(record, record["state"], error=message)
+                    continue
+                break
+            done += 1
+
+
+def _queue(states, due_only):
+    """The Drive queue as it is at the start of the pass, in its order. Each record loads at its turn, and one that
+    left the queue is skipped. So no change during the pass can skip or repeat a record."""
+    for key in store.archive_keys(states, due_only=due_only, local=True):
+        record = store.archive_record(key, states, due_only=due_only)
+        if record:
+            yield record
+
+
+def _work(adapter_for, record, upload):
+    try:
+        campaign = store.worker_read(record["campaign_id"])
+        adapter = adapter_for(campaign)
+        if upload:
+            _deliver(adapter, campaign, record)
+            if _stored(campaign) == "gdrive":
+                _discard_transfer(record)
+        else:
+            task = next(t for t in campaign["tasks"] if t["task_id"] == record["task_id"])
+            if task["attempt"] != record["attempt"] or task["state"] != "fetching":
+                raise contract.CampaignError("the attempt is not ready for staging")
+            _stage(adapter, campaign, task, record)
+    except cluster_access.LoginClosed:
+        raise
+    except Exception as exc:
+        from controller.drive_transfer_remote import DriveTransferError, CODES
+        message = ("Drive unverified, retaining all copies" if upload else
+                   f"result staging or local verification failed: {_cause(exc)}. The scratch copy stays until its lease ends")
+        if upload and isinstance(exc, DriveTransferError) and exc.code in CODES:
+            message += f" ({exc.code})"
+            if exc.code in {"conflict", "verification", "input"}:
+                message += ". Repair the archive and run --retry-drive"
+                store.update_archive(record, "blocked", error=message)
+                return
+        store.update_archive(record, record["state"], error=message)
 
 
 def run(stop, adapter_for, mode):
@@ -390,12 +423,14 @@ def _protect_running(adapter_for):
             continue
         scratch = policy["scratch"]
         lease = live if live.get("path") == scratch["path"] else scratch
-        if time.time() + lease["margin_seconds"] >= lease["expires_at"]:
+        if "expires_at" in lease and time.time() + lease["margin_seconds"] >= lease["expires_at"]:
             events.record("scratch-expiry", f"{identity} needs an immediate scratch renewal", ok=False)
         for task in campaign["tasks"]:
             if task["state"] == "running" and task["spec"].get("checkpoints"):
                 try:
                     checkpoint_recovery.preserve(adapter_for(campaign), campaign, task)
+                except cluster_access.LoginClosed:
+                    break  # The next pass after the login opens copies it.
                 except Exception:
                     events.record("checkpoint-error", f"{identity}/{task['task_id']} checkpoint copy failed", ok=False)
 
@@ -479,6 +514,8 @@ def reclaim_verified(adapter_for):
             continue
         try:
             reclaim(campaign, record["task_id"], record["attempt"], live=live, adapter=adapter_for(campaign), apply=True)
+        except cluster_access.LoginClosed:
+            break
         except Exception as exc:
             store.update_archive(record, record["state"], error=f"Unity copy retained: {exc}")
 
