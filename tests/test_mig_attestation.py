@@ -68,7 +68,7 @@ def test_mig_uses_allocated_uuid_and_slice_memory(tmp_path, expected, accepted):
         assert result["gpus"] == [{"uuid": "MIG-assigned", "name": "Blackwell",
                                   "memory_mb": 48000, "driver_version": "595.91.07"}]
     else:
-        assert result["error"] == "GPU memory mismatch"
+        assert result["error"] == "GPU memory mismatch: 48000 MiB"
 
 
 def test_mixed_mig_and_full_gpu_visibility_is_refused(tmp_path):
@@ -98,7 +98,7 @@ def test_plain_gpu_attestation_keeps_only_the_assigned_device(tmp_path):
 @pytest.mark.parametrize("kind,changes,error,kept", [
     ("count", {}, "visible GPU count differs from declared GPU count", 0),
     ("name", {"gpu_count": 2}, "GPU model mismatch: NVIDIA A100-PCIE-40GB", 1),
-    ("memory", {"expected_gpu_memory_mb": 81000}, "GPU memory mismatch", 0),
+    ("memory", {"expected_gpu_memory_mb": 81000}, "GPU memory mismatch: 81920 MiB", 0),
     ("uuid", {"expected_gpu_uuid": "GPU-z"}, "physical GPU UUID mismatch", 0),
 ], ids=["count", "name", "memory", "uuid"])
 def test_plain_gpu_mismatch_stops_the_job(tmp_path, kind, changes, error, kept):

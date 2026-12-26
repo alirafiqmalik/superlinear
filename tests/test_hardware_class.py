@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from controller import attestation, hardware_class
+from controller import attestation, gpu_idle, hardware_class
 from controller.campaign_slurm import script
 
 
@@ -46,13 +46,15 @@ DEVICE_ERROR = "GPU attestation does not satisfy the scientific hardware lock"
 @pytest.mark.parametrize("changes,record,expected", [
     ({}, VERIFIED, None),
     ({}, {**VERIFIED, "verified": False}, IDENTITY_ERROR),
+    ({}, {**VERIFIED, "verified": False, "error": "GPU memory mismatch: 97871 MiB"},
+     IDENTITY_ERROR + ". The job recorded: GPU memory mismatch: 97871 MiB"),
     ({}, {**VERIFIED, "attempt": 2}, IDENTITY_ERROR),
     ({}, {**VERIFIED, "task_id": "other"}, IDENTITY_ERROR),
     ({}, {**VERIFIED, "gpus": []}, "GPU count in attestation differs from the scientific hardware lock"),
     ({}, {**VERIFIED, "gpus": [{**GPU, "name": "other"}]}, DEVICE_ERROR),
     ({}, {**VERIFIED, "gpus": [{**GPU, "memory_mb": 1}]}, DEVICE_ERROR),
     ({"expected_gpu_uuid": "GPU-z"}, VERIFIED, DEVICE_ERROR),
-], ids=["passes", "unverified", "other-attempt", "other-task", "count", "name", "memory", "uuid"])
+], ids=["passes", "unverified", "recorded-reason", "other-attempt", "other-task", "count", "name", "memory", "uuid"])
 def test_controller_check(changes, record, expected):
     assert hardware_class.attestation_problem({**A100, **changes}, "model-a", 1, record) == expected
 
@@ -241,3 +243,11 @@ def test_generated_job_script_stops_before_the_scientific_command_on_a_mismatch(
     assert record["verified"] is False
     assert record["error"] == "GPU model mismatch: NVIDIA A100-PCIE-40GB"
     assert not (output / "ran").exists()
+
+
+@pytest.mark.parametrize("program", [attestation, gpu_idle])
+def test_the_programs_of_each_job_run_on_python_3_6(program):
+    """The python3 of a compute node can be this old. An error here ends the job before its command starts."""
+    tree = ast.parse(Path(program.__file__).read_text(), feature_version=(3, 6))
+    keywords = {keyword.arg for call in ast.walk(tree) if isinstance(call, ast.Call) for keyword in call.keywords}
+    assert not keywords & {"capture_output", "text", "missing_ok", "dirs_exist_ok"}

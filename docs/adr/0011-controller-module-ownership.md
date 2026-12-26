@@ -34,7 +34,7 @@ Accepting a campaign and cancelling one therefore wait for the pass to end; read
 **Hardware class and Attestation.** `controller/hardware_class.py` owns the fingerprint, the stored lock text, the conflict rule, and the controller check of retrieved evidence.
 The in-job check is an ordinary file, `controller/attestation.py`, that holds the one match rule and the evidence file names.
 Each job script carries that file's text, so nothing is installed on the cluster, and the controller imports the rule from the same file.
-The file must stay valid for Python 3.7 and import only the standard library.
+The file must stay valid for Python 3.6 and import only the standard library.
 The controller check now also compares a declared GPU UUID; the in-job check already refused a mismatch before it wrote `verified`.
 Keeping two copies of the rule with a parity test was rejected, because the two copies had already drifted.
 

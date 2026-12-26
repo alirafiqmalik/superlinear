@@ -61,7 +61,8 @@ def attestation_problem(resources, task_id, attempt, record):
     """The controller check of a retrieved Attestation record: None when it passes,
     otherwise why the outputs cannot be marked complete."""
     if not record.get("verified") or record.get("task_id") != task_id or record.get("attempt") != attempt:
-        return "hardware attestation is missing, invalid, or belongs to another attempt"
+        recorded = f". The job recorded: {str(record['error'])[:300]}" if record.get("error") else ""
+        return "hardware attestation is missing, invalid, or belongs to another attempt" + recorded
     if resources["gpu_count"]:
         reason = devices_mismatch(resources, record.get("gpus", []))
         if reason == "count":
