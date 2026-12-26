@@ -132,12 +132,18 @@ def require_cpu_type(assets, types):
 def require_task_cpu_types(assets, tasks, observed, settings):
     """Refuse a program that a task cannot run on the nodes of its own partitions. On a cluster that is not the
     default, each program needs a CPU type."""
+    programs = [asset for asset in assets if asset["kind"] in ("image", "runtime")]
     if clusters.current():
-        for asset in assets:
-            if asset["kind"] in ("image", "runtime") and not asset.get("cpu_type"):
+        for asset in programs:
+            if not asset.get("cpu_type"):
                 raise CampaignError(f"managed asset {asset['name']} has no CPU type. Register it again on this cluster.")
     for task in tasks:
-        require_cpu_type(assets, cpu_types(observed, settings, task["resources"].get("partitions") or ()))
+        types = cpu_types(observed, settings, task["resources"].get("partitions") or ())
+        require_cpu_type(assets, types)
+        if clusters.current() and programs and len(types) > 1:
+            # Slurm can start the task on any node of its partitions, so all of them need the type of the program.
+            raise CampaignError(f"task {task['task_id']} can run on nodes with CPU types {', '.join(sorted(types))}. "
+                                "Name partitions of one CPU type in resources.partitions.")
 
 
 def require_sources(assets):

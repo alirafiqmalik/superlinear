@@ -23,6 +23,7 @@ from test_drive_layout import ROOT, FakeDrive
 from test_runner_contract import IMAGE, cluster, pin, plan, submit  # noqa: F401
 
 LOCATE = managed_storage._location
+QUOTA = managed_storage._quota
 DELIVER = drive_layout.deliver
 ANCHOR = "/work/hdd/example/operator"
 
@@ -450,10 +451,13 @@ def test_a_program_must_suit_the_partitions_of_its_task(ncsa):
     campaigns.paths.write_json(catalog, {"nodes": nodes})
     campaigns.configure({"cpu_partitions": ["cpu", "arm"]}, "delta")
     request = ncsa.declaration("prepare", cluster="delta")
-    assert plan(request)[0] == 200
+    status, reply = plan(request)
+    assert status == 400 and "CPU types aarch64, x86_64. Name partitions of one CPU type" in reply["error"], reply
     request["tasks"][0]["resources"]["partitions"] = ["arm"]
     status, reply = plan(request)
     assert status == 400 and "is for x86_64 CPUs, and this cluster has aarch64" in reply["error"], reply
+    request["tasks"][0]["resources"]["partitions"] = ["cpu"]
+    assert plan(request)[0] == 200
 
 
 def test_a_program_without_a_cpu_type_is_refused_on_another_cluster(ncsa):
@@ -507,3 +511,44 @@ def test_an_import_waits_for_a_short_reader_of_its_claim(ncsa):
     with asset_store._exclusive(asset_store._LOCK):
         pass
     thread.join()
+
+
+
+def test_an_asset_import_sees_an_acceptance_of_another_cluster(ncsa, monkeypatch):
+    images = {"delta": sif("x86_64", b"delta"), "deltaai": sif("aarch64", b"deltaai")}
+    for name, content in images.items():
+        ncsa.catalog[IMAGE]["path"] = str(ncsa.root / f"{name}.sif")
+        (ncsa.root / f"{name}.sif").write_bytes(content)
+        register_image(ncsa, name)
+    request = ncsa.declaration("prepare", cluster="deltaai", campaign_id="on-deltaai")
+    request["asset_sha256"][IMAGE] = hashlib.sha256(images["deltaai"]).hexdigest()
+    need = request["storage_bytes"] + request["result_bytes"]
+    ncsa.quota["scratch"] = ncsa.quota["pi"] = (need * 4, 0, need + 10)
+    fit = managed_storage._fit
+
+    def accept_meanwhile(kind, *args, **kwargs):
+        failure = fit(kind, *args, **kwargs)
+        if clusters.current() == "delta" and not failure:
+            assert submit(request)[0] == 202  # Another cluster accepts between the measurement and the claim.
+        return failure
+    monkeypatch.setattr(managed_storage, "_fit", accept_meanwhile)
+    with pytest.raises(asset_store.contract.Unavailable, match="no persistent location fits the asset"):
+        on("delta", asset_store.register, "DATA", "dataset", str(ncsa.source))
+
+
+def test_a_large_scratch_is_the_rule_of_the_default_cluster_only(ncsa):
+    def command(probe, timeout):
+        return subprocess.CompletedProcess([], 0, f"{20 * 10**12} 0 {10**12}", "")
+    location = {"quota_anchor": "/a", "path": "/a/b"}
+    assert QUOTA(command, location, "scratch") is None
+    assert on("delta", QUOTA, command, location, "scratch") == (20 * 10**12, 0, 10**12)
+
+
+def test_a_replaced_asset_counts_an_asset_import_of_another_cluster(ncsa):
+    scratch = on("delta", lambda: managed_storage.parse(campaigns.settings()["managed_storage"])["scratch"])
+    ncsa.quota["scratch"] = (10**9, 0, 15)
+    asset = {"sha256": "b" * 64, "size_bytes": 10}
+    with clusters.lane("deltaai"), result_archive._exclusive(asset_store._LOCK):
+        campaigns.paths.write_json(asset_store._claim_path(), {"ncsa-work": 11})
+        with pytest.raises(CampaignError, match="insufficient quota"):
+            on("delta", managed_storage.reserve_asset_replacement, "missing", scratch, asset, "fence", None)

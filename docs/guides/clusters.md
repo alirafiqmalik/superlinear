@@ -108,4 +108,4 @@ What the controller keeps depends on the settings of the cluster:
 - Automatic scratch, automatic cleanup, the Storage index, and telemetry work only on the default cluster.
 - An asset of another cluster has no backup in Drive. Keep the source, or keep a copy.
 - A model class belongs to one cluster. Use a new class for the same work on a different cluster.
-- To stop the use of a cluster, wait until its campaigns end. Stop the controller, and move `clusters/<alias>/` out of the [controller directory](../backend-campaigns.md#state-and-backups).
+- To stop the use of a cluster, finish or cancel its campaigns. Stop the controller, and move `clusters/<alias>/` out of the [controller directory](../backend-campaigns.md#state-and-backups). A campaign that was accepted but not uploaded then waits until you cancel it or add the cluster again.

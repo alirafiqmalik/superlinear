@@ -163,7 +163,7 @@ def _quota(command, location, kind):
     if result.returncode or not re.fullmatch(r"[0-9]{1,39}( [0-9]{1,39}){2}", value):
         return None
     total, used, available = map(int, value.split())
-    if total <= 0 or used + available > total or kind == "scratch" and total > SCRATCH_CAP_BYTES:
+    if total <= 0 or used + available > total or kind == "scratch" and not clusters.current() and total > SCRATCH_CAP_BYTES:
         return None
     return total, used, available
 
@@ -227,7 +227,8 @@ def reserve_asset_replacement(identity, scratch, asset, fence, command):
     from controller import campaign_store as store, campaigns
     with campaigns.lock():
         increment = 0 if asset["sha256"] in store.active_assets(scratch["path"]) else asset["size_bytes"]
-        failure = _fit("scratch", scratch, increment, store.storage_reservations(), command)
+        from controller import asset_store
+        failure = _fit("scratch", scratch, increment, asset_store.reservations(), command)
         if failure:
             raise contract.CampaignError(failure)
         store.reserve_replacement(identity, asset["sha256"], fence)

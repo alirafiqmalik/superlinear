@@ -659,6 +659,8 @@ def _reconcile(campaign, looks, adapter, clock):
                 if look is None or look.task != _identity(task):
                     continue
                 raw = look.observation
+            if isinstance(raw, cluster_access.LoginClosed):
+                continue  # No error: the task waits for the login.
             if isinstance(raw, Exception):
                 failure = failure or raw
                 continue
@@ -672,6 +674,8 @@ def _reconcile(campaign, looks, adapter, clock):
         if late:
             try:
                 answers = adapter.withdraw(campaign, late)
+            except cluster_access.LoginClosed:
+                answers, late = {}, []
             except Exception as exc:
                 answers = dict.fromkeys((task["job_name"] for task in late), lifecycle.uncertain_receipt(str(exc)))
             for task in late:
@@ -681,7 +685,7 @@ def _reconcile(campaign, looks, adapter, clock):
             try:
                 adapter.cancel(ending)
             except Exception as exc:
-                failure = failure or exc
+                failure = failure or (None if isinstance(exc, cluster_access.LoginClosed) else exc)
                 decisions = [(task, decision) for task, decision in decisions if decision.effect != lifecycle.CANCEL_JOB]
         for task, decision in decisions:
             if decision.step:

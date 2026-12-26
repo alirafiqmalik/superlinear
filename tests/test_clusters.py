@@ -435,3 +435,28 @@ def test_a_lane_whose_threads_do_not_all_start_stops_the_others(delta, monkeypat
     with pytest.raises(AttributeError):
         campaigns._start_lane("delta")
     assert "delta" not in campaigns._lanes and stops[0].is_set()
+
+
+def test_a_waiting_campaign_of_a_removed_cluster_can_be_cancelled(delta, setup):
+    campaigns.create(delta)
+    shutil.move(campaigns.paths.controller_dir() / "clusters/delta", campaigns.paths.controller_dir() / "removed")
+    campaigns.cancel("on-delta")
+    assert store.read("on-delta")["state"] == "cancelled"
+
+
+def test_a_closed_login_skips_only_its_cluster_in_the_result_queue(tmp_data_dir, monkeypatch):
+    from controller import result_archive
+    hosts = {"first": "removed", "other": "unity", "second": "removed"}
+    records = [{"campaign_id": name, "task_id": "t", "attempt": 1, "state": "pending"} for name in hosts]
+    monkeypatch.setattr(store, "archive_queue", lambda states, **kwargs: records)
+    monkeypatch.setattr(store, "worker_read", lambda name: {"id": name, "spec": {"backend": {"ssh_host": hosts[name]}},
+                                                            "tasks": [{"task_id": "t", "attempt": 1, "state": "fetching"}]})
+    tried = []
+
+    def stage(adapter, campaign, task, record):
+        tried.append(campaign["id"])
+        if hosts[campaign["id"]] == "removed":
+            raise cluster_access.LoginClosed("removed")
+    monkeypatch.setattr(result_archive, "_stage", stage)
+    result_archive.process(lambda campaign: None)
+    assert tried == ["first", "other"]

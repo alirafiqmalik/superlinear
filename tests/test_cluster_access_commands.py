@@ -119,17 +119,22 @@ def test_a_directory_that_cannot_hold_the_socket_gives_separate_connections(monk
     assert cluster_access._connection_options("alias-x") == ()
 
 
-@pytest.mark.parametrize("stderr, closed", [
-    ("The SSH login to delta is closed. Run this command in a terminal: ssh delta\n", True),
-    ("Permission denied (publickey).\n", False)])
-def test_a_closed_login_is_known_from_the_failed_command(monkeypatch, tmp_data_dir, stderr, closed):
-    failed = subprocess.CompletedProcess([], 255, "", stderr)
+@pytest.mark.parametrize("code, stderr, manual, login, closed", [
+    (255, "The SSH login to delta is closed. Run this command in a terminal: ssh delta\n", True, 255, True),
+    (255, "Connection to delta closed by remote host.\n", True, 255, True),
+    (255, "Connection to delta closed by remote host.\n", True, 0, False),
+    (1, "The SSH login to delta is closed. Run this command in a terminal: ssh delta\n", True, 255, False),
+    (255, "Connection to delta closed by remote host.\n", None, 255, False)],
+    ids=["proxy-command", "expired", "network-error", "remote-text", "automatic"])
+def test_a_closed_login_is_known_from_a_lost_connection(monkeypatch, tmp_data_dir, ssh_tools, code, stderr, manual, login, closed):
+    failed = subprocess.CompletedProcess([], code, "", stderr)
     monkeypatch.setattr(cluster_access, "_run_command", lambda *args, **kwargs: failed)
     monkeypatch.setattr(cluster_access, "_ssh_config", lambda host: ({}, None))
-    transport = cluster_access.Ssh("delta")
+    ssh_tools.respond("ssh -O", {"rc": login})
+    transport = cluster_access.Ssh("delta", manual=manual)
     if closed:
         with pytest.raises(cluster_access.LoginClosed, match="The SSH login to delta is closed. Run: ssh delta"):
             transport.run("true", timeout=5)
     else:
-        assert transport.run("true", timeout=5).returncode == 255
+        assert transport.run("true", timeout=5).returncode == code
     assert cluster_access.known_closed("delta") is closed

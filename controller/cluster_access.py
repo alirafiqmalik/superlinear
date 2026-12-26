@@ -29,7 +29,6 @@ _CONNECT_OPTIONS = SSH_OPTIONS[:4]
 # keeps the message: ssh hides it when the alias sets ControlPersist.
 _OPEN_LOGIN_ONLY = ("-o", "ControlMaster=no", "-o", "ControlPersist=no", "-o",
                     'ProxyCommand=echo "The SSH login to %n is closed. Run this command in a terminal: ssh %n" >&2')
-_CLOSED_TEXT = "is closed. Run this command in a terminal: ssh "
 SHARED_IDLE_S = 600
 SHARED_DIRECTORY_MAX = 39  # ssh adds up to 68 characters, and a socket path has at most 107
 PROBE_WAIT_S = 15
@@ -166,29 +165,44 @@ def known_closed(host) -> bool:
     return host in _closed_hosts
 
 
-def _checked(result, host):
-    """Raise LoginClosed when ssh ran the ProxyCommand of a closed login in place of the command."""
-    if result.returncode and _CLOSED_TEXT in (result.stderr or ""):
-        _closed_hosts.add(host)
-        raise LoginClosed(host)
-    if result.returncode != 255:
+# The exit codes of a failed connection: ssh uses 255, and rsync 12 or 255 when its ssh ends.
+_COMMAND_LOST, _TRANSFER_LOST = (255,), (12, 255)
+
+
+def _checked(result, host, manual, lost=_COMMAND_LOST):
+    """Raise LoginClosed when the connection failed and the manual login of the host is closed: before the
+    command (the ProxyCommand) or during it (the login expired). A command that failed by itself keeps its result."""
+    if result.returncode not in lost:
         _closed_hosts.discard(host)
+    elif _manual(host, manual) and _closed_now(host):
+        raise LoginClosed(host)
     return result
 
 
-def login_closed() -> bool:
-    """True when this thread's cluster needs a person at each login, and no login is open. Local: ssh asks only
-    its own open connection. The lane then waits, so the closed login uses up no attempt."""
-    from controller import campaigns
-    live = campaigns.settings()
-    if not live["manual_login"]:
-        return False
+def _manual(host, manual):
+    from controller import campaigns, clusters
+    if host not in clusters.names():
+        return bool(manual)
+    with clusters.lane(clusters.find(host)):
+        return campaigns.settings()["manual_login"]
+
+
+def _closed_now(host) -> bool:
+    """Ask the local ssh process if the login to host is open. It starts no connection."""
     try:
-        closed = subprocess.run(["ssh", "-O", "check", live["ssh_host"]], capture_output=True, timeout=5).returncode != 0
+        closed = subprocess.run(["ssh", "-O", "check", host], capture_output=True, timeout=5).returncode != 0
     except (OSError, subprocess.TimeoutExpired):
         closed = True
-    (_closed_hosts.add if closed else _closed_hosts.discard)(live["ssh_host"])
+    (_closed_hosts.add if closed else _closed_hosts.discard)(host)
     return closed
+
+
+def login_closed() -> bool:
+    """True when this thread's cluster needs a person at each login, and no login is open. The lane then waits,
+    so the closed login uses up no attempt."""
+    from controller import campaigns
+    live = campaigns.settings()
+    return live["manual_login"] and _closed_now(live["ssh_host"])
 
 
 def _connection_options(host: str, manual=None) -> tuple[str, ...]:
@@ -560,18 +574,18 @@ class Ssh:
 
     def run(self, command, *, timeout, input=None):
         return _checked(_run_command([*self._words(), self.host, command], input=input, timeout=timeout, env=self._agent()),
-                        self.host)
+                        self.host, self.manual)
 
     def run_script(self, script, *, timeout):
         words = _ssh_words(self.identity, (*SSH_OPTIONS, *_login_options(self.host, self.manual)))
         return _checked(subprocess.run(["timeout", "--foreground", str(int(timeout)), *words, self.host, "bash", "-s"],
-                                       input=script, capture_output=True, text=True), self.host)
+                                       input=script, capture_output=True, text=True), self.host, self.manual)
 
     def transfer(self, local, remote, *, pull=False, include=(), timeout=TRANSFER_WAIT_S):
         remote_spec = self.host + ":" + remote
         endpoints = [remote_spec, str(local)] if pull else [str(local), remote_spec]
         return _checked(_run_transfer([*_rsync_words(include), "-e", shlex.join(self._words()), *endpoints],
-                                      timeout=timeout, env=self._agent()), self.host)
+                                      timeout=timeout, env=self._agent()), self.host, self.manual, _TRANSFER_LOST)
 
 
 class LocalShell:

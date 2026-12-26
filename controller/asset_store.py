@@ -19,7 +19,7 @@ from pathlib import Path, PurePosixPath
 
 from lib import paths
 from controller import campaign_contract as contract, campaign_store, campaigns, catalog as cluster_catalog, cluster_access, clusters, events
-from controller import drive_catalog, drive_layout, managed_assets, managed_storage, result_archive
+from controller import bundle_storage, drive_catalog, drive_layout, managed_assets, managed_storage, result_archive
 
 ROLES = ("home", "pi")
 _LOCK = "asset-import.lock"
@@ -132,14 +132,23 @@ def _placed(config, asset, adapter):
             if managed_assets.verified_cache(adapter.command, location["path"], [asset]):
                 claim = {}
                 break
-            reason = managed_storage._fit(role, location, asset["size_bytes"], reserved, adapter.command)
+            measured = []
+            reason = managed_storage._fit(role, location, asset["size_bytes"], reserved, adapter.command, measured)
             if not reason:
                 claim = {location["quota_pool"]: asset["size_bytes"]}
                 break
             reasons.append(reason)
         else:
             raise contract.Unavailable("no persistent location fits the asset: " + ", ".join(reasons))
-        paths.write_json(_claim_path(), claim)
+        with bundle_storage.lock():
+            # An acceptance on another cluster can reserve the same free bytes during the measurement.
+            if claim:
+                again = Counter(campaign_store.storage_reservations())
+                again.update(_imports(others))
+                failure = measured[0](again)
+                if failure:
+                    raise contract.Unavailable("no persistent location fits the asset: " + failure)
+            paths.write_json(_claim_path(), claim)
     try:
         yield role
     finally:

@@ -70,6 +70,8 @@ def _recover(slot, adapter):
                 continue
             try:
                 stopped = (adapter or campaigns.slurm_adapter(store.read(identity))).writers_stopped(claim["fences"])
+            except cluster_access.LoginClosed:
+                continue  # The claim waits for the login. Other campaigns can upload.
             except Exception as exc:
                 events.record("campaign-error", f"{identity}: staging claim: {exc}", ok=False, campaign_id=identity)
                 continue
