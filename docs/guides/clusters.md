@@ -61,7 +61,7 @@ With [managed storage](../managed-campaign-storage.md), a campaign can use named
 | `scratch` | Source and run files of the campaigns | In `<alias>-controller-workspace`. It has no lease. |
 | `pi` | Named assets and staged results | Clusters that share a file system can use the same directory. Then one copy serves all of them. |
 
-Both directories must exist. `quota_anchor` is a directory that you own. The controller reads the free space at each path with the file system query (`df`). On Lustre, it also reads the user, group, and project limits with `lfs quota`, also for the pool of disks of the directory, and uses the smallest one. A soft limit counts as the limit. On NCSA Delta, `df` gives the limit of the hdd and the nvme tier together, and each tier has only half of it. If `lfs` cannot give the limits, the controller accepts no campaign there. If both locations use one quota, give them the same `quota_pool`, `quota_anchor`, and `headroom_bytes`. If two clusters share the quota, use the same `quota_pool` name on both. The controller then counts it once. If both locations use one quota, give them the same `quota_pool`, `quota_anchor`, and `headroom_bytes`. If two clusters share the quota, use the same `quota_pool` name on both. The controller then counts it once.
+Both directories must exist. `quota_anchor` is a directory that you own. The controller reads the free space at each path with the file system query (`df`). On Lustre, it also reads the user, group, and project limits with `lfs quota`, also for the pool of disks of the directory, and uses the smallest one. A soft limit counts as the limit. On NCSA Delta, `df` gives the limit of the hdd and the nvme tier together, and each tier has only half of it. If `lfs` cannot give the limits, the controller accepts no campaign there. If both locations use one quota, give them the same `quota_pool`, `quota_anchor`, and `headroom_bytes`. If two clusters share the quota, use the same `quota_pool` name on both. The controller then counts it once.
 
 ```sh
 curl --fail-with-body -X PATCH 'http://127.0.0.1:8300/api/v1/backend?cluster=delta' --data @- <<'JSON'
@@ -91,9 +91,16 @@ All clusters use one Google Drive: the one in `managed_storage.drive` of the def
 
 - The files are in the [same layout](../managed-campaign-storage.md#project-result-storage) as the results of the default cluster. The `cluster` field in `manifest.json` names the cluster.
 - A campaign needs a `project_id`. To keep its results only on the controller, set `result_storage` to `local`.
-- The controller also keeps its copy of the files, and downloads use this copy.
-- Only the outputs of the last attempt go to Drive.
 - An upload continues while the login to the cluster is closed.
+
+What the controller keeps depends on the settings of the cluster:
+
+| | Without managed storage | With managed storage |
+|---|---|---|
+| Attempts that go to Drive | Only the last attempt | Each attempt that ends |
+| Files that go to Drive | The declared outputs | The declared outputs and checkpoints |
+| Copy on the cluster | The output directory on the cluster | Also a staged copy in `pi`, which the controller does not remove |
+| Copy on the controller | Stays. Downloads use it. | Deleted after Drive verifies the upload. Downloads then read Drive. With `result_storage: local`, the copy stays and is the result. |
 
 ## Limits
 
