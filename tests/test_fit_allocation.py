@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import pytest
 
 import worker_pass
-from controller import allocation, campaign_lifecycle as lifecycle, campaign_store as store, campaigns, catalog, hardware_class
+from controller import allocation, campaign_lifecycle as lifecycle, campaign_store as store, campaigns, catalog, cluster_access, hardware_class
 from test_allocation import FLAGS, QOS, limited, read  # noqa: F401
 from test_campaigns import FakeSlurm, setup  # noqa: F401
 from test_clusters import delta, on  # noqa: F401
@@ -201,10 +201,12 @@ def test_a_job_with_a_shorter_limit_leaves_its_rest_to_the_next_job(limited, mon
     assert task("short")["granted"] == granted and store.read("short")["attempts"][0]["receipt"]["job_id"] == "1"
 
 
-def test_an_uncertain_submission_keeps_its_granted_limit(limited, monkeypatch):
+@pytest.mark.parametrize("error", [RuntimeError("connection lost"), cluster_access.LoginClosed("delta")],
+                         ids=["lost-reply", "closed-login"])
+def test_an_uncertain_submission_keeps_its_granted_limit(limited, monkeypatch, error):
     earlier_runs(monkeypatch, *[600] * 5)
     slurm = Slurm()
-    monkeypatch.setattr(slurm, "submit", lambda *_: (_ for _ in ()).throw(RuntimeError("connection lost")))
+    monkeypatch.setattr(slurm, "submit", lambda *_: (_ for _ in ()).throw(error))
     leave(0.45)
     campaign(limited, "short", 3600)
     tick(slurm)
