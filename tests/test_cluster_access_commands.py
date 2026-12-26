@@ -117,3 +117,19 @@ def test_a_directory_that_cannot_hold_the_socket_gives_separate_connections(monk
         monkeypatch.setattr(cluster_access.os, "access", lambda path, mode: True)
     monkeypatch.setenv("XDG_RUNTIME_DIR", directory)
     assert cluster_access._connection_options("alias-x") == ()
+
+
+@pytest.mark.parametrize("stderr, closed", [
+    ("The SSH login to delta is closed. Run this command in a terminal: ssh delta\n", True),
+    ("Permission denied (publickey).\n", False)])
+def test_a_closed_login_is_known_from_the_failed_command(monkeypatch, tmp_data_dir, stderr, closed):
+    failed = subprocess.CompletedProcess([], 255, "", stderr)
+    monkeypatch.setattr(cluster_access, "_run_command", lambda *args, **kwargs: failed)
+    monkeypatch.setattr(cluster_access, "_ssh_config", lambda host: ({}, None))
+    transport = cluster_access.Ssh("delta")
+    if closed:
+        with pytest.raises(cluster_access.LoginClosed, match="The SSH login to delta is closed. Run: ssh delta"):
+            transport.run("true", timeout=5)
+    else:
+        assert transport.run("true", timeout=5).returncode == 255
+    assert cluster_access.known_closed("delta") is closed

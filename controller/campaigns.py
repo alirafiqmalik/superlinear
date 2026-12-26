@@ -165,16 +165,28 @@ def _configure(changes):
             raise contract.CampaignError(f"{key} must contain partition names")
     if cluster:
         _check_new_cluster(cluster, value)
-    _check_quota_pools(cluster, value)
     for key, minimum, maximum in (("poll_seconds", 15, 3600), ("catalog_max_age_seconds", 60, 86400), ("max_active_tasks", 1, 128), ("max_active_gpus", 1, 128), ("max_new_tasks_per_pass", 1, 128), ("max_concurrent_stagings", 1, MAX_STAGERS), ("admission_budget_seconds", 1, 300), ("retry_backoff_seconds", 1, 86400), ("max_fetch_attempts", 1, 100), ("gpu_idle_limit_seconds", 0, 86400), ("billing_units_per_hour", 1, 10**6)):
         contract._positive(value[key], key, maximum, minimum)
     for key in ("allow_preemptible", "sample_gpu_metrics", "automatic_scratch", "automatic_reclaim", "manual_login"):
         if not isinstance(value[key], bool):
             raise contract.CampaignError(f"{key} must be boolean")
     scratch_lease.configure(value, settings())
-    paths.write_json(clusters.directory() / "backend.json", value)
+    with settings_lock():
+        _check_quota_pools(cluster, value)
+        paths.write_json(clusters.directory() / "backend.json", value)
     value.pop("_lease", None)
     return value
+
+
+@contextmanager
+def settings_lock():
+    """One check and write of the settings of any cluster at a time, because a check reads all clusters.
+    Take it after campaigns.lock. It is short and local: no network inside."""
+    directory = paths.controller_dir() / "locks"
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "settings.lock").open("a+b") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
 
 
 def _check_new_cluster(cluster, value):
@@ -322,7 +334,7 @@ def _accept(specification, bundle, request_hash):
             planner.fit_to_cluster(specification, live)
             backend = live.copy()
             automatic = backend.pop("automatic_scratch")
-            for key in ("scratch_idle_seconds", "asset_idle_seconds", "automatic_reclaim", "manual_login", "gpu_models", "billing_units_per_hour"):
+            for key in ("scratch_idle_seconds", "asset_idle_seconds", "automatic_reclaim", "gpu_models", "billing_units_per_hour"):
                 backend.pop(key)
             locations = storage_placement.parse_locations(backend.pop("storage_locations"))
             managed = _managed(backend)
@@ -640,6 +652,8 @@ def _reconcile(campaign, looks, adapter, clock):
                     if not backend.get("managed_storage"):
                         adapter.collect(campaign, task)
                     diagnostics = record_controller_artifacts(campaign, task)
+                except cluster_access.LoginClosed:
+                    continue  # The task stays in fetching, and the next pass after the login opens repeats it.
                 except Exception:
                     pass
                 idle = any(receipt["path"] == gpu_idle.evidence(task["attempt"]) for receipt in diagnostics)
@@ -649,6 +663,8 @@ def _reconcile(campaign, looks, adapter, clock):
                 try:
                     _collect(campaign, task, adapter, lifecycle.scheduler_succeeded(observation), archive)
                     continue
+                except cluster_access.LoginClosed:
+                    continue  # No fetch attempt is used.
                 except Exception as exc:
                     step = lifecycle.undelivered(observation, str(exc), conflict=isinstance(exc, contract.Conflict),
                                                  max_fetch_attempts=backend["max_fetch_attempts"],
@@ -910,10 +926,21 @@ def _start_lane(cluster):
         started.start()
         return started
 
-    _lanes[cluster] = (worker, thread("portable-campaigns", worker.run), [
-        *(thread("campaign-" + mode, result_archive.run, worker.stop, slurm_adapter, mode) for mode in ("staging", "drive", "checkpoints")),
-        *(thread(f"campaign-staging-{slot}", staging.run, worker.stop, slot) for slot in range(MAX_STAGERS)),
-        thread("campaign-assets", asset_store.run, worker.stop)])
+    started = []
+    try:
+        started.append(thread("portable-campaigns", worker.run))
+        for mode in ("staging", "drive", "checkpoints"):
+            started.append(thread("campaign-" + mode, result_archive.run, worker.stop, slurm_adapter, mode))
+        for slot in range(MAX_STAGERS):
+            started.append(thread(f"campaign-staging-{slot}", staging.run, worker.stop, slot))
+        started.append(thread("campaign-assets", asset_store.run, worker.stop))
+    except BaseException:
+        # The threads that run already end, so that the next settings change starts the whole lane again.
+        worker.stop.set()
+        pass_wanted.set()
+        upload_wanted.set()
+        raise
+    _lanes[cluster] = (worker, started[0], started[1:])
 
 
 def stop():

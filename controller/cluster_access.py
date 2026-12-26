@@ -20,6 +20,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Sequence
 
+from controller.campaign_contract import Unavailable
+
 SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3")
 _CONNECT_OPTIONS = SSH_OPTIONS[:4]
 # Some clusters need a person at each login. ssh uses the login that this person opened, which the alias names
@@ -27,6 +29,7 @@ _CONNECT_OPTIONS = SSH_OPTIONS[:4]
 # keeps the message: ssh hides it when the alias sets ControlPersist.
 _OPEN_LOGIN_ONLY = ("-o", "ControlMaster=no", "-o", "ControlPersist=no", "-o",
                     'ProxyCommand=echo "The SSH login to %n is closed. Run this command in a terminal: ssh %n" >&2')
+_CLOSED_TEXT = "is closed. Run this command in a terminal: ssh "
 SHARED_IDLE_S = 600
 SHARED_DIRECTORY_MAX = 39  # ssh adds up to 68 characters, and a socket path has at most 107
 PROBE_WAIT_S = 15
@@ -134,14 +137,43 @@ def _run_transfer(argv, *, timeout, env):
     return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
 
 
-def _login_options(host: str) -> tuple[str, ...]:
-    """The limit on logins to this host. Every command that the controller runs uses these options.
-    A cluster that was removed from the settings can have needed a person, so it gets only a login that is open."""
-    from controller import campaign_store, campaigns, clusters
+def _login_options(host: str, manual=None) -> tuple[str, ...]:
+    """The limit on logins to this host. Every command that the controller runs uses these options. A host that
+    no settings name any more, such as a removed cluster, follows `manual`: the frozen setting of its campaign."""
+    from controller import campaigns, clusters
     if host not in clusters.names():
-        return _OPEN_LOGIN_ONLY if campaign_store.was_cluster(host) else ()
+        return _OPEN_LOGIN_ONLY if manual else ()
     with clusters.lane(clusters.find(host)):
         return _OPEN_LOGIN_ONLY if campaigns.settings()["manual_login"] else ()
+
+
+class LoginClosed(Unavailable):
+    """A command did not run, because the manual login of its cluster is closed. It costs no attempt."""
+
+    def __init__(self, host):
+        super().__init__(closed_message(host))
+
+
+_closed_hosts = set()
+
+
+def closed_message(host):
+    return f"The SSH login to {host} is closed. Run: ssh {host}"
+
+
+def known_closed(host) -> bool:
+    """What the last login check or command found for this host. It starts no process."""
+    return host in _closed_hosts
+
+
+def _checked(result, host):
+    """Raise LoginClosed when ssh ran the ProxyCommand of a closed login in place of the command."""
+    if result.returncode and _CLOSED_TEXT in (result.stderr or ""):
+        _closed_hosts.add(host)
+        raise LoginClosed(host)
+    if result.returncode != 255:
+        _closed_hosts.discard(host)
+    return result
 
 
 def login_closed() -> bool:
@@ -152,28 +184,21 @@ def login_closed() -> bool:
     if not live["manual_login"]:
         return False
     try:
-        return subprocess.run(["ssh", "-O", "check", live["ssh_host"]], capture_output=True, timeout=5).returncode != 0
+        closed = subprocess.run(["ssh", "-O", "check", live["ssh_host"]], capture_output=True, timeout=5).returncode != 0
     except (OSError, subprocess.TimeoutExpired):
-        return True
+        closed = True
+    (_closed_hosts.add if closed else _closed_hosts.discard)(live["ssh_host"])
+    return closed
 
 
-def closed_login():
-    """The instruction for a closed manual login of this thread's cluster, or None when the login can be used."""
-    from controller import campaigns
-    if not login_closed():
-        return None
-    name = campaigns.settings()["ssh_host"]
-    return f"The SSH login to {name} is closed. Run: ssh {name}"
-
-
-def _connection_options(host: str) -> tuple[str, ...]:
+def _connection_options(host: str, manual=None) -> tuple[str, ...]:
     """One connection for all commands and transfers: the first one opens it, and it ends after
     SHARED_IDLE_S without use. ssh fails when it cannot create the socket, so without a usable
     runtime directory each command opens its own connection."""
     directory = os.environ.get("XDG_RUNTIME_DIR", "")
     shareable = len(directory) <= SHARED_DIRECTORY_MAX and os.access(directory, os.W_OK)
     shared = ("-o", "ControlMaster=auto", "-o", f"ControlPath={directory}/unity-hpc-%C", "-o", f"ControlPersist={SHARED_IDLE_S}")
-    return _login_options(host) or (shared if shareable else ())
+    return _login_options(host, manual) or (shared if shareable else ())
 
 
 def _ssh_words(identity: str, options=SSH_OPTIONS, *, identity_first: bool = True) -> list[str]:
@@ -519,9 +544,10 @@ class Ssh:
     are kept so that no command line changed; reorder only after a live check.
     """
 
-    def __init__(self, host, identity=""):
+    def __init__(self, host, identity="", manual=None):
         self.host = clean_ssh_host(host)
         self.identity = clean_ssh_identity(identity)
+        self.manual = manual
         self._env = None
 
     def _agent(self):
@@ -530,21 +556,22 @@ class Ssh:
         return self._env
 
     def _words(self):
-        return _ssh_words(self.identity, (*SSH_OPTIONS, *_connection_options(self.host)), identity_first=False)
+        return _ssh_words(self.identity, (*SSH_OPTIONS, *_connection_options(self.host, self.manual)), identity_first=False)
 
     def run(self, command, *, timeout, input=None):
-        return _run_command([*self._words(), self.host, command], input=input, timeout=timeout, env=self._agent())
+        return _checked(_run_command([*self._words(), self.host, command], input=input, timeout=timeout, env=self._agent()),
+                        self.host)
 
     def run_script(self, script, *, timeout):
-        words = _ssh_words(self.identity, (*SSH_OPTIONS, *_login_options(self.host)))
-        return subprocess.run(["timeout", "--foreground", str(int(timeout)), *words, self.host, "bash", "-s"],
-                              input=script, capture_output=True, text=True)
+        words = _ssh_words(self.identity, (*SSH_OPTIONS, *_login_options(self.host, self.manual)))
+        return _checked(subprocess.run(["timeout", "--foreground", str(int(timeout)), *words, self.host, "bash", "-s"],
+                                       input=script, capture_output=True, text=True), self.host)
 
     def transfer(self, local, remote, *, pull=False, include=(), timeout=TRANSFER_WAIT_S):
         remote_spec = self.host + ":" + remote
         endpoints = [remote_spec, str(local)] if pull else [str(local), remote_spec]
-        return _run_transfer([*_rsync_words(include), "-e", shlex.join(self._words()), *endpoints],
-                             timeout=timeout, env=self._agent())
+        return _checked(_run_transfer([*_rsync_words(include), "-e", shlex.join(self._words()), *endpoints],
+                                      timeout=timeout, env=self._agent()), self.host)
 
 
 class LocalShell:

@@ -7,6 +7,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -319,10 +321,74 @@ def test_a_program_without_a_known_cpu_type_is_refused(ncsa):
 def test_a_closed_login_names_the_login_and_starts_no_drive_restore(ncsa, monkeypatch, missing):
     register_image(ncsa, "delta")
     request = ncsa.declaration("prepare", cluster="delta")
+
+    def closed(*args, **kwargs):
+        raise cluster_access.LoginClosed("delta")
     monkeypatch.setattr(asset_store, "restore", lambda *args: pytest.fail("a closed login is no missing asset"))
-    monkeypatch.setattr(managed_storage, "_quota", lambda *args: None)
-    if missing:
-        monkeypatch.setattr(asset_store.managed_assets, "verified_cache", lambda *args, **kwargs: set())
-    monkeypatch.setattr(cluster_access, "login_closed", lambda: clusters.current() == "delta")
+    monkeypatch.setattr(*((asset_store.managed_assets, "verified_cache") if missing else (managed_storage, "_quota")), closed)
     status, reply = submit(request)
     assert status == 503 and reply["error"] == "The SSH login to delta is closed. Run: ssh delta", reply
+
+
+@pytest.mark.parametrize("answer, missing", [((1, "", "PermissionError: [Errno 13] Permission denied"), False),
+                                             ((0, "HPC_ASSET_UNREADABLE x Disk quota exceeded\n", ""), False),
+                                             ((0, "", ""), True)], ids=["permission", "quota", "missing"])
+def test_only_a_missing_asset_starts_a_drive_restore(answer, missing):
+    def command(probe, timeout):
+        return subprocess.CompletedProcess([], *answer)
+    asset = {"name": "DATA", "sha256": "a" * 64, "size_bytes": 1, "unity_root": "/work/example/shared-assets"}
+    error = asset_store.managed_assets.MissingUnity if missing else asset_store.managed_assets.Unavailable
+    with pytest.raises(error) as raised:
+        asset_store.managed_assets.require_unity(command, [asset])
+    assert isinstance(raised.value, asset_store.managed_assets.MissingUnity) is missing
+
+
+def test_an_asset_cache_that_does_not_exist_has_no_asset(tmp_path):
+    command = asset_store.managed_assets._cache_command(str(tmp_path), "admit", {"a" * 64: 1})
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0 and result.stdout == "", result.stderr
+
+
+def test_a_login_that_closes_during_result_staging_costs_nothing(ncsa, monkeypatch):
+    register_image(ncsa, "delta")
+    request = ncsa.declaration("prepare", cluster="delta")
+    assert submit(request)[0] == 202
+    real = result_archive._remote
+
+    def closing(adapter, action, *args, **kwargs):
+        if action == "inspect":
+            raise cluster_access.LoginClosed("delta")
+        return real(adapter, action, *args, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(result_archive, "_remote", closing)
+        for _ in range(3):
+            on("delta", worker_pass.tick, request["campaign_id"])
+            on("delta", result_archive.process, campaigns.slurm_adapter)
+    record, = store.read(request["campaign_id"])["result_archives"]
+    assert record["state"] == "pending" and record["error"] is None and record["failures"] == 0, record
+    assert run("delta", request["campaign_id"])["state"] == "completed"
+
+
+def test_two_clusters_cannot_give_one_pool_name_two_anchors_at_once(ncsa, monkeypatch):
+    check = campaigns._check_quota_pools
+
+    def slow(*args):
+        check(*args)
+        time.sleep(0.3)
+    monkeypatch.setattr(campaigns, "_check_quota_pools", slow)
+    results = {}
+
+    def change(name, anchor):
+        place = {"quota_anchor": anchor, "quota_pool": "moved", "headroom_bytes": 0, "eligible": True}
+        policy = {"scratch": {**place, "path": f"{anchor}/{name}-controller-workspace"}, "pi": {**place, "path": anchor + "/shared-assets"}}
+        try:
+            on(name, campaigns.configure, {"managed_storage": policy, "remote_root": f"{anchor}/{name}-controller-workspace"}, name)
+            results[name] = "saved"
+        except CampaignError as error:
+            results[name] = str(error)
+    threads = [threading.Thread(target=change, args=(name, f"/work/hdd/example/{name}")) for name in ("delta", "deltaai")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(value == "saved" for value in results.values()) == [False, True], results

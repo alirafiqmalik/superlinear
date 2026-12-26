@@ -185,7 +185,8 @@ class SlurmAdapter:
 
     def __init__(self, settings, transport=None):
         self.settings = settings
-        self.transport = transport if transport is not None else cluster_access.Ssh(settings["ssh_host"], settings.get("ssh_identity", ""))
+        self.transport = transport if transport is not None else cluster_access.Ssh(
+            settings["ssh_host"], settings.get("ssh_identity", ""), settings.get("manual_login"))
 
     def command(self, command, timeout=90, input=None):
         return self.transport.run("export PAGER=NONE TZ=UTC LC_ALL=C; " + command, timeout=timeout, input=input)

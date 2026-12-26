@@ -11,7 +11,7 @@ from pathlib import Path
 from stat import S_ISREG
 
 from controller.campaign_contract import CampaignError, Conflict, Unavailable
-from controller import cluster_access, storage_placement, storage_scan
+from controller import storage_placement, storage_scan
 from lib import paths
 
 
@@ -337,7 +337,12 @@ with ExitStack() as stack:
         directory = open_directory(component, directory)
     if os.fstat(directory).st_uid != uid:
         sys.exit("asset root is not owned by the operator")
-    cache = open_directory("asset-cache", directory, create=operation in ("probe", "upload", "copy"), private=True)
+    try:
+        cache = open_directory("asset-cache", directory, create=operation in ("probe", "upload", "copy"), private=True)
+    except FileNotFoundError:
+        if operation != "admit":
+            raise
+        sys.exit(0)  # No cache yet, so no asset is there.
     if os.fstat(cache).st_dev != os.fstat(directory).st_dev:
         sys.exit("asset cache crosses a filesystem boundary")
     if operation == "verify":
@@ -349,8 +354,10 @@ with ExitStack() as stack:
             try:
                 if verified_stamp(digest, size):
                     print(digest)
-            except OSError:
+            except FileNotFoundError:
                 continue
+            except OSError as error:
+                print("HPC_ASSET_UNREADABLE", digest, error.strerror)
     else:
         locks = open_directory("locks", cache, create=True, private=True)
         for digest, size in json.loads(requested).items():
@@ -372,7 +379,8 @@ def job_checks(assets):
     return [_cache_command(root, "verify", pins) for root, pins in by_root.items()]
 
 
-def verified_cache(command, root, assets, *, seconds=8):
+def verified_cache(command, root, assets, *, seconds=8, strict=False):
+    """The digests with a verified copy in root. With strict, a cache that cannot be read is an error, not a miss."""
     requested = {asset["sha256"]: asset["size_bytes"] for asset in assets}
     if not requested:
         return set()
@@ -380,8 +388,13 @@ def verified_cache(command, root, assets, *, seconds=8):
     try:
         result = command(probe, timeout=seconds + 4)
     except (OSError, subprocess.SubprocessError, UnicodeError):
-        return set()
-    return set() if result.returncode else requested.keys() & set(result.stdout.splitlines())
+        result = None
+    lines = result.stdout.splitlines() if result else []
+    unreadable = [line.split(" ", 2)[-1] for line in lines if line.startswith("HPC_ASSET_UNREADABLE ")]
+    if strict and (result is None or result.returncode or unreadable):
+        cause = unreadable[0] if unreadable else (result.stderr.strip().splitlines() or ["no answer"])[-1] if result else "no answer"
+        raise Unavailable(f"a managed asset cache cannot be read: {cause[-200:]}")
+    return set() if result is None or result.returncode else requested.keys() & set(lines)
 
 
 class MissingUnity(Unavailable):
@@ -395,12 +408,9 @@ def require_unity(command, assets):
     missing = []
     for root in dict.fromkeys(a["unity_root"] for a in remote):
         selected = [a for a in remote if a["unity_root"] == root]
-        hits = verified_cache(command, root, selected)
+        hits = verified_cache(command, root, selected, strict=True)
         missing.extend(a for a in selected if a["sha256"] not in hits)
     if missing:
-        closed = cluster_access.closed_login()
-        if closed:
-            raise Unavailable(closed)
         raise MissingUnity(missing)
     for asset in remote:
         asset["cache_hit"] = True

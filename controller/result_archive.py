@@ -185,7 +185,7 @@ def _stage(adapter, campaign, task, record):
             if manifest != expected:
                 raise ValueError("unverified result snapshot")
         except Exception as exc:
-            if record["state"] == "protected":
+            if record["state"] == "protected" or isinstance(exc, cluster_access.LoginClosed):
                 raise
             blocked = _cause(exc)
             manifest = expected
@@ -349,6 +349,8 @@ def process(adapter_for, *, upload=False, due_only=False):
                     if task["attempt"] != record["attempt"] or task["state"] != "fetching":
                         raise contract.CampaignError("the attempt is not ready for staging")
                     _stage(adapter, campaign, task, record)
+            except cluster_access.LoginClosed:
+                return  # The record keeps its state and its retry time. The queue goes on when the login opens.
             except Exception as exc:
                 from controller.drive_transfer_remote import DriveTransferError, CODES
                 message = ("Drive unverified, retaining all copies" if upload else
@@ -481,6 +483,8 @@ def reclaim_verified(adapter_for):
             continue
         try:
             reclaim(campaign, record["task_id"], record["attempt"], live=live, adapter=adapter_for(campaign), apply=True)
+        except cluster_access.LoginClosed:
+            return
         except Exception as exc:
             store.update_archive(record, record["state"], error=f"Unity copy retained: {exc}")
 

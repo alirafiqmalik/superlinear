@@ -104,7 +104,7 @@ def test_a_declaration_runs_only_on_the_cluster_that_it_names(delta, setup):
     assert planned["tasks"][0]["placement"]["selected_partitions"] == ["gpuA100x4", "gpuA40x4"]
     assert campaigns.plan(spec)["cluster"] == "unity"
     campaign = campaigns.create(delta)
-    assert campaign["spec"]["backend"]["ssh_host"] == "delta" and "manual_login" not in campaign["spec"]["backend"]
+    assert campaign["spec"]["backend"]["ssh_host"] == "delta" and campaign["spec"]["backend"]["manual_login"] is True
     unity, remote = FakeSlurm(), FakeSlurm()
     worker_pass.tick(adapter=unity)
     assert not unity.staged and not unity.submissions
@@ -175,7 +175,7 @@ def test_a_cluster_that_does_not_answer_holds_back_only_its_own_campaigns(delta,
     assert store.read("on-delta")["tasks"][0]["state"] == "accepted"
 
 
-def test_a_closed_login_pauses_only_its_cluster_and_uses_up_no_attempt(delta, setup, ssh_tools):
+def test_a_closed_login_pauses_only_its_cluster_and_uses_up_no_attempt(delta, setup, ssh_tools, monkeypatch):
     spec, _ = setup
     campaigns.create(delta)
     campaigns.create(spec)
@@ -192,13 +192,15 @@ def test_a_closed_login_pauses_only_its_cluster_and_uses_up_no_attempt(delta, se
     messages = [event["message"] for event in events.recent(50) if event["kind"] == "cluster-login"]
     assert messages == ["the login to delta is closed, so its campaigns wait. Run: ssh delta"]
     assert http("GET", "/api/v1/health")[1]["clusters"] == [{"name": "unity", "login": "automatic"}, {"name": "delta", "login": "closed"}]
-    assert http("GET", "/api/v1/campaigns/on-delta")[1]["campaign"]["login"] == "The SSH login to delta is closed. Run: ssh delta"
-    assert http("GET", "/api/v1/campaigns/study")[1]["campaign"]["login"] is None
+    with monkeypatch.context() as patch:
+        patch.setattr(cluster_access, "login_closed", lambda: pytest.fail("the status starts no login check"))
+        assert http("GET", "/api/v1/campaigns/on-delta")[1]["campaign"]["login"] == "The SSH login to delta is closed. Run: ssh delta"
+        assert http("GET", "/api/v1/campaigns/study")[1]["campaign"]["login"] is None
     ssh_tools.respond("ssh -O", {"rc": 0})
-    assert http("GET", "/api/v1/campaigns/on-delta")[1]["campaign"]["login"] is None
     assert on("delta", staging.stage_next, adapter=remote) == "on-delta"
     assert on("delta", worker.run_pass)["admission_progress"] == 1
     assert store.read("on-delta")["tasks"][0]["attempt"] == 1
+    assert http("GET", "/api/v1/campaigns/on-delta")[1]["campaign"]["login"] is None
     assert http("GET", "/api/v1/health")[1]["clusters"][1]["login"] == "open"
 
 
@@ -343,12 +345,15 @@ def test_a_route_for_no_single_cluster_refuses_a_cluster_name(delta, method, pat
     assert status == 400 and "only the backend routes accept cluster" in reply["error"]
 
 
-def test_a_removed_cluster_gets_no_automatic_login(delta, setup):
+@pytest.mark.parametrize("manual", [True, False])
+def test_a_removed_cluster_follows_the_frozen_login_setting_of_its_campaign(delta, setup, manual):
+    campaigns.configure({"manual_login": manual}, "delta")
     campaigns.create(delta)
     shutil.move(campaigns.paths.controller_dir() / "clusters/delta", campaigns.paths.controller_dir() / "removed")
     assert clusters.names() == ["unity"]
-    assert cluster_access._login_options("delta") == cluster_access._OPEN_LOGIN_ONLY
-    assert cluster_access._login_options("unity") == cluster_access._login_options("telemetry-alias") == ()
+    words = " ".join(campaigns.slurm_adapter(store.read("on-delta")).transport._words())
+    assert ("ProxyCommand" in words) is manual
+    assert "ProxyCommand" not in " ".join(cluster_access.Ssh("telemetry-alias")._words())
 
 
 def test_two_first_settings_of_a_new_cluster_start_one_lane(delta, monkeypatch):
@@ -368,3 +373,65 @@ def test_two_first_settings_of_a_new_cluster_start_one_lane(delta, monkeypatch):
         thread.join()
     campaigns._lanes.pop("deltaai", None)
     assert started == ["deltaai"]
+
+
+class Closing(FakeSlurm):
+    """A cluster whose login closes once, in the middle of one step."""
+
+    def __init__(self):
+        super().__init__()
+        self.closes = None
+
+    def _step(self, name):
+        if self.closes == name:
+            self.closes = None
+            raise cluster_access.LoginClosed("delta")
+
+    def stage(self, campaign):
+        self._step("stage")
+        return super().stage(campaign)
+
+    def collect(self, campaign, task):
+        self._step("collect")
+        self.collected = getattr(self, "collected", 0) + 1
+        return super().collect(campaign, task)
+
+
+def test_a_login_that_closes_during_the_work_costs_nothing(delta):
+    campaigns.configure({"max_fetch_attempts": 1}, "delta")
+    campaigns.create(delta)
+    remote = Closing()
+    remote.closes = "stage"
+    assert on("delta", staging.stage_next, adapter=remote) is None
+    waiting = store.read("on-delta")
+    assert waiting["error"] is None and waiting["stage_failures"] == 0 and waiting["stage_retry_at"] == 0
+    assert on("delta", staging.stage_next, adapter=remote) == "on-delta"
+    worker = campaigns.Worker(adapter=remote, refresh_catalog=lambda: None)
+    assert on("delta", worker.run_pass)["admission_progress"] == 1
+    remote.terminal()
+    remote.closes = "collect"
+    on("delta", worker.run_pass)
+    task = store.read("on-delta")["tasks"][0]
+    assert task["state"] == "fetching" and task["observation"]["fetch_attempts"] == 0, task
+    on("delta", worker.run_pass)
+    assert remote.collected == 1 and "login" not in (store.read("on-delta")["tasks"][0]["error"] or "")
+
+
+def test_a_lane_whose_threads_do_not_all_start_stops_the_others(delta, monkeypatch):
+    stops = []
+
+    class Idle:
+        def __init__(self):
+            self.stop = threading.Event()
+            stops.append(self.stop)
+
+        def run(self):
+            self.stop.wait(30)
+
+    monkeypatch.setattr(campaigns, "Worker", Idle)
+    monkeypatch.setattr(staging, "run", lambda stop, slot: stop.wait(30))
+    monkeypatch.setattr("controller.result_archive.run", lambda stop, *args: stop.wait(30))
+    monkeypatch.delattr("controller.asset_store.run")
+    with pytest.raises(AttributeError):
+        campaigns._start_lane("delta")
+    assert "delta" not in campaigns._lanes and stops[0].is_set()

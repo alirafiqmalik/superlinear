@@ -127,6 +127,9 @@ def stage_next(slot=0, adapter=None, clock=None):
         try:
             with cluster_access.tracked(partial(store.add_staging_process, identity)):
                 receipt = slurm.stage(campaign)
+        except cluster_access.LoginClosed:
+            _recover(slot, adapter)  # No backoff: the upload starts again when the login opens.
+            return None
         except Exception as exc:
             _failed(campaign, str(exc) or type(exc).__name__, clock.wall())
             _recover(slot, adapter)

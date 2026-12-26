@@ -257,3 +257,13 @@ def test_the_programs_on_a_cluster_run_on_python_3_6(program):
     names |= {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
     assert not keywords & {"capture_output", "text", "missing_ok", "dirs_exist_ok"}
     assert not names & {"nullcontext", "file_digest", "removeprefix", "removesuffix", "is_relative_to", "fromisoformat"}
+
+
+def test_the_programs_that_only_the_default_cluster_runs_need_no_python_3_6():
+    """scratch_site.py serves automatic scratch, and drive_transfer_remote.py runs on a cluster only for direct Drive
+    transfers (route B). The test above leaves both out, because only the default cluster can use them."""
+    from controller import campaigns, result_archive
+    from controller.campaign_contract import CampaignError
+    assert "automatic_scratch" in campaigns.DEFAULT_CLUSTER_ONLY
+    with pytest.raises(CampaignError):  # Another cluster gets Drive only with an rclone remote, and then never directly.
+        result_archive.validate_drive({"folder_id": "folder", "direct": True, "rclone_remote": "fixture"})
