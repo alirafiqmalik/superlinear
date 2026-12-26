@@ -219,7 +219,7 @@ The plan then shows `maximum_charge_hours` for each partition and for the campai
 The controller never refuses a campaign because of the remaining hours. When a job does not fit:
 
 1. It goes only to the partitions where its time limit fits.
-2. If there are none, it gets a shorter time limit from at least five earlier runs of the same model class. If it reaches this limit, the next attempt has the declared limit and uses nothing of `max_attempts`.
+2. If there are none, it gets a shorter time limit from at least five earlier runs of the same model class. If it reaches this limit, the next attempt has the declared limit and uses nothing of `max_attempts`. A lower limit that Slurm sets uses up attempts.
 3. Otherwise only this task stays `waiting`. Its `error` gives the missing hours and the time limits that fit now. The task starts by itself when enough hours are free.
 
 See [ADR 0024](adr/0024-fit-jobs-to-the-remaining-hours.md).

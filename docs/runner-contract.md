@@ -155,8 +155,8 @@ Error bodies use `{"ok": false, "error": "<text>", "status": <HTTP status>}`. MC
 | `assets[]` | Path-free `name`, `kind`, `size_bytes`, `sha256` in declaration order, frozen at acceptance. Also returned by plan, submit, cancel, and MCP status. |
 | `spec.bundle_manifest` | `sha256`, `size_bytes`. |
 | `spec.backend.assets[]` | Frozen operator `path` or `unity_root` and optional `cache_hit`. Keep private. |
-| `tasks[]` | `attempt`, `state`, `job_name`, and `artifacts` (`files[]`, `controller_files[]` with `path`, `size_bytes`, `sha256`, `download_url`, optional `local_path`, plus `missing[]`, `complete`, `attempt`, `job_id`, `hardware`). |
-| `attempts[]` | `task_id`, `attempt`, `job_name`, `job_id`, `state`, `created_at`, `receipt`, `observation`. |
+| `tasks[]` | `attempt`, `state`, `job_name`, `granted` (the `granted` of the current attempt, or `null`), `shortened` (the first attempt that ended with `TIMEOUT` at a shorter limit that the controller granted, or `null`), and `artifacts` (`files[]`, `controller_files[]` with `path`, `size_bytes`, `sha256`, `download_url`, optional `local_path`, plus `missing[]`, `complete`, `attempt`, `job_id`, `hardware`). |
+| `attempts[]` | `task_id`, `attempt`, `job_name`, `job_id`, `state`, `created_at`, `receipt`, `observation`. `receipt.granted` has the `walltime_seconds` and the `partitions` that the job requested. The intent writes it before the submission, so a `receipt` can have `granted` and no `outcome` yet. It is `null` for an attempt from before version 0.38.1. `observation.seen_at` is the first time that the controller saw the job run or end. |
 | `stage_backoff` | `null`, or `failures`, `next_try_at` (UTC), and `reason` (`scratch capacity`, `upload timed out`, `asset verification failed`, `lease unavailable`, or `upload failed`). |
 | `result_archives[]` | `task_id`, `attempt`, `state`, `staged_bytes`, `error`, `file_count`, `routes`, `direct_errors`. With `?include_files=true`, includes full `manifest` with hashes and Drive IDs. |
 

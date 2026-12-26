@@ -51,6 +51,7 @@ INTERRUPTED = "interrupted submission; reconcile by unique job name before any r
 INCOMPLETE = "scheduler failed or required outputs missing"
 NEVER_STARTED = "the submission gave no job; the controller withdrew the attempt"
 DEPENDENCY_FAILED = "a required task did not complete"
+WAITS_FOR_HOURS = "waits for hours of the allocation"
 
 
 class Step(NamedTuple):
@@ -107,8 +108,18 @@ def _retryable(observation, pool):
 
 
 def ran_out_of_shorter_limit(task, observation):
-    """The job reached a time limit below the declared one, which the controller had set to fit the allocation."""
-    return observation["state"] == "TIMEOUT" and 0 < observation.get("elapsed_seconds", 0) < task["spec"]["resources"]["walltime_seconds"]
+    """The job reached a time limit that the controller made shorter than the declared one to fit the allocation.
+    "granted" is the time limit that the submission intent recorded. A lower limit of Slurm uses up attempts.
+    After it, the task gets only its declared limit, so this occurs only once for each task.
+    An attempt from before version 0.38.1 has no record, so a TIMEOUT before the declared limit counts."""
+    if observation["state"] != "TIMEOUT":
+        return False
+    declared = task["spec"]["resources"]["walltime_seconds"]
+    if task.get("granted"):
+        granted = task["granted"]["walltime_seconds"]
+        # Slurm ends a job at a time limit of whole minutes only at or after the limit.
+        return granted < declared and observation.get("elapsed_seconds", 0) >= granted
+    return 0 < observation.get("elapsed_seconds", 0) < declared
 
 
 def observed(task, observation, *, cancelling, max_attempts, now, pool=False):
@@ -118,9 +129,13 @@ def observed(task, observation, *, cancelling, max_attempts, now, pool=False):
         if task["state"] == SUBMITTING:
             return Decision(Step(UNCERTAIN, {"error": INTERRUPTED, "eligible_at": now + WITHDRAW_SECONDS}), None)
         return Decision(None, WITHDRAW if task["state"] == UNCERTAIN and task["eligible_at"] <= now else None)
-    carried = (task.get("observation") or {}).get("fetch_attempts", 0)
-    observation = {**observation, "fetch_attempts": carried}
+    before = task.get("observation") or {}
+    observation = {**observation, "fetch_attempts": before.get("fetch_attempts", 0)}
     state = observation["state"]
+    seen_at = state in SLURM_RUNNING | SLURM_TERMINAL and (before.get("seen_at") or observation.get("observed_at"))
+    if seen_at:
+        # The first time that the job ran or ended, in controller UTC. A job that is pending again has none.
+        observation["seen_at"] = seen_at
     job = {"job_id": observation["job_id"], "observation": observation}
     if task["state"] == UNCERTAIN:
         job["eligible_at"] = 0
@@ -129,6 +144,8 @@ def observed(task, observation, *, cancelling, max_attempts, now, pool=False):
     if state not in SLURM_TERMINAL:
         return Decision(Step(RUNNING if state in SLURM_RUNNING else ACCEPTED, {**job, "error": None}), None)
     fetching = Step(FETCHING, job)
+    # The attempt with the shorter limit does not use up an attempt.
+    max_attempts += bool(task.get("shortened"))
     if (_ends_in_cancellation(observation, cancelling) or (_retryable(observation, pool) and task["attempt"] < max_attempts)
             or ran_out_of_shorter_limit(task, observation)):
         return Decision(fetching, SALVAGE)
@@ -184,12 +201,18 @@ def undelivered(observation, error, *, conflict, max_fetch_attempts, retry_backo
                 {"error": error, "observation": observation, "eligible_at": now + retry_backoff_seconds})
 
 
+def _cancelled(task):
+    """A cancelled task that waited for hours does not say that it starts later."""
+    return Step(CANCELLED, {"error": "cancelled while it waited for hours of the allocation"}
+                if (task.get("error") or "").startswith(WAITS_FOR_HOURS) else {})
+
+
 def admission(task, dependency_states, *, cancelling, now):
     """A task considered for submission. dependency_states maps task_id to state."""
     if task["state"] != WAITING or task["eligible_at"] > now:
         return Decision(None, HOLD)
     if cancelling:
-        return Decision(Step(CANCELLED, {}), None)
+        return Decision(_cancelled(task), None)
     dependencies = task["spec"]["depends_on"]
     if any(dependency_states[d] in TERMINAL - {COMPLETED} for d in dependencies):
         return Decision(Step(BLOCKED, {"error": DEPENDENCY_FAILED}), None)
@@ -200,7 +223,7 @@ def admission(task, dependency_states, *, cancelling, now):
 
 def cancel_request(task):
     """Cancellation fences a task that is not submitted."""
-    return Step(CANCELLED, {}) if task["state"] == WAITING else None
+    return _cancelled(task) if task["state"] == WAITING else None
 
 
 def pool_finished(task_states):

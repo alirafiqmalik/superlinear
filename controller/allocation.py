@@ -7,10 +7,15 @@ jobs in GrpTRESRunMins. The Catalog survey reads both, with the price of each pa
 from __future__ import annotations
 
 import re
+from datetime import datetime
+
+from controller import campaign_lifecycle as lifecycle
 
 NO_LIMIT = -1
 SHORTEST_LIMIT_SECONDS = 900
 EARLIER_RUNS = 5
+# Far below one billing unit-minute, and about 1,000 times the binary error that many float subtractions add up.
+TOLERANCE_UNIT_MINUTES = 0.01
 _VALUE = re.compile(r"([A-Za-z][\w/:.-]*)=(N|[\d.]+)\(([\d.]+)\)")
 _MEMORY_GB = {"K": 1 / 1024**2, "M": 1 / 1024, "": 1 / 1024, "G": 1, "T": 1024}
 
@@ -63,30 +68,72 @@ def billing(resources, price, largest_only):
     return max(parts) if largest_only else sum(parts)
 
 
-def charge_hours(resources, partition, observed, settings):
-    """The hours that one attempt costs in this partition if it uses its whole time limit."""
+def minutes(seconds):
+    """Slurm rounds a time limit up to whole minutes."""
+    return -(-seconds // 60) * 60
+
+
+def _hours(resources, partition, observed, settings, seconds):
+    """The hours that a job of these seconds costs in this partition, not rounded. Only the display rounds."""
     price = weights(observed["partitions"].get(partition, {}).get("billing_weights"))
     units = billing(resources, price, observed["allocation"]["largest_only"])
-    return round(units * resources["walltime_seconds"] / 3600 / settings["billing_units_per_hour"], 4)
+    return units * seconds / 3600 / settings["billing_units_per_hour"]
 
 
-def free_hours(observed, settings, tasks):
+def _fits(cost, free, settings):
+    """The one comparison of a cost with the free hours."""
+    return cost <= free + TOLERANCE_UNIT_MINUTES / 60 / settings["billing_units_per_hour"]
+
+
+def _limit_hours(resources, partition, observed, settings, seconds):
+    """The hours of a time limit, which Slurm makes whole minutes."""
+    return _hours(resources, partition, observed, settings, minutes(seconds))
+
+
+def charge_hours(resources, partition, observed, settings):
+    """The hours that one attempt costs in this partition if it uses its whole time limit, rounded for display."""
+    return round(float(_limit_hours(resources, partition, observed, settings, resources["walltime_seconds"])), 4)
+
+
+def _in_survey(attempt, survey):
+    """The survey includes a job if it started after the controller first saw the job run or end. seen_at is that
+    time in controller UTC. squeue gives no start time, and sacct gives the time of the cluster without a zone."""
+    try:
+        return datetime.fromisoformat(attempt["observation"]["seen_at"]) < datetime.fromisoformat(survey)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _cost(attempt, observed, settings):
+    """An ended job costs its elapsed seconds, a job in Slurm the whole minutes of its time limit, in the most
+    expensive of its partitions. An attempt from before version 0.38.1 has no record, so it costs its declared limit in the most
+    expensive allowed partition."""
+    resources, seen = attempt["resources"], attempt["observation"] or {}
+    granted = attempt.get("granted") or {"walltime_seconds": resources["walltime_seconds"], "partitions": settings["allowed_partitions"]}
+    seconds = seen.get("elapsed_seconds", 0) if seen.get("state") in lifecycle.SLURM_TERMINAL else minutes(granted["walltime_seconds"])
+    return max(_hours(resources, name, observed, settings, seconds) for name in granted["partitions"])
+
+
+def free_hours(observed, settings, attempts):
     """The hours that a new job can still reserve, or None for a cluster without a limit on billing. Slurm reports the
-    reservation of running jobs only, so this subtracts the tasks that wait in Slurm or started after the survey."""
-    remaining = [row["remaining_hours"] for row in report(observed, settings) if row.get("resource") == "billing"]
+    reservation of running jobs only, and a survey can come before a job, so this subtracts each attempt that is in
+    Slurm or that the controller saw after the survey started, until the survey includes it."""
+    # Not the rounded remaining_hours of the report: a value rounded up can let a job in that Slurm holds.
+    remaining = [(limit["limit"] - limit["used"] - limit["reserved"]) / 60 / settings["billing_units_per_hour"]
+                 for limit in (observed.get("allocation") or {}).get("limits", []) if limit["resource"] == "billing"]
     if not remaining:
         return None
-    unseen = (task for task in tasks() if task["state"] != "running" or (task["observation"] or {}).get("start", "") > observed["observed_at"])
-    return min(remaining) - sum(max(charge_hours(task["spec"]["resources"], name, observed, settings) for name in settings["allowed_partitions"])
-                                for task in unseen)
+    survey = observed.get("survey_started_at") or observed["observed_at"]
+    return min(remaining) - sum(_cost(attempt, observed, settings) for attempt in attempts(survey) if not _in_survey(attempt, survey))
 
 
 def shorter_limit(resources, earlier_runs):
     """A time limit from the seconds of earlier runs of the same model class, or None. It is at least five minutes
-    below the declared limit, so a TIMEOUT before the declared limit always comes from it."""
+    below the declared limit, so a TIMEOUT before the declared limit always comes from it. It is whole minutes,
+    rounded down, so Slurm does not make it longer."""
     if len(earlier_runs) < EARLIER_RUNS:
         return None
-    seconds = max(SHORTEST_LIMIT_SECONDS, int(1.5 * max(earlier_runs)))
+    seconds = max(SHORTEST_LIMIT_SECONDS, int(1.5 * max(earlier_runs)) // 60 * 60)
     return seconds if seconds <= resources["walltime_seconds"] - 300 else None
 
 
@@ -94,8 +141,8 @@ def fit(resources, partitions, observed, settings, free, earlier_runs):
     """(partitions, time limit, hours) with which the task fits into the free hours, or None. The declared limit comes
     first. earlier_runs() is called only when that does not fit."""
     def affordable(seconds):
-        cost = {name: charge_hours({**resources, "walltime_seconds": seconds}, name, observed, settings) for name in partitions}
-        fitting = [name for name in partitions if cost[name] <= free]
+        cost = {name: _limit_hours(resources, name, observed, settings, seconds) for name in partitions}
+        fitting = [name for name in partitions if _fits(cost[name], free, settings)]
         return fitting and (fitting, seconds, max(cost[name] for name in fitting))
     declared = affordable(resources["walltime_seconds"])
     if declared:
@@ -110,7 +157,7 @@ def held(resources, partitions, observed, settings, free):
     cheapest = min(hour, key=hour.get)
     needed = hour[cheapest] * resources["walltime_seconds"] / 3600
     options = ", ".join(f"{int(max(0, free) / price * 60)} minutes in {name}" for name, price in sorted(hour.items(), key=lambda item: item[1]) if price)
-    return (f"waits for hours of the allocation: it needs {needed:.2f} h in {cheapest}, and {max(0, free):.2f} h are free on {settings['ssh_host']}, "
+    return (f"{lifecycle.WAITS_FOR_HOURS}: it needs {needed:.2f} h in {cheapest}, and {max(0, free):.2f} h are free on {settings['ssh_host']}, "
             f"so {needed - max(0, free):.2f} h are missing. It starts when enough hours are free. A time limit that fits now: {options}")
 
 
