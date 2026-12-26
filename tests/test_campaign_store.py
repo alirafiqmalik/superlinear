@@ -486,7 +486,7 @@ def test_worker_read_shares_one_snapshot_without_cursor_or_attempt_records(tmp_d
     assert reconcile == {**common, "attempts": [{"task_id": "a", "attempt": 1, "job_name": "job-1", "job_id": "7", "state": "accepted"}]}
     assert statements.count("BEGIN") == 2
     assert not [s for s in statements if "MAX(cursor)" in s]
-    assert [s for s in statements if "FROM attempts" in s] == [
+    assert [s for s in statements if "FROM attempts" in s and "FROM tasks" not in s] == [
         "SELECT task_id,attempt,job_name,job_id,state FROM attempts WHERE campaign_id='study' ORDER BY task_id,attempt"]
     with pytest.raises(FileNotFoundError):
         store.worker_read("missing")

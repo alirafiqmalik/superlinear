@@ -7,6 +7,9 @@ jobs in GrpTRESRunMins. The Catalog survey reads both, with the price of each pa
 from __future__ import annotations
 
 import re
+from datetime import datetime
+
+from controller import campaign_lifecycle as lifecycle
 
 NO_LIMIT = -1
 SHORTEST_LIMIT_SECONDS = 900
@@ -70,15 +73,34 @@ def charge_hours(resources, partition, observed, settings):
     return round(units * resources["walltime_seconds"] / 3600 / settings["billing_units_per_hour"], 4)
 
 
+def _in_survey(task, observed):
+    """A running job is in the reservation of the survey if it ran when the survey read it. squeue gives no start time,
+    and sacct gives the time of the cluster without a zone. So the start is the time of the observation minus the
+    elapsed seconds, and a job that squeue alone shows started at the time of the observation at the latest."""
+    seen = task["observation"] or {}
+    try:
+        started = datetime.fromisoformat(seen["observed_at"]).timestamp() - seen.get("elapsed_seconds", 0)
+        return task["state"] == "running" and started < datetime.fromisoformat(observed["observed_at"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _cost(task, observed, settings):
+    """The hours of the time limit and the partitions that the submission requested. An attempt from before
+    version 0.38.1 has no record, so it costs its declared limit in the most expensive allowed partition."""
+    granted = task.get("granted") or {"walltime_seconds": task["spec"]["resources"]["walltime_seconds"],
+                                      "partitions": settings["allowed_partitions"]}
+    resources = {**task["spec"]["resources"], "walltime_seconds": granted["walltime_seconds"]}
+    return max(charge_hours(resources, name, observed, settings) for name in granted["partitions"])
+
+
 def free_hours(observed, settings, tasks):
     """The hours that a new job can still reserve, or None for a cluster without a limit on billing. Slurm reports the
     reservation of running jobs only, so this subtracts the tasks that wait in Slurm or started after the survey."""
     remaining = [row["remaining_hours"] for row in report(observed, settings) if row.get("resource") == "billing"]
     if not remaining:
         return None
-    unseen = (task for task in tasks() if task["state"] != "running" or (task["observation"] or {}).get("start", "") > observed["observed_at"])
-    return min(remaining) - sum(max(charge_hours(task["spec"]["resources"], name, observed, settings) for name in settings["allowed_partitions"])
-                                for task in unseen)
+    return min(remaining) - sum(_cost(task, observed, settings) for task in tasks() if not _in_survey(task, observed))
 
 
 def shorter_limit(resources, earlier_runs):
@@ -110,7 +132,7 @@ def held(resources, partitions, observed, settings, free):
     cheapest = min(hour, key=hour.get)
     needed = hour[cheapest] * resources["walltime_seconds"] / 3600
     options = ", ".join(f"{int(max(0, free) / price * 60)} minutes in {name}" for name, price in sorted(hour.items(), key=lambda item: item[1]) if price)
-    return (f"waits for hours of the allocation: it needs {needed:.2f} h in {cheapest}, and {max(0, free):.2f} h are free on {settings['ssh_host']}, "
+    return (f"{lifecycle.WAITS_FOR_HOURS}: it needs {needed:.2f} h in {cheapest}, and {max(0, free):.2f} h are free on {settings['ssh_host']}, "
             f"so {needed - max(0, free):.2f} h are missing. It starts when enough hours are free. A time limit that fits now: {options}")
 
 

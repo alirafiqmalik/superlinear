@@ -259,7 +259,7 @@ def test_terminal_delivery_updates_attempt_without_repeating_job_id(setup, sched
     assert attempt["state"] == expected
     assert attempt["job_id"] == "123"
     assert attempt["observation"]["state"] == scheduler_state
-    assert attempt["receipt"] == {"outcome": "accepted", "job_id": "123"}
+    assert attempt["receipt"] == {"outcome": "accepted", "job_id": "123", "granted": {"walltime_seconds": 3600, "partitions": ["gpu", "gpu-preempt"]}}
 
 
 @pytest.mark.parametrize("failure", ["PREEMPTED", "NODE_FAIL", "BOOT_FAIL"])
@@ -348,7 +348,7 @@ def test_detail_resend_and_cancel_keep_the_full_snapshot(setup):
     assert resend.status == 200
     cancelled = campaigns.cancel("study", adapter=fake)
     for value in (detail, json.loads(resend.body)["campaign"], cancelled):
-        assert value["attempts"][0]["receipt"] == {"outcome": "accepted", "job_id": "123"}
+        assert value["attempts"][0]["receipt"] == {"outcome": "accepted", "job_id": "123", "granted": {"walltime_seconds": 3600, "partitions": ["gpu", "gpu-preempt"]}}
         assert value["result_cursor"] > 0
     assert cancelled["result_cursor"] == store.results("study")["next_cursor"]
 

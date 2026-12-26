@@ -370,14 +370,16 @@ def _fit_allocation(task, placement, observed, limits, free):
     return {**task, "spec": spec}, {**placement, "selected_partitions": partitions}, hours
 
 
-def _intent(campaign, task):
+def _intent(campaign, task, placement=None):
+    """The intent also records the time limit and the partitions that the job requests."""
     attempt = task["attempt"] + 1
     digest = hashlib.sha256(f"{campaign['id']}/{task['task_id']}/{attempt}".encode()).hexdigest()[:20]
     name = f"{campaign['id'][:64]}-{task['task_id'][:10]}-{digest}"
     step = lifecycle.intent(attempt, name)
-    store.record_intent(campaign["id"], task["task_id"], step)
+    granted = placement and {"walltime_seconds": task["spec"]["resources"]["walltime_seconds"], "partitions": placement["selected_partitions"]}
+    store.record_intent(campaign["id"], task["task_id"], step, granted)
     return {**task, "attempt": attempt, "job_name": name, "state": step.state, "job_id": None,
-            "observation": None, "eligible_at": 0.0}
+            "observation": None, "eligible_at": 0.0, "granted": granted}
 
 
 def _file_receipts(campaign, task, local, names, *, allow_empty=False):
@@ -756,7 +758,7 @@ def tick(identity=None, adapter=None, clock=None, stop=None):
                             _campaign_failed(campaign_id, "scratch_lease", exc)
                             break
                         _resolved(campaign, "scratch_lease")
-                    task = _intent(campaign, task)
+                    task = _intent(campaign, task, placement)
                     admission_attempts += 1
                     try:
                         receipt = slurm.submit(campaign, task, placement)
