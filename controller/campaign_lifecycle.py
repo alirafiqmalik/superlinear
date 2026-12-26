@@ -106,6 +106,11 @@ def _retryable(observation, pool):
         state == "TIMEOUT" or state == "FAILED" and observation.get("exit_code") == POOL_CONTINUE)
 
 
+def ran_out_of_shorter_limit(task, observation):
+    """The job reached a time limit below the declared one, which the controller had set to fit the allocation."""
+    return observation["state"] == "TIMEOUT" and 0 < observation.get("elapsed_seconds", 0) < task["spec"]["resources"]["walltime_seconds"]
+
+
 def observed(task, observation, *, cancelling, max_attempts, now, pool=False):
     """One scheduler observation, or None, for an active task that has a job name.
     task is the record from before this pass. pool marks a task of a work pool."""
@@ -124,7 +129,8 @@ def observed(task, observation, *, cancelling, max_attempts, now, pool=False):
     if state not in SLURM_TERMINAL:
         return Decision(Step(RUNNING if state in SLURM_RUNNING else ACCEPTED, {**job, "error": None}), None)
     fetching = Step(FETCHING, job)
-    if _ends_in_cancellation(observation, cancelling) or (_retryable(observation, pool) and task["attempt"] < max_attempts):
+    if (_ends_in_cancellation(observation, cancelling) or (_retryable(observation, pool) and task["attempt"] < max_attempts)
+            or ran_out_of_shorter_limit(task, observation)):
         return Decision(fetching, SALVAGE)
     if task["state"] == FETCHING and task["eligible_at"] > now:
         return Decision(fetching, HOLD)
@@ -150,6 +156,9 @@ def salvaged(task, observation, *, cancelling, retry_backoff_seconds, now, failu
     if pool:
         return Step(WAITING, {"eligible_at": now + retry_backoff_seconds, "observation": observation,
                               "error": f"work pool task stopped: {observation['state']}; it continues in a new attempt"})
+    if ran_out_of_shorter_limit(task, observation):
+        return Step(WAITING, {"eligible_at": now, "observation": observation,
+                              "error": "the job reached the shorter time limit from earlier runs; the next attempt has the declared limit"})
     return Step(WAITING, {"eligible_at": now + _retry_delay(retry_backoff_seconds, task["attempt"]),
                           "observation": observation,
                           "error": f"infrastructure failure: {observation['state']}; bounded retry scheduled"})

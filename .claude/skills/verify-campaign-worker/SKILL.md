@@ -55,10 +55,10 @@ The model covers these code paths. If your diff changes one of them, or changes 
 
 One model step is one journal transaction or one Slurm call in the code. If your change splits a transaction in two, or moves a Slurm call before a journal write, the model must split or move the step too.
 
-The models, the walks, and the code agree at version 0.35.0, and both checks end as expected. To see whether covered code changed since then, find the commit that set this version in `.claude-plugin/plugin.json`:
+The models, the walks, and the code agree at version 0.37.0, and both checks end as expected. To see whether covered code changed since then, find the commit that set this version in `.claude-plugin/plugin.json`:
 
 ```sh
-since=$(git log --format=%H -S'"version": "0.35.0"' -- .claude-plugin/plugin.json | tail -1)
+since=$(git log --format=%H -S'"version": "0.37.0"' -- .claude-plugin/plugin.json | tail -1)
 git log --oneline "$since"..HEAD -- controller/campaigns.py controller/campaign_lifecycle.py controller/campaign_store.py controller/campaign_slurm.py controller/staging.py controller/clusters.py controller/bundle_storage.py
 ```
 
@@ -90,7 +90,7 @@ Never delete a broken variant to get a green run.
 - Slurm observation by job name is exact when it succeeds. A failed observation keeps the state of its task, and its campaign is not admitted in that pass. A lost `sbatch` reply can still create the job later.
 - Only the upload of `c1` is modeled; `c2` starts staged. Two uploads share no state but the storage totals. The queue order, slots, and backoff are left out: `tests/test_staging.py` checks them.
 - One pass runs at a time in each lane. The comparison of a Slurm answer with its task record matters only when a second controller process shares the journal, which the model leaves out.
-- Campaign acceptance, catalog refresh, staging details, dependencies, budgets (`max_new_tasks_per_pass`, `admission_budget_seconds`), TRES ceilings, and result delivery details are left out. Placement failures act like the end of a campaign's admission.
+- Campaign acceptance, catalog refresh, staging details, dependencies, budgets (`max_new_tasks_per_pass`, `admission_budget_seconds`), TRES ceilings, the free hours of an allocation (`_fit_allocation`), and result delivery details are left out. Placement failures act like the end of a campaign's admission. The free hours only hold a waiting task or change its time limit and partitions before the intent. A TIMEOUT at a shorter limit gives one more attempt (`tests/test_fit_allocation.py`).
 - The rule counts only this controller's tasks. Jobs that the same account runs outside the controller also use the Slurm limits, and the controller cannot see them.
 - `sbatch` can report a broken connection after Slurm created the job. The submission shell then asks `squeue` for the unique job name. When it finds no job, the attempt is `uncertain`, because the job can appear later. Any other refusal ends as `rejected`.
 - A job of a withdrawn attempt ends at its start guard, so the model leaves it out. If the controller loses the journal write after the withdrawal and Slurm then shows that job, the attempt ends as `failed`, and nothing runs twice.

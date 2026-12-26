@@ -1,4 +1,4 @@
-"""The hours that Slurm still lets an account use, and the hours that a task can cost.
+"""The hours that Slurm still lets an account use, the hours that a task can cost, and how a task fits into the rest.
 
 Slurm keeps the limit and the use in GrpTRESMins of the QOS or the account, and the reservation of the running
 jobs in GrpTRESRunMins. The Catalog survey reads both, with the price of each partition. Nothing here asks Slurm.
@@ -9,6 +9,8 @@ from __future__ import annotations
 import re
 
 NO_LIMIT = -1
+SHORTEST_LIMIT_SECONDS = 900
+EARLIER_RUNS = 5
 _VALUE = re.compile(r"([A-Za-z][\w/:.-]*)=(N|[\d.]+)\(([\d.]+)\)")
 _MEMORY_GB = {"K": 1 / 1024**2, "M": 1 / 1024, "": 1 / 1024, "G": 1, "T": 1024}
 
@@ -66,6 +68,50 @@ def charge_hours(resources, partition, observed, settings):
     price = weights(observed["partitions"].get(partition, {}).get("billing_weights"))
     units = billing(resources, price, observed["allocation"]["largest_only"])
     return round(units * resources["walltime_seconds"] / 3600 / settings["billing_units_per_hour"], 4)
+
+
+def free_hours(observed, settings, tasks):
+    """The hours that a new job can still reserve, or None for a cluster without a limit on billing. Slurm reports the
+    reservation of running jobs only, so this subtracts the tasks that wait in Slurm or started after the survey."""
+    remaining = [row["remaining_hours"] for row in report(observed, settings) if row.get("resource") == "billing"]
+    if not remaining:
+        return None
+    unseen = (task for task in tasks() if task["state"] != "running" or (task["observation"] or {}).get("start", "") > observed["observed_at"])
+    return min(remaining) - sum(max(charge_hours(task["spec"]["resources"], name, observed, settings) for name in settings["allowed_partitions"])
+                                for task in unseen)
+
+
+def shorter_limit(resources, earlier_runs):
+    """A time limit from the seconds of earlier runs of the same model class, or None. It is at least five minutes
+    below the declared limit, so a TIMEOUT before the declared limit always comes from it."""
+    if len(earlier_runs) < EARLIER_RUNS:
+        return None
+    seconds = max(SHORTEST_LIMIT_SECONDS, int(1.5 * max(earlier_runs)))
+    return seconds if seconds <= resources["walltime_seconds"] - 300 else None
+
+
+def fit(resources, partitions, observed, settings, free, earlier_runs):
+    """(partitions, time limit, hours) with which the task fits into the free hours, or None. The declared limit comes
+    first. earlier_runs() is called only when that does not fit."""
+    def affordable(seconds):
+        cost = {name: charge_hours({**resources, "walltime_seconds": seconds}, name, observed, settings) for name in partitions}
+        fitting = [name for name in partitions if cost[name] <= free]
+        return fitting and (fitting, seconds, max(cost[name] for name in fitting))
+    declared = affordable(resources["walltime_seconds"])
+    if declared:
+        return declared
+    seconds = shorter_limit(resources, earlier_runs())
+    return seconds and affordable(seconds) or None
+
+
+def held(resources, partitions, observed, settings, free):
+    """Why the task waits, and what would fit now."""
+    hour = {name: charge_hours({**resources, "walltime_seconds": 3600}, name, observed, settings) for name in partitions}
+    cheapest = min(hour, key=hour.get)
+    needed = hour[cheapest] * resources["walltime_seconds"] / 3600
+    options = ", ".join(f"{int(max(0, free) / price * 60)} minutes in {name}" for name, price in sorted(hour.items(), key=lambda item: item[1]) if price)
+    return (f"waits for hours of the allocation: it needs {needed:.2f} h in {cheapest}, and {max(0, free):.2f} h are free on {settings['ssh_host']}, "
+            f"so {needed - max(0, free):.2f} h are missing. It starts when enough hours are free. A time limit that fits now: {options}")
 
 
 def report(observed, settings):

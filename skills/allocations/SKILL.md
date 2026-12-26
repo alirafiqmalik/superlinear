@@ -14,5 +14,8 @@ description: Check how many GPU hours remain on each cluster and what a campaign
 4. For the cost of a campaign, plan it with `mcp__unity-hpc__unity_campaign_plan`. `allocation.maximum_charge_hours` is the cost if each task uses its whole time limit once.
    Each partition has its own `maximum_charge_hours`. A shorter `walltime_seconds` decreases it.
 
+5. Submit a campaign also when it does not fit. The controller starts each task when enough hours are free. The `error` of a waiting task gives the missing hours and the time limits that fit now.
+   Give these options to the user. Do not split or cancel the campaign without a request.
+
 Slurm charges the time that a job runs, not its time limit. Running jobs reserve the rest of their time limit until they end.
 Do not cancel or change jobs of other users of the account. Their use is in the same numbers.

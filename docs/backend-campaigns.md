@@ -216,6 +216,14 @@ Some sites give an account a number of hours. The controller reads the limit, th
 If Slurm limits `billing`, set `billing_units_per_hour` to the units of one hour at your site, and compare `remaining_hours` with the tool of the site.
 The plan then shows `maximum_charge_hours` for each partition and for the campaign: one attempt of each task that uses its whole time limit. The price includes CPUs and memory, because some sites charge the largest part of a request and others charge the sum.
 
+The controller never refuses a campaign because of the remaining hours. When a job does not fit:
+
+1. It goes only to the partitions where its time limit fits.
+2. If there are none, it gets a shorter time limit from at least five earlier runs of the same model class. If it reaches this limit, the next attempt has the declared limit and uses nothing of `max_attempts`.
+3. Otherwise only this task stays `waiting`. Its `error` gives the missing hours and the time limits that fit now. The task starts by itself when enough hours are free.
+
+See [ADR 0024](adr/0024-fit-jobs-to-the-remaining-hours.md).
+
 ## HTTP routes
 
 The backend routes accept `cluster=NAME` for a cluster other than the default one. Other routes refuse it. A campaign names its cluster in the declaration.
@@ -267,7 +275,7 @@ Use `summary=true` on backend reads, probe, plan, or reclaim for counts in place
 
 | Task state | Meaning |
 |---|---|
-| `waiting` | Waiting for dependencies, retry delay, staging, or capacity |
+| `waiting` | Waiting for dependencies, retry delay, staging, capacity, or hours of the allocation |
 | `submitting` | The controller recorded intent before the Slurm call |
 | `uncertain` | No proof of the submission outcome. The controller checks the attempt and resolves it. |
 | `accepted` | Slurm holds the job outside a running state |

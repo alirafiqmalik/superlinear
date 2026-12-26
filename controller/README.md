@@ -38,7 +38,7 @@ See [architecture](../ARCHITECTURE.md) for the order of operations and [the camp
 | [`clusters.py`](clusters.py) | List the configured clusters and select the one that a thread serves. |
 | [`cluster_access.py`](cluster_access.py) | Check SSH identity, run remote commands, and transfer files. |
 | [`campaign_slurm.py`](campaign_slurm.py) | Stage source, build job scripts, submit, observe, cancel, collect, and survey Slurm. |
-| [`allocation.py`](allocation.py) | Read the hour limits from the Slurm survey and calculate the cost of a task. |
+| [`allocation.py`](allocation.py) | Read the hour limits from the Slurm survey, calculate the cost of a task, and fit it to the free hours. |
 | [`catalog.py`](catalog.py) | Save the Slurm survey and decide Catalog freshness and refresh times. |
 | [`cluster_session.py`](cluster_session.py) | Manage the login-node tmux session for telemetry samples. |
 | [`telemetry.py`](telemetry.py) | Schedule telemetry collection and synchronize the local archive. |

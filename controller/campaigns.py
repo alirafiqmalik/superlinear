@@ -17,12 +17,13 @@ import threading
 import time
 from collections import Counter, defaultdict
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlencode
 
 from lib import paths
-from controller import bundle_storage, campaign_contract as contract, campaign_lifecycle as lifecycle, campaign_planner as planner, campaign_store as store, catalog, events, gpu_idle, hardware_class
+from controller import allocation, bundle_storage, campaign_contract as contract, campaign_lifecycle as lifecycle, campaign_planner as planner, campaign_store as store, catalog, events, gpu_idle, hardware_class
 from controller import cluster_access, clusters, managed_assets, managed_storage, scratch_lease, storage_index, storage_placement
 from controller.campaign_slurm import SlurmAdapter
 from controller.cluster_access import clean_ssh_host, clean_ssh_identity
@@ -340,6 +341,20 @@ def _accept(specification, bundle, request_hash):
     value = store.read(identity)
     value["idempotent"] = already
     return value
+
+
+def _fit_allocation(task, placement, observed, limits, free):
+    """The task and its placement as they fit into the free hours, and the hours that they reserve, or None."""
+    resources = task["spec"]["resources"]
+    # After a TIMEOUT at a shorter limit, the task gets its declared limit.
+    declared_only = task["observation"] and lifecycle.ran_out_of_shorter_limit(task, task["observation"])
+    fitted = allocation.fit(resources, placement["selected_partitions"], observed, limits, free,
+                            lambda: [] if declared_only else store.run_seconds(task["spec"].get("model_class")))
+    if fitted is None:
+        return None
+    partitions, seconds, hours = fitted
+    spec = {**task["spec"], "resources": {**resources, "walltime_seconds": seconds}}
+    return {**task, "spec": spec}, {**placement, "selected_partitions": partitions}, hours
 
 
 def _intent(campaign, task):
@@ -688,6 +703,7 @@ def tick(identity=None, adapter=None, clock=None, stop=None):
                     try:
                         if observed is planner.UNREAD:
                             observed = catalog.load()
+                            free_hours = allocation.free_hours(observed, controller_limits, partial(store.tasks_in_states, lifecycle.IN_SLURM))
                         placement = planner.select(task["spec"]["resources"], backend, observed, now=clock.wall())
                     except Exception as exc:
                         _campaign_failed(campaign_id, "placement", exc)
@@ -704,6 +720,14 @@ def tick(identity=None, adapter=None, clock=None, stop=None):
                             or exceeds(placement["qos_limits"], ("max_submit_jobs", "max_jobs"), "max_tres_per_user", active[placement["qos"]])
                             or exceeds(placement["account_limits"], ("max_submit_jobs", "max_jobs", "grp_submit_jobs", "grp_jobs"), "grp_tres", overall)):
                         continue
+                    if free_hours is not None:
+                        fitted = _fit_allocation(task, placement, observed, controller_limits, free_hours)
+                        if fitted is None:
+                            store.record_task_error(campaign["id"], task["task_id"], allocation.held(
+                                task["spec"]["resources"], placement["selected_partitions"], observed, controller_limits, free_hours))
+                            continue
+                        task, placement, hours = fitted
+                        free_hours -= hours
                     if admission_attempts >= controller_limits["max_new_tasks_per_pass"] or over_budget:
                         deferred_eligible = True
                         break
