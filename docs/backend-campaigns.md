@@ -320,7 +320,8 @@ scripts/hpc-campaign close-uncertain CAMPAIGN TASK ATTEMPT --operator OPERATOR -
 
 The command checks the queue and accounting under the submission receipt lock. A Slurm record, a receipt, a started job, or a failed check prevents closure. If the attempt is withdrawn, the journal records the operator and reason in an `uncertain_closed` event.
 
-Three failures prove that no job exists: a full Slurm submit limit, a connection to the Slurm controller that never opened, and a job script that did not reach Unity.
+The Worker sends the script on standard input to the command that runs `sbatch` under the receipt lock. The command verifies the script length before it runs `sbatch`.
+A full Slurm submit limit, a connection to the Slurm controller that never opened, or an explicit script-write failure lets the controller retry. A dropped SSH connection with no proof keeps the attempt uncertain.
 The task then returns to `waiting` with the text of the failure in its `error`, and the controller tries again after `retry_backoff_seconds`.
 The refused attempt stays in `attempts` as `rejected` until the next try replaces it. It uses nothing of `max_attempts`.
 

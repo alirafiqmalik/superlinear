@@ -1154,15 +1154,13 @@ def test_failed_submit_needs_an_explicit_refusal_to_be_rejected(setup, monkeypat
     campaign = campaigns.create(spec)
     task = campaigns._intent(campaign, campaign["tasks"][0])
     adapter = SlurmAdapter(campaign["spec"]["backend"], transport=Canned(""))
-    replies = iter([subprocess.CompletedProcess([], 0, "", ""), subprocess.CompletedProcess([], 1, "", stderr)])
-    monkeypatch.setattr(adapter.transport, "run", lambda *args, **kwargs: next(replies))
+    monkeypatch.setattr(adapter.transport, "run", lambda *args, **kwargs: subprocess.CompletedProcess([], 1, "", stderr))
     placement = campaigns.planner.select(task["spec"]["resources"], campaigns.settings())
     assert adapter.submit(campaign, task, placement)["outcome"] == outcome
 
 
 @pytest.mark.parametrize("reply", [subprocess.CompletedProcess([], 255, "", "ssh: connection timed out"), subprocess.TimeoutExpired("ssh", 60)])
-def test_a_lost_job_script_upload_is_tried_again(setup, monkeypatch, reply):
-    """sbatch did not run, so no job can exist."""
+def test_a_lost_connection_without_a_receipt_is_uncertain(setup, monkeypatch, reply):
     spec, _ = setup
     campaign = campaigns.create(spec)
     task = campaigns._intent(campaign, campaign["tasks"][0])
@@ -1173,7 +1171,7 @@ def test_a_lost_job_script_upload_is_tried_again(setup, monkeypatch, reply):
         return reply
     monkeypatch.setattr(adapter.transport, "run", run)
     placement = campaigns.planner.select(task["spec"]["resources"], campaigns.settings())
-    assert adapter.submit(campaign, task, placement)["outcome"] == "waiting"
+    assert adapter.submit(campaign, task, placement)["outcome"] == "uncertain"
 
 
 def test_a_full_submit_limit_keeps_the_task_and_its_attempt_budget(setup):
@@ -1389,14 +1387,6 @@ def lost(setup, tmp_path):
             return adapter.submit(campaign, task, placement)
         def upload(self):
             job.write_text(script(settings, campaign, task, placement))
-        def upload_command(self):
-            sent = []
-            class Recorder:
-                def run(self, command, *, timeout, input=None):
-                    sent.append(command)
-                    return subprocess.CompletedProcess([], 1, "", "recorded only")
-            SlurmAdapter(settings, transport=Recorder()).submit(campaign, task, placement)
-            return sent[0]
         def withdraw(self):
             return adapter.withdraw(campaign, [task])[task["job_name"]]
         def run(self):
@@ -1413,6 +1403,7 @@ def lost(setup, tmp_path):
             store.record_transition(campaign["id"], task["task_id"], "uncertain")
     Lost.job = job
     Lost.adapter = adapter
+    Lost.queue = tmp_path / "queue"
     return Lost()
 
 
@@ -1486,6 +1477,41 @@ def test_a_receipt_answers_a_lost_submission(lost):
     assert lost.run() == 0 and lost.worked()
 
 
+def test_sends_script_and_submits_in_a_single_remote_call(lost, monkeypatch):
+    run = lost.adapter.transport.run
+    calls = []
+
+    def record(command, *, timeout, input=None):
+        calls.append(input)
+        return run(command, timeout=timeout, input=input)
+
+    monkeypatch.setattr(lost.adapter.transport, "run", record)
+    assert lost.submit() == {"outcome": "accepted", "job_id": "123"}
+    assert calls == [lost.job.read_text()]
+
+
+def test_a_lost_connection_after_sbatch_keeps_one_job(lost, monkeypatch):
+    run = lost.adapter.transport.run
+
+    def disconnect(command, *, timeout, input=None):
+        reply = run(command, timeout=timeout, input=input)
+        assert reply.stdout == "123\n"
+        return subprocess.CompletedProcess([], 255, "", "connection closed before the receipt arrived")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lost.adapter.transport, "run", disconnect)
+        receipt = lost.submit()
+    assert receipt["outcome"] == "uncertain"
+    step = lifecycle.submitted(receipt, now=1000, retry_backoff_seconds=1)
+    store.record_submission("study", "model-a", 1, receipt, step)
+    for command in ("squeue", "sacct"):
+        lost.tool(command, "exit 0")
+    campaigns.tick("study", adapter=lost.adapter, clock=FakeClock(wall=1600))
+    task, = store.read("study")["tasks"]
+    assert (task["state"], task["job_id"], task["attempt"]) == ("accepted", "123", 1)
+    assert lost.queue.read_text().splitlines() == [str(lost.job)]
+
+
 def test_a_running_submission_shell_holds_off_the_withdrawal(lost):
     lost.upload()
     with open(str(lost.receipt) + ".lock", "w") as handle:
@@ -1509,13 +1535,19 @@ def test_a_marker_name_in_the_task_command_is_no_start_guard(lost):
     assert lost.withdraw()["outcome"] == "uncertain"
 
 
-def test_a_late_partial_upload_cannot_damage_the_job_script(lost):
+def test_a_short_script_is_not_submitted_and_does_not_replace_the_script(lost, monkeypatch):
     lost.upload()
     whole = lost.job.read_text()
-    late = lost.upload_command()
-    result = subprocess.run(["bash", "-c", late], input=whole[:40], capture_output=True, text=True)
-    assert result.returncode != 0 and lost.job.read_text() == whole
-    assert subprocess.run(["bash", "-c", late], input=whole, capture_output=True, text=True).returncode == 0
+    run = lost.adapter.transport.run
+
+    def partial(command, *, timeout, input=None):
+        return run(command, timeout=timeout, input=input[:40])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lost.adapter.transport, "run", partial)
+        assert lost.submit()["outcome"] == "waiting"
+    assert lost.job.read_text() == whole and not lost.queued()
+    assert lost.submit() == {"outcome": "accepted", "job_id": "123"}
     assert lost.job.read_text() == whole and sorted(p.name for p in lost.job.parent.iterdir()) == [lost.job.name]
 
 

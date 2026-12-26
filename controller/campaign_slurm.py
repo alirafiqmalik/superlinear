@@ -341,27 +341,26 @@ class SlurmAdapter:
                    if backend.get("managed_storage") else "")
         body = script(self.settings, campaign, task, placement)
         part = path + ".tmp"
-        upload = f"cat > {part} && test $(wc -c < {part}) -eq {len(body.encode())} && mv -f {part} {path}"
-        try:
-            result = self.command("umask 077; " + prepare + upload, input=body)
-            failure = result.stderr[-1500:] if result.returncode else None
-        except (OSError, subprocess.SubprocessError) as exc:
-            failure = str(exc)
-        if failure is not None:
-            return {"outcome": "waiting", "error": "job script staging failed: " + failure}
+        write = f'{prepare}cat > {part} && test "$(wc -c < {part})" -eq {len(body.encode())} && mv -f -- {part} {path}'
         receipt, lock, pending = (shlex.quote(base + "/receipts/" + task["job_name"] + suffix) for suffix in ("", ".lock", ".tmp"))
         sbatch = "sbatch --parsable --export=NIL " if backend.get("managed_storage") else "sbatch --parsable "
         marker = start_marker(base, task["job_name"])
-        code = "\n".join(["set -u", "exec 9>" + lock, "flock 9 || exit 1", "if test -s " + receipt + "; then cat " + receipt + "; exit 0; fi",
+        code = "\n".join(["set -u; umask 077", "exec 9>" + lock, "flock 9 || exit 1", "if test -s " + receipt + "; then cat " + receipt + "; exit 0; fi",
                            "test ! -L " + marker + " || exit 1",
-                           sbatch + path + " >" + pending, "HPC_RC=$?",
+                           f"{write} || {{ rm -f -- {part}; echo HPC_JOB_SCRIPT_NOT_SUBMITTED >&2; exit 1; }}",
+                           sbatch + path + " </dev/null >" + pending, "HPC_RC=$?",
                            "if test \"$HPC_RC\" -ne 0; then timeout 20 squeue -h -o %A -n " + shlex.quote(task["job_name"]) + " >" + pending + " 2>/dev/null || echo HPC_QUEUE_UNREAD >&2;"
                            " test -s " + pending + " || { test -L " + marker + " || echo HPC_SUBMISSION_FAILED >&2; exit \"$HPC_RC\"; }; fi",
                            "mv " + pending + " " + receipt, "cat " + receipt])
-        result = self.command("bash -c " + shlex.quote(code))
+        try:
+            result = self.command("bash -c " + shlex.quote(code), input=body)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"outcome": "uncertain", "error": str(exc)}
         match = re.fullmatch(r"\s*(\d+)(?:;[A-Za-z0-9_.-]+)?\s*", result.stdout)
         if result.returncode == 0 and match:
             return {"outcome": "accepted", "job_id": match[1]}
+        if "HPC_JOB_SCRIPT_NOT_SUBMITTED" in result.stderr.splitlines():
+            return {"outcome": "waiting", "error": "job script staging failed: " + result.stderr[-1500:]}
         return {"outcome": refusal(result.stderr), "error": result.stderr[-1500:] or "submission receipt missing"}
 
     def withdraw(self, campaign, tasks, *, check_slurm_since=None):

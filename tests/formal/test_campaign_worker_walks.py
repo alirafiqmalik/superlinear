@@ -3,8 +3,8 @@ tests/formal/campaign_worker/CampaignWorker.tla.
 
 Each walk drives staging.stage_next, campaigns.tick, and campaigns.cancel through a fake Slurm.
 A pass or a cancel also runs in the middle of an upload, and a cancel in the middle of a Slurm query.
-The walk picks submit outcomes (accepted, reply lost after sbatch, reply lost
-while sbatch can still run, refused, submit limit full), jobs that appear after Slurm answered,
+The walk picks submit outcomes (accepted, script refused, connection lost while sending the script,
+reply lost after sbatch, refused, submit limit full), jobs that appear after Slurm answered,
 job ends, controller crashes before and after journal writes and Slurm calls, and journal write errors. After every
 step it checks the model's rules on the real journal and the fake Slurm.
 Half of the walks run in the lane of a second cluster. An open campaign of the other lane must not change.
@@ -121,13 +121,15 @@ class World:
         self.names[name] = (campaign["id"], task["task_id"], task["attempt"])
         self.fault()
         outcome = self.rng.choice(["accepted", "accepted", "lost-after-sbatch", "lost-after-job-ended",
-                                   "lost-in-flight", "lost-before-sbatch", "refused", "limit"])
+                                   "lost-in-flight", "lost-sending-script", "short-script", "refused", "limit"])
         self.log.append(f"    submit {task['task_id']}#{task['attempt']}: {outcome}")
         if outcome in ("accepted", "lost-after-sbatch", "lost-after-job-ended"):
             self._job(name)
             if outcome == "lost-after-job-ended":
                 self.jobs[name].update(state="COMPLETED", started=True, accounting_delay=1)
         elif outcome == "lost-in-flight":
+            self.inflight.add(name)
+        elif outcome == "lost-sending-script" and self.rng.random() < 0.5:
             self.inflight.add(name)
         self.fault()
         if outcome == "accepted":
@@ -136,6 +138,8 @@ class World:
             return {"outcome": "rejected", "error": "HPC_SUBMISSION_REJECTED"}
         if outcome == "limit":
             return {"outcome": "waiting", "error": "QOSMaxSubmitJobPerUserLimit"}
+        if outcome == "short-script":
+            return {"outcome": "waiting", "error": "HPC_JOB_SCRIPT_NOT_SUBMITTED"}
         if self.rng.random() < 0.5:
             raise RuntimeError("ssh connection lost")
         return {"outcome": "uncertain", "error": "submission receipt missing"}
