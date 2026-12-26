@@ -177,11 +177,36 @@ def one_pass():
     """One pass of a loop. After the first closed login in it, each later remote call for that host refuses at
     once, without a process."""
     previous = getattr(_pass, "refused", None)
+    previous_checks = getattr(_pass, "login_checks", None)
     _pass.refused = set()
+    _pass.login_checks = {}
     try:
         yield
     finally:
         _pass.refused = previous
+        _pass.login_checks = previous_checks
+
+
+def require_login(host, manual=None):
+    """Check access before local work that requires a remote command to finish."""
+    refused = getattr(_pass, "refused", None)
+    if refused is not None and host in refused:
+        raise LoginClosed(host)
+    checks = getattr(_pass, "login_checks", None)
+    key = host, manual
+    if checks is None or key not in checks:
+        if manual and _laneless(host):
+            closed = True
+        else:
+            closed = _manual(host, manual) and _closed_now(host)
+            if closed and refused is not None:
+                refused.add(host)
+        if checks is not None:
+            checks[key] = closed
+    else:
+        closed = checks[key]
+    if closed:
+        raise LoginClosed(host)
 
 
 def _checked(run, host, manual, lost=_COMMAND_LOST):
