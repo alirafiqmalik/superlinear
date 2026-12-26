@@ -6,7 +6,7 @@ import subprocess
 import time
 from itertools import combinations
 
-from controller import campaign_contract as contract, clusters, storage_placement, storage_scan
+from controller import campaign_contract as contract, cluster_access, clusters, storage_placement, storage_scan
 
 SCRATCH_CAP_BYTES = 15_000_000_000_000
 COMMON_KEYS = {"path", "quota_anchor", "quota_pool", "headroom_bytes", "eligible"}
@@ -173,7 +173,7 @@ def _fit(kind, location, budget, reserved, command):
         return f"{kind} is ineligible"
     quota = _quota(command, location, kind)
     if quota is None:
-        return f"{kind} writable directory quota could not be verified"
+        return cluster_access.closed_login() or f"{kind} writable directory quota could not be verified"
     total, used, available = quota
     demand = budget + reserved.get(location["quota_pool"], 0)
     if demand + location["headroom_bytes"] > available:

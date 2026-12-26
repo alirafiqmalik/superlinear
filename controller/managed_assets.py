@@ -11,7 +11,7 @@ from pathlib import Path
 from stat import S_ISREG
 
 from controller.campaign_contract import CampaignError, Conflict, Unavailable
-from controller import storage_placement, storage_scan
+from controller import cluster_access, storage_placement, storage_scan
 from lib import paths
 
 
@@ -398,6 +398,9 @@ def require_unity(command, assets):
         hits = verified_cache(command, root, selected)
         missing.extend(a for a in selected if a["sha256"] not in hits)
     if missing:
+        closed = cluster_access.closed_login()
+        if closed:
+            raise Unavailable(closed)
         raise MissingUnity(missing)
     for asset in remote:
         asset["cache_hit"] = True

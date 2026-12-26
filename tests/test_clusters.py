@@ -1,12 +1,14 @@
 """Several clusters: each has its own settings, catalog, limits, locks, and Worker. One journal holds all campaigns."""
 import copy
 import json
+import shutil
 import threading
+import time
 
 import pytest
 
 import worker_pass
-from controller import campaign_store as store, campaigns, clusters, events, scratch_lease, staging
+from controller import campaign_store as store, campaigns, cluster_access, clusters, events, scratch_lease, staging
 from controller.campaign_contract import CampaignError, Conflict
 from controller.campaign_slurm import script
 from controller.http import Request, handle
@@ -190,7 +192,10 @@ def test_a_closed_login_pauses_only_its_cluster_and_uses_up_no_attempt(delta, se
     messages = [event["message"] for event in events.recent(50) if event["kind"] == "cluster-login"]
     assert messages == ["the login to delta is closed, so its campaigns wait. Run: ssh delta"]
     assert http("GET", "/api/v1/health")[1]["clusters"] == [{"name": "unity", "login": "automatic"}, {"name": "delta", "login": "closed"}]
+    assert http("GET", "/api/v1/campaigns/on-delta")[1]["campaign"]["login"] == "The SSH login to delta is closed. Run: ssh delta"
+    assert http("GET", "/api/v1/campaigns/study")[1]["campaign"]["login"] is None
     ssh_tools.respond("ssh -O", {"rc": 0})
+    assert http("GET", "/api/v1/campaigns/on-delta")[1]["campaign"]["login"] is None
     assert on("delta", staging.stage_next, adapter=remote) == "on-delta"
     assert on("delta", worker.run_pass)["admission_progress"] == 1
     assert store.read("on-delta")["tasks"][0]["attempt"] == 1
@@ -336,3 +341,30 @@ def test_a_campaign_of_an_alias_that_is_not_configured_stays_with_the_default_cl
 def test_a_route_for_no_single_cluster_refuses_a_cluster_name(delta, method, path):
     status, reply = http(method, path, {}, cluster="delta")
     assert status == 400 and "only the backend routes accept cluster" in reply["error"]
+
+
+def test_a_removed_cluster_gets_no_automatic_login(delta, setup):
+    campaigns.create(delta)
+    shutil.move(campaigns.paths.controller_dir() / "clusters/delta", campaigns.paths.controller_dir() / "removed")
+    assert clusters.names() == ["unity"]
+    assert cluster_access._login_options("delta") == cluster_access._OPEN_LOGIN_ONLY
+    assert cluster_access._login_options("unity") == cluster_access._login_options("telemetry-alias") == ()
+
+
+def test_two_first_settings_of_a_new_cluster_start_one_lane(delta, monkeypatch):
+    started = []
+
+    def start_lane(cluster):
+        started.append(cluster)
+        time.sleep(0.2)
+        campaigns._lanes[cluster] = None
+    monkeypatch.setattr(campaigns, "_start_lane", start_lane)
+    monkeypatch.setitem(campaigns._lanes, None, None)
+    workspace = {**DELTA, "remote_root": "/work/example/deltaai-controller-workspace"}
+    threads = [threading.Thread(target=campaigns.configure, args=(workspace, "deltaai")) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    campaigns._lanes.pop("deltaai", None)
+    assert started == ["deltaai"]

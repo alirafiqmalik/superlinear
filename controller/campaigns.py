@@ -64,6 +64,7 @@ class Signal:
 upload_wanted = Signal()
 pass_wanted = Signal()
 _lanes = {}
+_lanes_lock = threading.Lock()  # Never held with campaigns.lock. It covers only the start and the stop of threads.
 
 
 def _scratch_defaults(value):
@@ -111,8 +112,9 @@ def configure(changes, cluster=None):
             cluster = clean_ssh_host(cluster)
     with clusters.lane(cluster), lock():
         value = _configure(changes)
-    if _lanes and cluster not in _lanes:
-        _start_lane(cluster)
+    with _lanes_lock:
+        if _lanes and cluster not in _lanes:
+            _start_lane(cluster)
     return value
 
 
@@ -884,14 +886,15 @@ class Worker:
 
 
 def start():
-    if _lanes:
-        return
-    try:
-        store.prepare()
-    except Exception:
-        pass
-    for cluster in (None, *clusters.others()):
-        _start_lane(cluster)
+    with _lanes_lock:
+        if _lanes:
+            return
+        try:
+            store.prepare()
+        except Exception:
+            pass
+        for cluster in (None, *clusters.others()):
+            _start_lane(cluster)
 
 
 def _start_lane(cluster):
@@ -916,6 +919,11 @@ def _start_lane(cluster):
 def stop():
     """Let each Worker end its pass, so no Slurm call loses its reply. Uploads and transfers can take
     hours, and the next start repeats them, so they get a short wait."""
+    with _lanes_lock:
+        _stop_lanes()
+
+
+def _stop_lanes():
     for worker, _, _ in _lanes.values():
         worker.stop.set()
     pass_wanted.set()

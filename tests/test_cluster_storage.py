@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 import worker_pass
-from controller import (asset_store, campaign_store as store, campaigns, clusters, drive_layout, managed_storage,
+from controller import (asset_store, campaign_store as store, campaigns, cluster_access, clusters, drive_layout, managed_storage,
                         result_archive, storage_placement)
 from controller.campaign_contract import CampaignError, Conflict
 from test_clusters import DELTA, on
@@ -313,3 +313,16 @@ def test_a_program_without_a_known_cpu_type_is_refused(ncsa):
         on("delta", asset_store.register, "TOOLS", "runtime", str(ncsa.source))
     assert "TOOLS" not in on("delta", campaigns.settings)["managed_storage"].get("assets", {})
     on("delta", asset_store.register, "DATA", "dataset", str(ncsa.source))
+
+
+@pytest.mark.parametrize("missing", [False, True], ids=["quota", "asset"])
+def test_a_closed_login_names_the_login_and_starts_no_drive_restore(ncsa, monkeypatch, missing):
+    register_image(ncsa, "delta")
+    request = ncsa.declaration("prepare", cluster="delta")
+    monkeypatch.setattr(asset_store, "restore", lambda *args: pytest.fail("a closed login is no missing asset"))
+    monkeypatch.setattr(managed_storage, "_quota", lambda *args: None)
+    if missing:
+        monkeypatch.setattr(asset_store.managed_assets, "verified_cache", lambda *args, **kwargs: set())
+    monkeypatch.setattr(cluster_access, "login_closed", lambda: clusters.current() == "delta")
+    status, reply = submit(request)
+    assert status == 503 and reply["error"] == "The SSH login to delta is closed. Run: ssh delta", reply

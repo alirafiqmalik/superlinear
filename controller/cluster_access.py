@@ -135,10 +135,11 @@ def _run_transfer(argv, *, timeout, env):
 
 
 def _login_options(host: str) -> tuple[str, ...]:
-    """The limit on logins to this host. Every command that the controller runs uses these options."""
-    from controller import campaigns, clusters
+    """The limit on logins to this host. Every command that the controller runs uses these options.
+    A cluster that was removed from the settings can have needed a person, so it gets only a login that is open."""
+    from controller import campaign_store, campaigns, clusters
     if host not in clusters.names():
-        return ()
+        return _OPEN_LOGIN_ONLY if campaign_store.was_cluster(host) else ()
     with clusters.lane(clusters.find(host)):
         return _OPEN_LOGIN_ONLY if campaigns.settings()["manual_login"] else ()
 
@@ -154,6 +155,15 @@ def login_closed() -> bool:
         return subprocess.run(["ssh", "-O", "check", live["ssh_host"]], capture_output=True, timeout=5).returncode != 0
     except (OSError, subprocess.TimeoutExpired):
         return True
+
+
+def closed_login():
+    """The instruction for a closed manual login of this thread's cluster, or None when the login can be used."""
+    from controller import campaigns
+    if not login_closed():
+        return None
+    name = campaigns.settings()["ssh_host"]
+    return f"The SSH login to {name} is closed. Run: ssh {name}"
 
 
 def _connection_options(host: str) -> tuple[str, ...]:

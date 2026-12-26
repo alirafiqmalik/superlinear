@@ -416,6 +416,18 @@ def reserve_retry_bytes(record, additional):
     record["extra_bytes"] += additional
 
 
+def was_cluster(host):
+    """True when the journal has a campaign of a cluster with this SSH alias that was not the default cluster:
+    its workspace path names the alias."""
+    if not _path().exists():
+        return False
+    with _read() as con:
+        return con.execute("""
+            SELECT 1 FROM campaigns WHERE json_extract(spec,'$.backend.ssh_host')=?
+               AND instr(json_extract(spec,'$.backend.remote_root'), '/' || ? || '-controller-workspace') LIMIT 1
+        """, (host, host)).fetchone() is not None
+
+
 def consumed_result_budget(identity):
     with _read() as con:
         return con.execute("SELECT coalesce(sum(staged_bytes-extra_bytes),0) FROM result_archives WHERE campaign_id=?",
