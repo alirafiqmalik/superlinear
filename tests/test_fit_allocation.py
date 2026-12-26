@@ -2,6 +2,7 @@
 import copy
 import json
 from datetime import datetime, timezone
+from fractions import Fraction
 
 import pytest
 
@@ -21,7 +22,7 @@ OBSERVED = {"observed_at": "2026-01-01T12:00:00+00:00", "allocation": read(QOS +
     (1, [], (["gpuA100x4", "gpuA40x4"], 3600, 1)),
     (0.6, [100] * 5, (["gpuA40x4"], 3600, 0.5)),
     (0.3, [100] * 5, (["gpuA100x4", "gpuA40x4"], 900, 0.25)),
-    (0.3, [1000, *[100] * 4], (["gpuA40x4"], 1500, 0.2083)),
+    (0.3, [1000, *[100] * 4], (["gpuA40x4"], 1500, Fraction(5, 24))),
     (0.3, [100] * 4, None),
     (0.3, [2300] * 5, None),
     (0.1, [100] * 5, None),
@@ -405,7 +406,7 @@ def test_a_shorter_limit_is_whole_minutes():
     assert allocation.fit(HOUR, ["gpuA40x4"], OBSERVED, SETTINGS, 0.3, lambda: [610] * 5) == (["gpuA40x4"], 900, 0.125)
 
 
-@pytest.mark.parametrize("free, expected", [(0.13, None), (960 / 3600 / 2, (["gpuA40x4"], 915, 0.1333))], ids=["below", "border"])
+@pytest.mark.parametrize("free, expected", [(0.13, None), (Fraction(2, 15), (["gpuA40x4"], 915, Fraction(2, 15)))], ids=["below", "border"])
 def test_a_declared_limit_costs_the_whole_minutes_that_slurm_gives(free, expected):
     """Slurm makes 915 seconds 16 minutes."""
     resources = {**HOUR, "walltime_seconds": 915}
@@ -433,3 +434,23 @@ def test_a_limit_that_an_administrator_lowered_uses_an_attempt():
     granted = {"spec": {"resources": HOUR}, "granted": {"walltime_seconds": 900, "partitions": ["gpu"]}}
     assert not lifecycle.ran_out_of_shorter_limit(granted, {"state": "TIMEOUT", "elapsed_seconds": 870})
     assert lifecycle.ran_out_of_shorter_limit(granted, {"state": "TIMEOUT", "elapsed_seconds": 900})
+
+
+def balance(unit_minutes):
+    limits = [{"owner": "qos", "resource": "billing", "limit": unit_minutes, "used": 0.0, "reserved": 0.0}]
+    return {**OBSERVED, "allocation": {"limits": limits, "largest_only": True}}
+
+
+def test_a_job_that_costs_exactly_the_balance_fits():
+    """20 minutes at 500 units cost 10,000 unit-minutes, and 10,000 are free."""
+    exact = balance(10000.0)
+    free = allocation.free_hours(exact, SETTINGS, lambda survey: [])
+    fitted = allocation.fit({**HOUR, "walltime_seconds": 1200}, ["gpuA40x4"], exact, SETTINGS, free, lambda: [])
+    assert fitted and fitted[:2] == (["gpuA40x4"], 1200)
+
+
+def test_an_ended_job_costs_its_exact_seconds():
+    ended = attempt({"state": "COMPLETED", "elapsed_seconds": 1, "seen_at": "2026-01-01T12:05:00+00:00"},
+                    {"walltime_seconds": 3600, "partitions": ["gpuA40x4"]})
+    exact = balance(10000.0)
+    assert allocation.free_hours(exact, SETTINGS, lambda survey: [ended]) == pytest.approx(10000 / 60000 - 500 / 3600 / 1000, abs=1e-12)
