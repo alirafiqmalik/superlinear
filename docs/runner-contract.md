@@ -92,7 +92,7 @@ The working directory is the staged source snapshot. Treat it as read-only and w
 
 ### 4.2 Shell mode (no `container`)
 
-The job script runs with `--export=NIL`, exports the section 4.1 values, and runs `env -- <task.env> <argv>` with literal arguments. It uses the interpreter found on the compute node `PATH` (section 4.5).
+The job script runs with `--export=NIL`, exports the `PATH` of the compute node and the section 4.1 values, and runs `env -- <task.env> <argv>` with literal arguments. It uses the interpreter found on the compute node `PATH` (section 4.5).
 
 ### 4.3 Managed container mode (`container: "NAME"`)
 

@@ -67,9 +67,9 @@ if name == "sbatch":
     job = str(100 + len(jobs) + 1)
     state = {"node_fail": "NODE_FAIL", "hold": "RUNNING"}.get(outcome)
     if outcome == "run":
-        # --export=NIL: the job gets no controller environment, only a site PATH.
+        # --export=NIL: the job gets no environment. The shell has a site PATH, but does not export it.
         with (here / f"job-{job}.log").open("w") as log:
-            code = subprocess.run(["bash", str(script)], env={"PATH": f"{here}:/usr/bin:/bin"},
+            code = subprocess.run(["/bin/bash", "-c", 'PATH=$1; export -n PATH; . "$2"', "job", f"{here}:/usr/bin:/bin", str(script)], env={},
                                   stdout=log, stderr=log, stdin=subprocess.DEVNULL).returncode
         state = "COMPLETED" if code == 0 else "FAILED"
     jobs[job] = {"name": script.stem, "state": state, "script": str(script)}
@@ -100,6 +100,8 @@ from pathlib import Path
 
 with (Path(__file__).resolve().parent / "apptainer-calls.jsonl").open("a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\n")
+if "PATH" not in os.environ:
+    sys.exit("The real program uses PATH to find nvidia-smi for --nv.")
 os.execvp("env", sys.argv[sys.argv.index("env"):])
 '''
 
