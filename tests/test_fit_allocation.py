@@ -485,3 +485,15 @@ def test_a_shorter_limit_fits_at_the_exact_border():
     free = allocation.free_hours(observed, SETTINGS, lambda survey: [])
     fitted = allocation.fit({**TEN_CPUS, "walltime_seconds": 3600}, ["tenth"], observed, SETTINGS, free, lambda: [600] * 5)
     assert fitted and fitted[:2] == (["tenth"], 900)
+
+
+def test_a_large_balance_fits_jobs_that_cost_exactly_all_of_it():
+    """100 jobs of 2,161 minutes at 2,000 units cost exactly 432,200,000 unit-minutes."""
+    observed = {**decimal(432_200_000.0), "partitions": {"large": {"billing_weights": "CPU=2000"}}}
+    free = allocation.free_hours(observed, SETTINGS, lambda survey: [])
+    started = 0
+    for _ in range(100):
+        fitted = allocation.fit({"cpus": 1, "memory_mb": 1024, "gpu_count": 0, "walltime_seconds": 2161 * 60}, ["large"], observed, SETTINGS, free, lambda: [])
+        if fitted:
+            started, free = started + 1, free - fitted[2]
+    assert started == 100

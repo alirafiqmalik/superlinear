@@ -14,8 +14,8 @@ from controller import campaign_lifecycle as lifecycle
 NO_LIMIT = -1
 SHORTEST_LIMIT_SECONDS = 900
 EARLIER_RUNS = 5
-# Far below one billing unit-minute: decimal prices and balances have a small binary error.
-TOLERANCE_UNIT_MINUTES = 1e-6
+# Far below one billing unit-minute, and about 1,000 times the binary error that many float subtractions add up.
+TOLERANCE_UNIT_MINUTES = 0.01
 _VALUE = re.compile(r"([A-Za-z][\w/:.-]*)=(N|[\d.]+)\(([\d.]+)\)")
 _MEMORY_GB = {"K": 1 / 1024**2, "M": 1 / 1024, "": 1 / 1024, "G": 1, "T": 1024}
 
