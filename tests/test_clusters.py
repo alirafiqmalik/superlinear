@@ -512,6 +512,8 @@ def test_a_closed_login_stops_result_staging_but_not_the_drive_upload(tmp_data_d
     from controller import result_archive
     records = [{"campaign_id": name, "task_id": "t", "attempt": 1, "state": "pending"} for name in ("first", "second")]
     monkeypatch.setattr(store, "archive_queue", lambda states, *args, **kwargs: records)
+    monkeypatch.setattr(store, "archive_keys", lambda states, **kwargs: [record["campaign_id"] for record in records])
+    monkeypatch.setattr(store, "archive_record", lambda key, states, **kwargs: next(r for r in records if r["campaign_id"] == key))
     monkeypatch.setattr(store, "worker_read", lambda name: {"id": name, "spec": {"backend": {"ssh_host": "delta"}},
                                                             "tasks": [{"task_id": "t", "attempt": 1, "state": "fetching"}]})
     seen = []
@@ -647,3 +649,34 @@ def test_two_pools_with_one_path_and_digest_each_charge_the_asset(delta, setup, 
     monkeypatch.setattr(managed_storage, "_quota", lambda command, location, kind: (10**9, 0, 5))
     scratch = {"path": "/work/example/scratch", "quota_pool": "pool-b", "quota_anchor": "/work/example", "eligible": True, "headroom_bytes": 0}
     assert "insufficient quota" in managed_storage._fit("scratch", scratch, 1, store.storage_reservations(), None)
+
+
+def queued(routes):
+    """One result record for each route, in this order, of the campaign on-delta."""
+    with store._write() as con:
+        con.executemany("INSERT INTO attempts(campaign_id,task_id,attempt) VALUES('on-delta','model-a',?)", [(n,) for n in range(1, len(routes) + 1)])
+    for attempt, route in enumerate(routes, 1):
+        store.request_archive("on-delta", "model-a", attempt, state="local", manifest=[item(route)])
+
+
+def test_a_pass_finds_every_ready_upload_after_31_refused_ones(delta, ssh_tools, monkeypatch):
+    from controller import result_archive
+    campaigns.create(delta)
+    queued(["B"] * 31 + ["A"] * 4)
+    delivered = []
+    monkeypatch.setattr(result_archive, "_deliver", deliver_unless_closed(delivered, {"closed": True}))
+    ssh_tools.respond("ssh -O", {"rc": 255})
+    on("delta", result_archive.process, lambda campaign: None, upload=True)
+    assert [attempt for _, attempt in delivered] == [32, 33, 34, 35]
+
+
+def test_a_pass_works_on_32_records_in_queue_order_and_the_next_pass_on_the_rest(delta, monkeypatch):
+    from controller import result_archive
+    campaigns.create(delta)
+    queued(["A"] * 40)
+    delivered = []
+    monkeypatch.setattr(result_archive, "_deliver", deliver_unless_closed(delivered, {"closed": False}))
+    on("delta", result_archive.process, lambda campaign: None, upload=True)
+    assert [attempt for _, attempt in delivered] == list(range(1, 33))
+    on("delta", result_archive.process, lambda campaign: None, upload=True)
+    assert [attempt for _, attempt in delivered] == list(range(1, 41))

@@ -413,17 +413,33 @@ def request_archive(identity, task_id, attempt, *, state="pending", manifest=())
             "SELECT * FROM result_archives WHERE campaign_id=? AND task_id=? AND attempt=?", key).fetchone())
 
 
-def archive_queue(states, limit=32, *, due_only=False, local=False, after=None):
-    """The oldest result records in these states. local: the Drive upload (_mine). after: the page after this
-    record, in the same order."""
+def archive_queue(states, limit=32, *, due_only=False, local=False):
+    """The oldest result records in these states. local: the Drive upload (_mine)."""
     mine, cluster = _mine("(SELECT spec FROM campaigns c WHERE c.id=campaign_id)", local=local)
-    page, cursor = ("(updated,campaign_id,task_id,attempt)>(?,?,?,?)",
-                    tuple(after[k] for k in ("updated", "campaign_id", "task_id", "attempt"))) if after else ("1", ())
     with _read() as con:
         return [_archive(row) for row in con.execute(
-            f"SELECT * FROM result_archives WHERE state IN ({','.join('?' for _ in states)}) AND retry_at<=? AND {mine} AND {page}"
+            f"SELECT * FROM result_archives WHERE state IN ({','.join('?' for _ in states)}) AND retry_at<=? AND {mine}"
             " ORDER BY updated,campaign_id,task_id,attempt LIMIT ?",
-            (*states, time.time() if due_only else float("inf"), *cluster, *cursor, limit))]
+            (*states, time.time() if due_only else float("inf"), *cluster, limit))]
+
+
+def archive_keys(states, *, due_only=False, local=False):
+    """The keys of the whole queue of archive_queue, in its order, without the manifests."""
+    mine, cluster = _mine("(SELECT spec FROM campaigns c WHERE c.id=campaign_id)", local=local)
+    with _read() as con:
+        return [tuple(row) for row in con.execute(
+            f"SELECT campaign_id,task_id,attempt FROM result_archives WHERE state IN ({','.join('?' for _ in states)})"
+            f" AND retry_at<=? AND {mine} ORDER BY updated,campaign_id,task_id,attempt",
+            (*states, time.time() if due_only else float("inf"), *cluster))]
+
+
+def archive_record(key, states, *, due_only=False):
+    """One record of archive_keys, or None when it left the queue."""
+    with _read() as con:
+        row = con.execute(f"SELECT * FROM result_archives WHERE campaign_id=? AND task_id=? AND attempt=?"
+                          f" AND state IN ({','.join('?' for _ in states)}) AND retry_at<=?",
+                          (*key, *states, time.time() if due_only else float("inf"))).fetchone()
+    return _archive(row) if row else None
 
 
 def update_archive(record, state, *, error=None):

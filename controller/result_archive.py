@@ -357,17 +357,12 @@ def process(adapter_for, *, upload=False, due_only=False):
 
 
 def _queue(states, due_only):
-    """The Drive queue in its order, page by page. A record that changes in this pass moves back, and comes once."""
-    seen, after = set(), None
-    while page := store.archive_queue(states, BATCH, due_only=due_only, local=True, after=after):
-        for record in page:
-            key = record["campaign_id"], record["task_id"], record["attempt"]
-            if key not in seen:
-                seen.add(key)
-                yield record
-        if len(page) < BATCH:
-            return
-        after = page[-1]
+    """The Drive queue as it is at the start of the pass, in its order. Each record loads at its turn, and one that
+    left the queue is skipped. So no change during the pass can skip or repeat a record."""
+    for key in store.archive_keys(states, due_only=due_only, local=True):
+        record = store.archive_record(key, states, due_only=due_only)
+        if record:
+            yield record
 
 
 def _work(adapter_for, record, upload):
