@@ -686,6 +686,17 @@ def record_transition(identity, task_id, state, **updates):
         _transition(con, identity, task_id, state, updates)
 
 
+def record_uncertain_close(identity, task_id, attempt, job_name, operator, reason, step):
+    with _write() as con:
+        row = con.execute("SELECT state,attempt,job_name,job_id FROM tasks WHERE campaign_id=? AND task_id=?",
+                          (identity, task_id)).fetchone()
+        if row is None or tuple(row) != (lifecycle.UNCERTAIN, attempt, job_name, None):
+            raise Conflict("this is no longer the task's uncertain attempt")
+        _transition(con, identity, task_id, step.state, step.fields)
+        _event(con, identity, task_id, "uncertain_closed",
+               {"attempt": attempt, "job_name": job_name, "operator": operator, "reason": reason})
+
+
 def bind_observed(model_class, observed):
     """Bind the devices that the Model class's first accepted result reported (hardware_class.observed text)."""
     with _write() as con:

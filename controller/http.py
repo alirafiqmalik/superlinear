@@ -238,6 +238,11 @@ def _route(method: str, path: str, req: Request) -> Response:
             return Response(200, b"", "application/octet-stream", file_stream=file)
         if rest == "cancel" and method == "POST":
             return _json(202, _campaign_reply(campaigns.cancel(identity), req))
+        if rest == "close-uncertain" and method == "POST":
+            body = _read_json(req)
+            campaign = campaigns.close_uncertain(identity, body.get("task_id"), body.get("attempt"),
+                                                body.get("operator"), body.get("reason"))
+            return _json(200, _campaign_reply(campaign, req))
         return _error(404, "unknown campaign route")
     if path == "/api/v1/usage/projects" and method == "GET":
         return _json(200, usage.report(_q(req, "project_path"), int(_q(req, "days", "14")),

@@ -41,6 +41,12 @@ def main(argv=None):
     usage.add_argument("--limit", type=int, default=50)
     usage.add_argument("--offset", type=int, default=0)
     sub.add_parser("unity-usage-report", help="fetch Unity's emailed GPU Usage Report")
+    close = sub.add_parser("close-uncertain", help="close one uncertain attempt after checking Slurm")
+    close.add_argument("campaign_id")
+    close.add_argument("task_id")
+    close.add_argument("attempt", type=int)
+    close.add_argument("--operator", required=True)
+    close.add_argument("--reason", required=True)
     for name in ("status", "queue", "cancel", "watch", "results"):
         command = sub.add_parser(name)
         command.add_argument("campaign_id")
@@ -82,12 +88,16 @@ def main(argv=None):
                     if campaign["state"] in ("completed", "failed", "cancelled"):
                         return 0 if campaign["state"] == "completed" else 1
                     time.sleep(max(15, args.interval))
-            route = base
-            if args.command in ("cancel", "queue"):
-                route += "/" + args.command
-            elif args.command == "results":
-                route += "/results?after=" + str(args.after)
-            result = request(args.url, route, "POST" if args.command == "cancel" else "GET")
+            if args.command == "close-uncertain":
+                payload = {key: getattr(args, key) for key in ("task_id", "attempt", "operator", "reason")}
+                result = request(args.url, base + "/close-uncertain", "POST", payload)
+            else:
+                route = base
+                if args.command in ("cancel", "queue"):
+                    route += "/" + args.command
+                elif args.command == "results":
+                    route += "/results?after=" + str(args.after)
+                result = request(args.url, route, "POST" if args.command == "cancel" else "GET")
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
     except urllib.error.HTTPError as exc:

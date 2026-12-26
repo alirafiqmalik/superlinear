@@ -141,9 +141,11 @@ Init ==
 (* lock is taken.  The answer keeps the task record that it is for.       *)
 Look ==
     /\ pc = "idle" /\ Unfinished # <<>>
-    /\ looks' = [t \in Tasks |-> IF t \in ActiveTasks
-                                   THEN [row |-> {task[t]}, job |-> CurrentJob(t)]
-                                   ELSE NoLook]
+    /\ \E lag \in {None} \cup {t \in ActiveTasks : ~task[t].jobKnown
+                                /\ \E j \in CurrentJob(t) : j.status # "live"} :
+        looks' = [t \in Tasks |-> IF t \in ActiveTasks
+                                      THEN [row |-> {task[t]}, job |-> IF t = lag THEN {} ELSE CurrentJob(t)]
+                                      ELSE NoLook]
     /\ pc' = "looked"
     /\ UNCHANGED <<task, campaign, jobs, inflight, lock, todo, reconciled, cur, snap, cand, counted, running, reply, cancelOf, staging>>
 
@@ -208,6 +210,16 @@ Withdraw(t) ==
              /\ task' = [task EXCEPT ![t].state = "live", ![t].jobKnown = TRUE]
              /\ UNCHANGED <<jobs, inflight>>
     /\ UNCHANGED <<campaign, lock, pc, todo, reconciled, cur, snap, cand, counted, running, reply, cancelOf, staging>>
+
+(* The operator checks Slurm under the receipt lock. This action groups  *)
+(* the successful withdrawal and journal write. A start marker keeps    *)
+(* an ended job safe while accounting catches up.                       *)
+CloseUncertain(t) ==
+    /\ lock = "free" /\ pc = "idle"
+    /\ task[t].state = "uncertain" /\ CurrentJob(t) = {}
+    /\ task' = [task EXCEPT ![t].state = IF campaign[CampaignOf[t]] = "cancelling" THEN "done" ELSE "waiting"]
+    /\ inflight' = inflight \ {<<t, task[t].attempt>>}
+    /\ UNCHANGED <<campaign, jobs, memory>>
 
 (* _reconcile after a terminal observation: SALVAGE records cancelled or  *)
 (* a bounded infrastructure retry (lifecycle.salvaged); RETRIEVE records  *)
@@ -292,6 +304,7 @@ Admissible(t) ==
 Intent(t) ==
     /\ pc = "admit" /\ cur = CampaignOf[t] /\ snap = "open"
     /\ task[t].state = "waiting"
+    /\ task[t].attempt < MaxAttempts
     /\ staged[cur]
     /\ Admissible(t)
     /\ task' = [task EXCEPT ![t] = [state |-> "submitting", attempt |-> @.attempt + 1, jobKnown |-> FALSE]]
@@ -301,10 +314,11 @@ Intent(t) ==
 
 NewJob(t) == [task |-> t, attempt |-> task[t].attempt, status |-> "live"]
 
-(* SlurmAdapter.submit: one remote command writes the script and runs     *)
-(* sbatch under the receipt flock.  A raised call or a missing receipt    *)
+(* SlurmAdapter.submit: upload the script, then run sbatch under the      *)
+(* receipt flock. A raised call or a missing receipt                    *)
 (* gives uncertain_receipt, and the remote sbatch can still create the    *)
-(* job later.  Only an explicit refusal proves rejection.  A full submit  *)
+(* job later.  A refusal is final only after the start fence is set.     *)
+(* A full submit                                                         *)
 (* limit, or a job script that did not arrive, proves that no job exists  *)
 (* and that a later try can succeed ("waiting").                          *)
 Submit ==
@@ -312,7 +326,9 @@ Submit ==
     /\ \/ /\ jobs' = jobs \cup {NewJob(cand)} /\ reply' = "accepted" /\ UNCHANGED inflight
        \/ /\ jobs' = jobs \cup {NewJob(cand)} /\ reply' = "lost" /\ UNCHANGED inflight
        \/ /\ inflight' = inflight \cup {<<cand, task[cand].attempt>>} /\ reply' = "lost" /\ UNCHANGED jobs
-       \/ /\ reply' \in {"rejected", "waiting"} /\ UNCHANGED <<jobs, inflight>>
+       \/ /\ reply' = "waiting" /\ UNCHANGED <<jobs, inflight>>
+       \/ /\ reply' = "rejected" /\ UNCHANGED jobs
+          /\ inflight' = inflight \ {<<cand, task[cand].attempt>>}
     /\ pc' = "submitted"
     /\ UNCHANGED <<task, campaign, lock, todo, reconciled, cur, snap, cand, counted, running, cancelOf, looks, staging>>
 
@@ -474,6 +490,7 @@ Next ==
     \/ ReconcileBegin
     \/ \E t \in Tasks : Observe(t)
     \/ \E t \in Tasks : Withdraw(t)
+    \/ \E t \in Tasks : CloseUncertain(t)
     \/ \E t \in Tasks : Resolve(t)
     \/ ReconcileEnd
     \/ ReconcileFails
@@ -520,6 +537,10 @@ IntentBeforeSlurm ==
 SlurmWorkCounted ==
     /\ \A j \in jobs : j.status = "live" => task[j.task].state \in InSlurm /\ task[j.task].attempt = j.attempt
     /\ \A p \in inflight : task[p[1]].state \in InSlurm /\ task[p[1]].attempt = p[2]
+
+(* An ended job remains current until its result or failure is recorded. *)
+SlurmResultCounted ==
+    \A j \in jobs : j.status # "live" => task[j.task].state \in Active /\ task[j.task].attempt = j.attempt
 
 (* The slots stay within the controller ceilings and each campaign's      *)
 (* max_concurrent.                                                        *)
