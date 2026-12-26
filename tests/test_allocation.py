@@ -129,7 +129,7 @@ def test_a_plan_shows_the_highest_cost(limited):
 def test_a_plan_for_a_cluster_without_a_limit_has_no_cost(limited, setup):
     plan = campaigns.plan(setup[0])
     assert "allocation" not in plan
-    assert {p["maximum_charge_hours"] for p in plan["tasks"][0]["placement"]["partitions"]} == {None}
+    assert not any("maximum_charge_hours" in p for p in plan["tasks"][0]["placement"]["partitions"])
 
 
 def test_the_price_unit_is_not_part_of_a_campaign(limited, setup):

@@ -62,13 +62,10 @@ def billing(resources, price, largest_only):
 
 
 def charge_hours(resources, partition, observed, settings):
-    """The hours that one attempt costs in this partition if it uses its whole time limit, or None when the
-    cluster has no limit on billing."""
-    found = observed.get("allocation") or {"limits": []}
-    if not any(limit["resource"] == "billing" for limit in found["limits"]):
-        return None
-    units = billing(resources, weights(observed["partitions"].get(partition, {}).get("billing_weights")), found["largest_only"])
-    return round(units * resources["walltime_seconds"] / 3600 / settings.get("billing_units_per_hour", 1), 4)
+    """The hours that one attempt costs in this partition if it uses its whole time limit."""
+    price = weights(observed["partitions"].get(partition, {}).get("billing_weights"))
+    units = billing(resources, price, observed["allocation"]["largest_only"])
+    return round(units * resources["walltime_seconds"] / 3600 / settings["billing_units_per_hour"], 4)
 
 
 def report(observed, settings):

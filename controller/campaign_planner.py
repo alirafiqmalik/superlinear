@@ -223,14 +223,16 @@ def fit_to_cluster(specification, settings):
 
 def _cost(tasks, settings, observed):
     """What the campaign can use of the allocation: one attempt of each task, in its most expensive partition, for the
-    whole time limit. Empty for a cluster without a limit."""
+    whole time limit. A cluster without a limit gets no cost fields."""
+    remaining = [row["remaining_hours"] for row in allocation.report(observed, settings) if row.get("resource") == "billing"]
+    if not remaining:
+        return {}
     highest = 0
     for task in tasks:
         for partition in task["placement"]["partitions"]:
             partition["maximum_charge_hours"] = allocation.charge_hours(task["resources"], partition["partition"], observed, settings)
-        highest += max((p["maximum_charge_hours"] or 0 for p in task["placement"]["partitions"] if p["eligible"]), default=0)
-    limits = [row for row in allocation.report(observed, settings) if row.get("resource") == "billing"]
-    return {"allocation": {"maximum_charge_hours": round(highest, 4), "remaining_hours": min(row["remaining_hours"] for row in limits)}} if limits else {}
+        highest += max((p["maximum_charge_hours"] for p in task["placement"]["partitions"] if p["eligible"]), default=0)
+    return {"allocation": {"maximum_charge_hours": round(highest, 4), "remaining_hours": min(remaining)}}
 
 
 def plan(raw, settings):
