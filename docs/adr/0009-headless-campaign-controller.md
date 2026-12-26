@@ -21,6 +21,7 @@ A remote `flock` protects the submission receipt.
 After a restart, the controller reconciles the intent with Slurm before any further submission.
 A missing receipt does not prove rejection.
 An uncertain attempt remains fenced until there is evidence.
+The Worker searches the queue and accounting by job name to recover jobs that ended before it saw them. See [ADR 0027](0027-reconcile-ended-jobs-after-a-lost-reply.md).
 Since 2026-12-23, a submission that provably created no job returns to `waiting` and uses no attempt.
 Proof is a full submit limit, a connection to the Slurm controller that never opened, or a job script that did not reach Unity.
 

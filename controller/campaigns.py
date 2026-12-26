@@ -908,6 +908,33 @@ def cancel(identity, adapter=None):
     return store.read(identity)
 
 
+def close_uncertain(identity, task_id, attempt, operator, reason, adapter=None):
+    contract.safe_id(task_id, "task_id")
+    if type(attempt) is not int or attempt < 1:
+        raise ValueError("attempt must be a positive integer")
+    for label, value in (("operator", operator), ("reason", reason)):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{label} is required")
+    with clusters.lane(store.cluster_of(identity)):
+        campaign = store.read(identity)
+        task = next((row for row in campaign["tasks"] if row["task_id"] == task_id), None)
+        if task is None:
+            raise FileNotFoundError(f"unknown campaign task: {identity}/{task_id}")
+        if task["attempt"] != attempt or task["state"] != lifecycle.UNCERTAIN or task["job_id"]:
+            raise contract.Conflict("this is no longer the task's uncertain attempt")
+        current = next(row for row in campaign["attempts"] if row["task_id"] == task_id and row["attempt"] == attempt)
+        slurm = adapter or slurm_adapter(campaign)
+        answer = slurm.withdraw(campaign, [task], check_slurm_since=current["created_at"])[task["job_name"]]
+        if answer["outcome"] != lifecycle.WITHDRAWN:
+            raise contract.Conflict(answer.get("error", "a submission receipt records a Slurm job"))
+        with lock():
+            cancelling = store.campaign_state(identity)["state"] == lifecycle.CANCELLING
+            step = lifecycle.withdrawn(answer, cancelling=cancelling, now=time.time())
+            store.record_uncertain_close(identity, task_id, attempt, task["job_name"], operator.strip(), reason.strip(), step)
+            store.roll_up(identity)
+        return store.read(identity)
+
+
 def artifact(identity, task_id, output, project=None, attempt=None, stream=False):
     from controller import project_results
     return project_results.artifact(identity, task_id, output, project, attempt, stream)

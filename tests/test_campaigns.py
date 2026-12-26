@@ -3,12 +3,14 @@ import collections
 import copy
 import fcntl
 import hashlib
+import io
 import json
 import os
 import shutil
 import subprocess
 import threading
 import time
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1132,18 +1134,18 @@ def test_replaying_remote_submit_intent_consumes_one_sbatch(setup, tmp_path):
 
 
 @pytest.mark.parametrize("stderr, outcome", [
-    ("sbatch: request refused\nHPC_SUBMISSION_REJECTED\n", "rejected"),
-    ("sbatch: error: Batch job submission failed: Invalid generic resource (gres) specification\nHPC_SUBMISSION_REJECTED\n", "rejected"),
-    ("sbatch: error: Batch job submission failed: Connection reset by peer\nHPC_SUBMISSION_REJECTED\n", "uncertain"),
-    ("sbatch: error: Batch job submission failed: Socket timed out on send/recv operation\nHPC_SUBMISSION_REJECTED\n", "uncertain"),
-    ("sbatch: error: Batch job submission failed: Zero Bytes were transmitted or received\nHPC_SUBMISSION_REJECTED\n", "uncertain"),
-    ("sbatch: error: Batch job submission failed: Unable to contact slurm controller (receive failure)\nHPC_SUBMISSION_REJECTED\n", "uncertain"),
+    ("sbatch: error: Batch job submission failed: Unexpected message received\nHPC_SUBMISSION_FAILED\n", "uncertain"),
+    ("sbatch: error: Batch job submission failed: Invalid generic resource (gres) specification\nHPC_SUBMISSION_FAILED\n", "rejected"),
+    ("sbatch: error: Batch job submission failed: Connection reset by peer\nHPC_SUBMISSION_FAILED\n", "uncertain"),
+    ("sbatch: error: Batch job submission failed: Socket timed out on send/recv operation\nHPC_SUBMISSION_FAILED\n", "uncertain"),
+    ("sbatch: error: Batch job submission failed: Zero Bytes were transmitted or received\nHPC_SUBMISSION_FAILED\n", "uncertain"),
+    ("sbatch: error: Batch job submission failed: Unable to contact slurm controller (receive failure)\nHPC_SUBMISSION_FAILED\n", "uncertain"),
     ("sbatch: error: QOSMaxSubmitJobPerUserLimit\nsbatch: error: Batch job submission failed: Job violates accounting/QOS policy "
-     "(job submit limit, user's size and/or time limits)\nHPC_SUBMISSION_REJECTED\n", "waiting"),
-    ("sbatch: error: AssocMaxSubmitJobLimit\nHPC_SUBMISSION_REJECTED\n", "waiting"),
-    ("sbatch: error: AssocMaxSubmitJobLimit\nHPC_QUEUE_UNREAD\nHPC_SUBMISSION_REJECTED\n", "waiting"),
-    ("sbatch: error: Batch job submission failed: Socket timed out on send/recv operation\nHPC_QUEUE_UNREAD\nHPC_SUBMISSION_REJECTED\n", "uncertain"),
-    ("sbatch: error: Batch job submission failed: Unable to contact slurm controller (connect failure)\nHPC_SUBMISSION_REJECTED\n", "waiting"),
+     "(job submit limit, user's size and/or time limits)\nHPC_SUBMISSION_FAILED\n", "waiting"),
+    ("sbatch: error: AssocMaxSubmitJobLimit\nHPC_SUBMISSION_FAILED\n", "waiting"),
+    ("sbatch: error: AssocMaxSubmitJobLimit\nHPC_QUEUE_UNREAD\nHPC_SUBMISSION_FAILED\n", "waiting"),
+    ("sbatch: error: Batch job submission failed: Socket timed out on send/recv operation\nHPC_QUEUE_UNREAD\nHPC_SUBMISSION_FAILED\n", "uncertain"),
+    ("sbatch: error: Batch job submission failed: Unable to contact slurm controller (connect failure)\nHPC_SUBMISSION_FAILED\n", "waiting"),
     ("sbatch: error: QOSMaxSubmitJobPerUserLimit\n", "uncertain"),
     ("connection lost\n", "uncertain"),
 ])
@@ -1306,6 +1308,60 @@ def test_a_job_that_slurm_created_before_the_connection_broke_is_found(setup, tm
     assert adapter.submit(campaign, task, placement) == {"outcome": "accepted", "job_id": "987"}
 
 
+def test_collects_a_job_that_ended_before_the_failed_sbatch_reply(setup, tmp_path):
+    spec, catalog = setup
+    catalog["partitions"]["cpu"] = catalog["partitions"]["gpu"]
+    catalog["nodes"][0]["partitions"].append("cpu")
+    campaigns.paths.write_json(catalog_module.path(), catalog)
+    spec["tasks"][0].pop("model_class")
+    spec["tasks"][0]["resources"] = {"gpu_count": 0, "cpus": 1, "memory_mb": 1024, "walltime_seconds": 600}
+    spec["tasks"][0]["argv"] = ["sh", "-c", 'echo "{}" >"$HPC_OUTPUT_DIR/results.jsonl"; echo "{}" >"$HPC_OUTPUT_DIR/summary.json"']
+    remote = tmp_path / "remote"
+    base = remote / "campaigns/study"
+    for name in ("jobs", "logs", "receipts", "outputs", "source"):
+        (base / name).mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    attempts = tmp_path / "attempts"
+    accounting = tmp_path / "accounting"
+    visible = tmp_path / "accounting-visible"
+    tools = {
+        "sbatch": f'''for job; do :; done
+printf 'submitted\\n' >>'{attempts}'
+bash "$job" || exit 2
+name=$(basename "$job" .sh)
+printf '123|%s|COMPLETED|0:0|node|1|||||||\\n' "$name" >'{accounting}'
+echo 'sbatch: error: Batch job submission failed: Unexpected message received' >&2
+exit 1
+''',
+        "squeue": "exit 0\n",
+        "sacct": f"if test -f '{visible}'; then cat '{accounting}'; fi\n",
+    }
+    for name, body in tools.items():
+        tool = bin_dir / name
+        tool.write_text("#!/bin/sh\n" + body)
+        tool.chmod(0o755)
+    campaign = campaigns.create(spec)
+    adapter = SlurmAdapter({**campaign["spec"]["backend"], "remote_root": str(remote)},
+                           transport=cluster_access.LocalShell(path=[bin_dir]))
+    adapter.stage = lambda campaign: {}
+    clock = FakeClock(wall=1000)
+    worker_pass.tick("study", adapter, clock)
+    assert accounting.exists(), "the fake Slurm job ran and ended"
+    assert store.read("study")["tasks"][0]["state"] == "uncertain"
+    clock.now += lifecycle.WITHDRAW_SECONDS
+    worker_pass.tick("study", adapter, clock)
+    task, = store.read("study")["tasks"]
+    assert task["state"] == "uncertain" and "started" in task["error"]
+    visible.touch()
+    worker_pass.tick("study", adapter, clock)
+    campaign = store.read("study")
+    assert campaign["state"] == "completed"
+    task, = campaign["tasks"]
+    assert (task["job_id"], task["attempt"]) == ("123", 1)
+    assert attempts.read_text().splitlines() == ["submitted"]
+
+
 @pytest.fixture
 def lost(setup, tmp_path):
     """An attempt with a recorded intent, its adapter over a local shell, and its files on Unity."""
@@ -1349,7 +1405,14 @@ def lost(setup, tmp_path):
             return (tmp_path / "work").exists()
         def queued(self):
             return (tmp_path / "queue").exists()
+        def tool(self, name, body):
+            path = bin_dir / name
+            path.write_text("#!/bin/sh\n" + body + "\n")
+            path.chmod(0o755)
+        def mark_uncertain(self):
+            store.record_transition(campaign["id"], task["task_id"], "uncertain")
     Lost.job = job
+    Lost.adapter = adapter
     return Lost()
 
 
@@ -1372,6 +1435,49 @@ def test_an_attempt_whose_job_started_cannot_be_withdrawn(lost):
     answer = lost.withdraw()
     assert answer["outcome"] == "uncertain" and "started" in answer["error"]
     assert lost.run() == 0, "a job that Slurm starts again keeps its attempt"
+
+
+@pytest.mark.parametrize("evidence", [None, "squeue", "sacct", "marker", "receipt", "query-failed"])
+def test_close_uncertain_checks_slurm_and_journals_the_operator(lost, monkeypatch, evidence):
+    from controller import campaign_cli
+
+    lost.mark_uncertain()
+    for command in ("squeue", "sacct"):
+        body = "exit 0"
+        if command == evidence:
+            body = f"echo '123|{lost.receipt.name}|COMPLETED|0:0|node'"
+        if command == "sacct" and evidence == "query-failed":
+            body = "exit 1"
+        lost.tool(command, body)
+    if evidence == "marker":
+        lost.upload()
+        assert lost.run() == 0
+    if evidence == "receipt":
+        assert lost.submit()["outcome"] == "accepted"
+    monkeypatch.setattr(campaigns, "slurm_adapter", lambda *args: lost.adapter)
+
+    def request(_base, route, method, payload):
+        response = handle(Request(method, route, body=json.dumps(payload).encode()))
+        assert response.status == (200 if evidence is None else 409)
+        if response.status != 200:
+            raise urllib.error.HTTPError(route, response.status, "conflict", {}, io.BytesIO(response.body))
+        return json.loads(response.body)
+
+    monkeypatch.setattr(campaign_cli, "request", request)
+    assert campaign_cli.main(["close-uncertain", "study", "model-a", "1", "--operator", "operator-test",
+                              "--reason", "checked the scheduler history"]) == (0 if evidence is None else 1)
+    campaign = store.read("study")
+    events = [event for event in store.results("study")["events"] if event["kind"] == "uncertain_closed"]
+    task, = campaign["tasks"]
+    if evidence is None:
+        assert task["state"] == "waiting" and campaign["attempts"][0]["state"] == "cancelled"
+        event, = events
+        assert event["payload"] == {"attempt": 1, "job_name": lost.receipt.name,
+                                    "operator": "operator-test", "reason": "checked the scheduler history"}
+        lost.upload()
+        assert lost.run() == 1 and not lost.worked()
+    else:
+        assert task["state"] == "uncertain" and not events
 
 
 def test_a_receipt_answers_a_lost_submission(lost):

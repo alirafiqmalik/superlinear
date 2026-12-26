@@ -164,20 +164,41 @@ UNPROVEN = {
     "busy": "the submission command still runs on Unity",
     "started": "the job started, and Slurm does not show it yet",
     "unguarded": "a controller before 0.33.0 submitted this attempt, so a late job could still do its work; look for its job name in Slurm",
+    "slurm": "Slurm shows a job for this attempt",
+    "unread": "the scheduler observation failed",
 }
 
 
 def refusal(stderr):
-    """The outcome of an sbatch call that gave no job id. A user submit limit and a connection that never
-    opened both prove that Slurm holds no job, and both pass with time. A connection that broke later
-    proves nothing, because Slurm can still create the job. Any other failure is a refusal only when
-    squeue then answered that it knows no job with this name."""
-    if "HPC_SUBMISSION_REJECTED" not in stderr:
+    """Only known Slurm refusals let the controller stop looking for this job."""
+    lines = stderr.splitlines()
+    if "HPC_SUBMISSION_FAILED" not in lines:
         return "uncertain"
-    if re.search(r"\b(?:QOS|Assoc)\w*Submit\w*Limit\b|Unable to contact slurm controller \(connect failure\)", stderr):
+    prefix = "sbatch: error: "
+    errors = [line.removeprefix(prefix).removeprefix("Batch job submission failed: ")
+              for line in lines if line.startswith(prefix)]
+    policy = "Job violates accounting/QOS policy (job submit limit, user's size and/or time limits)"
+    if not errors or errors == [policy]:
+        return "uncertain"
+    if all(error == policy or re.fullmatch(
+            r"(?:QOS|Assoc)\w*Submit\w*Limit|Unable to contact slurm controller \(connect failure\)", error)
+           for error in errors):
         return "waiting"
-    broken = re.search(r"HPC_QUEUE_UNREAD|timed out|Zero Bytes|Connection reset|\b(?:send|receive|shutdown) failure", stderr, re.I)
-    return "uncertain" if broken else "rejected"
+    if "HPC_QUEUE_UNREAD" not in lines and all(error in {
+            "Invalid generic resource (gres) specification", "Invalid account or account/partition combination specified",
+            "Invalid partition name specified", "Invalid qos specification", "Requested node configuration is not available",
+    } for error in errors):
+        return "rejected"
+    return "uncertain"
+
+
+def _observation_command(created_at, job_names):
+    names = shlex.quote(",".join(job_names))
+    created = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+    start = (created.astimezone(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
+    return ("set -e; printf 'QUEUE\\n'; timeout 20 squeue -h --name=" + names + " -o '%i|%j|%T|%R|%N|%S';"
+            " printf 'ACCOUNTING\\n'; timeout 30 sacct -u $(whoami) --name=" + names + " -S " + shlex.quote(start)
+            + " -E now -P -n -o JobIDRaw,JobName%100,State,ExitCode,NodeList,ElapsedRaw,Submit,Start,End,AllocTRES,MaxRSS,TotalCPU,TRESUsageInMax")
 
 
 class SlurmAdapter:
@@ -330,11 +351,12 @@ class SlurmAdapter:
             return {"outcome": "waiting", "error": "job script staging failed: " + failure}
         receipt, lock, pending = (shlex.quote(base + "/receipts/" + task["job_name"] + suffix) for suffix in ("", ".lock", ".tmp"))
         sbatch = "sbatch --parsable --export=NIL " if backend.get("managed_storage") else "sbatch --parsable "
-        code = "\n".join(["set -u", "exec 9>" + lock, "flock 9", "if test -s " + receipt + "; then cat " + receipt + "; exit 0; fi",
-                           "test ! -L " + start_marker(base, task["job_name"]) + " || exit 1",
+        marker = start_marker(base, task["job_name"])
+        code = "\n".join(["set -u", "exec 9>" + lock, "flock 9 || exit 1", "if test -s " + receipt + "; then cat " + receipt + "; exit 0; fi",
+                           "test ! -L " + marker + " || exit 1",
                            sbatch + path + " >" + pending, "HPC_RC=$?",
                            "if test \"$HPC_RC\" -ne 0; then timeout 20 squeue -h -o %A -n " + shlex.quote(task["job_name"]) + " >" + pending + " 2>/dev/null || echo HPC_QUEUE_UNREAD >&2;"
-                           " test -s " + pending + " || { echo HPC_SUBMISSION_REJECTED >&2; exit \"$HPC_RC\"; }; fi",
+                           " test -s " + pending + " || { test -L " + marker + " || echo HPC_SUBMISSION_FAILED >&2; exit \"$HPC_RC\"; }; fi",
                            "mv " + pending + " " + receipt, "cat " + receipt])
         result = self.command("bash -c " + shlex.quote(code))
         match = re.fullmatch(r"\s*(\d+)(?:;[A-Za-z0-9_.-]+)?\s*", result.stdout)
@@ -342,11 +364,19 @@ class SlurmAdapter:
             return {"outcome": "accepted", "job_id": match[1]}
         return {"outcome": refusal(result.stderr), "error": result.stderr[-1500:] or "submission receipt missing"}
 
-    def withdraw(self, campaign, tasks):
+    def withdraw(self, campaign, tasks, *, check_slurm_since=None):
         """Take back uncertain attempts that Slurm does not show. The receipt lock excludes a submission
         shell that still runs, and the start marker stops a job that Slurm creates later. A job script
         without the start guard comes from a version before 0.33.0, so its attempt stays uncertain."""
         base = remote_root(self.settings, campaign)
+        names = [task["job_name"] for task in tasks]
+        check = []
+        if check_slurm_since is not None:
+            if len(names) != 1:
+                raise ValueError("an operator can withdraw only one attempt at a time")
+            observe = shlex.quote(_observation_command(check_slurm_since, names))
+            check = [f'look=$(bash -c {observe}) || {{ echo "$job unread"; exit; }}',
+                     'test "$look" = "$(printf \'QUEUE\\nACCOUNTING\')" || { echo "$job slurm"; exit; }']
         code = "\n".join([
             "cd " + shlex.quote(base + "/receipts") + " || exit 1",
             'while test $# -gt 0; do (',
@@ -354,9 +384,9 @@ class SlurmAdapter:
             'exec 9>"$job.lock"; flock -n 9 || { echo "$job busy"; exit; }',
             'if test -s "$job"; then echo "$job receipt $(cat "$job")"; exit; fi',
             'if test -s "../jobs/$job.sh" && ! grep -qxF -e "$2" "../jobs/$job.sh"; then echo "$job unguarded"; exit; fi',
+            *check,
             'ln -sT withdrawn "$job.start" 2>/dev/null; echo "$job $(readlink "$job.start")"',
             "); shift 2; done"])
-        names = [task["job_name"] for task in tasks]
         words = [word for name in names for word in (name, start_guard(start_marker(base, name)))]
         result = self.command("bash -c " + shlex.quote(code) + " withdraw " + shlex.join(words))
         if result.returncode:
@@ -375,10 +405,7 @@ class SlurmAdapter:
         """What Slurm reports for the attempts of these tasks, by job name. The tasks can belong to
         several campaigns; since is {"created_at": the earliest attempt}. A value is a
         RuntimeError when several Slurm jobs have that name, so only its campaign fails."""
-        names = shlex.quote(",".join(t["job_name"] for t in tasks))
-        created = datetime.fromisoformat(since["created_at"].replace("Z", "+00:00"))
-        start = (created.astimezone(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
-        command = "set -e; printf 'QUEUE\\n'; timeout 20 squeue -h --name=" + names + " -o '%i|%j|%T|%R|%N|%S'; printf 'ACCOUNTING\\n'; timeout 30 sacct -u $(whoami) --name=" + names + " -S " + shlex.quote(start) + " -E now -P -n -o JobIDRaw,JobName%100,State,ExitCode,NodeList,ElapsedRaw,Submit,Start,End,AllocTRES,MaxRSS,TotalCPU,TRESUsageInMax"
+        command = _observation_command(since["created_at"], (task["job_name"] for task in tasks))
         result = self.command(command, timeout=70)
         if result.returncode:
             raise RuntimeError("scheduler observation failed: " + result.stderr[-1500:])

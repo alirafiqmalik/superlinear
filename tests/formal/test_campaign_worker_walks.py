@@ -120,10 +120,13 @@ class World:
         name = task["job_name"]
         self.names[name] = (campaign["id"], task["task_id"], task["attempt"])
         self.fault()
-        outcome = self.rng.choice(["accepted", "accepted", "lost-after-sbatch", "lost-in-flight", "lost-before-sbatch", "refused", "limit"])
+        outcome = self.rng.choice(["accepted", "accepted", "lost-after-sbatch", "lost-after-job-ended",
+                                   "lost-in-flight", "lost-before-sbatch", "refused", "limit"])
         self.log.append(f"    submit {task['task_id']}#{task['attempt']}: {outcome}")
-        if outcome in ("accepted", "lost-after-sbatch"):
+        if outcome in ("accepted", "lost-after-sbatch", "lost-after-job-ended"):
             self._job(name)
+            if outcome == "lost-after-job-ended":
+                self.jobs[name].update(state="COMPLETED", started=True, accounting_delay=1)
         elif outcome == "lost-in-flight":
             self.inflight.add(name)
         self.fault()
@@ -147,6 +150,8 @@ class World:
             job = self.jobs.get(task["job_name"])
             if self.faults and self.rng.random() < 0.05:
                 found[task["job_name"]] = RuntimeError("multiple scheduler jobs match one submission intent")
+            elif job and job.get("accounting_delay", 0):
+                job["accounting_delay"] -= 1
             elif job:
                 exit_code = "1:0" if job["state"] == "FAILED" else "0:0"
                 found[task["job_name"]] = {"job_id": job["job_id"], "job_name": task["job_name"], "state": job["state"],
@@ -225,6 +230,12 @@ def violations(world, profile, before, after):
             if task["state"] not in lifecycle.IN_SLURM or task["attempt"] != attempt:
                 problems.append(f"SlurmWorkCounted: {task_id} attempt {attempt} can run in Slurm while the journal says "
                                 f"{task['state']} attempt {task['attempt']}")
+        if job and job.get("started") and job["state"] not in LIVE and name not in world.withdrawn:
+            if task["attempt"] != attempt or task["state"] not in lifecycle.ACTIVE:
+                completed = next((row for row in store.read(identity)["attempts"]
+                                  if row["task_id"] == task_id and row["attempt"] == attempt), {})
+                if completed.get("job_id") != job["job_id"]:
+                    problems.append(f"SlurmResultCounted: {task_id} attempt {attempt} ended but lost its job ID")
     gpus = sum(tasks[key]["spec"]["resources"]["gpu_count"] for key in active)
     if len(active) > profile["max_active_tasks"] or gpus > profile["max_active_gpus"]:
         problems.append(f"CapacityHeld: {len(active)} slots and {gpus} GPUs")
