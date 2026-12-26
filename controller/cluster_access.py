@@ -169,7 +169,42 @@ def known_closed(host) -> bool:
 _COMMAND_LOST, _SCRIPT_LOST, _TRANSFER_LOST = (255,), (124, 255), (12, 255)
 
 
+_pass = threading.local()
+
+
+@contextmanager
+def one_pass():
+    """One pass of a loop. After the first closed login in it, each later remote call for that host refuses at
+    once, without a process."""
+    previous = getattr(_pass, "refused", None)
+    _pass.refused = set()
+    try:
+        yield
+    finally:
+        _pass.refused = previous
+
+
 def _checked(run, host, manual, lost=_COMMAND_LOST):
+    """Raise LoginClosed at once for a campaign without a lane (clusters.laneless) and for a host that refused
+    in this pass (one_pass). Else run the command."""
+    refused = getattr(_pass, "refused", None)
+    if refused is not None and host in refused or manual and _laneless(host):
+        raise LoginClosed(host)
+    try:
+        return _result(run, host, manual, lost)
+    except LoginClosed:
+        if refused is not None:
+            refused.add(host)
+        raise
+
+
+def _laneless(host):
+    """No configured cluster has this name. The first settings of a cluster run in its lane before they are saved."""
+    from controller import clusters
+    return host != clusters.current() and host not in clusters.names()
+
+
+def _result(run, host, manual, lost):
     """Raise LoginClosed when the connection failed or did not end in time, and the manual login of the host is
     closed: before the command (the ProxyCommand) or during it (the login expired). A command that failed by
     itself keeps its result, and a timeout at an open login stays a timeout."""

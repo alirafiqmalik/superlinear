@@ -331,43 +331,71 @@ def _discard_transfer(record):
             events.record("result-archive-error", "retained unexpected transfer file", ok=False)
 
 
+BATCH = 32
+
+
 def process(adapter_for, *, upload=False, due_only=False):
-    """Separate queues keep a slow or unavailable Drive from delaying retrieval or Slurm."""
+    """Separate queues keep a slow or unavailable Drive from delaying retrieval or Slurm. A pass works on at most
+    BATCH records. Result staging needs the login for each record, so a closed login ends its pass. A Drive upload
+    that a closed login or a missing lane refuses (cluster_access.one_pass) is skipped and does not count."""
     states = ("local",) if upload else ("pending", "staged", "protected")
-    with _exclusive("drive.lock" if upload else "staging.lock") as available:
+    with _exclusive("drive.lock" if upload else "staging.lock") as available, cluster_access.one_pass():
         if not available:
             return
-        closed = upload and cluster_access.login_closed()
-        for record in store.archive_queue(states, due_only=due_only, local=upload, closed=closed):
+        done = 0
+        for record in _queue(states, due_only) if upload else store.archive_queue(states, BATCH, due_only=due_only):
+            if done == BATCH:
+                break
             try:
-                campaign = store.worker_read(record["campaign_id"])
-                adapter = adapter_for(campaign)
-                if upload:
-                    _deliver(adapter, campaign, record)
-                    if _stored(campaign) == "gdrive":
-                        _discard_transfer(record)
-                else:
-                    task = next(t for t in campaign["tasks"] if t["task_id"] == record["task_id"])
-                    if task["attempt"] != record["attempt"] or task["state"] != "fetching":
-                        raise contract.CampaignError("the attempt is not ready for staging")
-                    _stage(adapter, campaign, task, record)
+                _work(adapter_for, record, upload)
             except cluster_access.LoginClosed:
-                # The record keeps its state and its retry time. Result staging needs the login for each record.
-                # The login closed during the Drive upload: the other records can need only the controller.
+                # The record keeps its state and its retry time.
                 if upload:
                     continue
                 break
-            except Exception as exc:
-                from controller.drive_transfer_remote import DriveTransferError, CODES
-                message = ("Drive unverified, retaining all copies" if upload else
-                           f"result staging or local verification failed: {_cause(exc)}. The scratch copy stays until its lease ends")
-                if upload and isinstance(exc, DriveTransferError) and exc.code in CODES:
-                    message += f" ({exc.code})"
-                    if exc.code in {"conflict", "verification", "input"}:
-                        message += ". Repair the archive and run --retry-drive"
-                        store.update_archive(record, "blocked", error=message)
-                        continue
-                store.update_archive(record, record["state"], error=message)
+            done += 1
+
+
+def _queue(states, due_only):
+    """The Drive queue in its order, page by page. A record that changes in this pass moves back, and comes once."""
+    seen, after = set(), None
+    while page := store.archive_queue(states, BATCH, due_only=due_only, local=True, after=after):
+        for record in page:
+            key = record["campaign_id"], record["task_id"], record["attempt"]
+            if key not in seen:
+                seen.add(key)
+                yield record
+        if len(page) < BATCH:
+            return
+        after = page[-1]
+
+
+def _work(adapter_for, record, upload):
+    try:
+        campaign = store.worker_read(record["campaign_id"])
+        adapter = adapter_for(campaign)
+        if upload:
+            _deliver(adapter, campaign, record)
+            if _stored(campaign) == "gdrive":
+                _discard_transfer(record)
+        else:
+            task = next(t for t in campaign["tasks"] if t["task_id"] == record["task_id"])
+            if task["attempt"] != record["attempt"] or task["state"] != "fetching":
+                raise contract.CampaignError("the attempt is not ready for staging")
+            _stage(adapter, campaign, task, record)
+    except cluster_access.LoginClosed:
+        raise
+    except Exception as exc:
+        from controller.drive_transfer_remote import DriveTransferError, CODES
+        message = ("Drive unverified, retaining all copies" if upload else
+                   f"result staging or local verification failed: {_cause(exc)}. The scratch copy stays until its lease ends")
+        if upload and isinstance(exc, DriveTransferError) and exc.code in CODES:
+            message += f" ({exc.code})"
+            if exc.code in {"conflict", "verification", "input"}:
+                message += ". Repair the archive and run --retry-drive"
+                store.update_archive(record, "blocked", error=message)
+                return
+        store.update_archive(record, record["state"], error=message)
 
 
 def run(stop, adapter_for, mode):

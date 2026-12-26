@@ -127,6 +127,7 @@ def test_a_directory_that_cannot_hold_the_socket_gives_separate_connections(monk
     (255, "Connection to delta closed by remote host.\n", None, 255, False)],
     ids=["proxy-command", "expired", "network-error", "remote-text", "automatic"])
 def test_a_closed_login_is_known_from_a_lost_connection(monkeypatch, tmp_data_dir, ssh_tools, code, stderr, manual, login, closed):
+    monkeypatch.setattr(cluster_access, "_laneless", lambda host: False)  # delta has a lane here.
     failed = subprocess.CompletedProcess([], code, "", stderr)
     monkeypatch.setattr(cluster_access, "_run_command", lambda *args, **kwargs: failed)
     monkeypatch.setattr(cluster_access, "_ssh_config", lambda host: ({}, None))
@@ -143,6 +144,7 @@ def test_a_closed_login_is_known_from_a_lost_connection(monkeypatch, tmp_data_di
 @pytest.mark.parametrize("login", [255, 0], ids=["closed", "open"])
 @pytest.mark.parametrize("step", ["run", "run_script", "transfer"])
 def test_a_timeout_at_a_manual_login_checks_the_login_once(monkeypatch, tmp_data_dir, ssh_tools, step, login):
+    monkeypatch.setattr(cluster_access, "_laneless", lambda host: False)  # delta has a lane here.
     def late(argv, **kwargs):
         raise subprocess.TimeoutExpired(argv, 5)
     monkeypatch.setattr(cluster_access, "_run_command", late)
@@ -161,3 +163,20 @@ def test_a_timeout_at_a_manual_login_checks_the_login_once(monkeypatch, tmp_data
     else:
         with pytest.raises(subprocess.TimeoutExpired):
             call()
+
+
+def test_after_a_closed_login_the_same_pass_refuses_at_once(monkeypatch, tmp_data_dir, ssh_tools):
+    monkeypatch.setattr(cluster_access, "_laneless", lambda host: False)  # delta has a lane here.
+    started = []
+    monkeypatch.setattr(cluster_access, "_run_command", lambda *args, **kwargs: started.append(1) or subprocess.CompletedProcess([], 255, "", ""))
+    monkeypatch.setattr(cluster_access, "_ssh_config", lambda host: ({}, None))
+    ssh_tools.respond("ssh -O", {"rc": 255})
+    transport = cluster_access.Ssh("delta", manual=True)
+    with cluster_access.one_pass():
+        for _ in range(3):
+            with pytest.raises(cluster_access.LoginClosed):
+                transport.run("true", timeout=5)
+    assert started == [1]
+    with pytest.raises(cluster_access.LoginClosed):
+        transport.run("true", timeout=5)
+    assert started == [1, 1]

@@ -701,3 +701,34 @@ def test_normalized_output_alias_does_not_fail_drive_task(attempt):
     campaign = store.read("study")
     assert campaign["state"] == "completed"
     assert len(campaign["tasks"][0]["artifacts"]["files"]) == 1
+
+
+class ClosedLogin:
+    def command(self, *args, **kwargs):
+        raise cluster_access.LoginClosed("unity")
+
+
+@pytest.mark.parametrize("item, case", [("interrupted", "closed"), ("interrupted", "laneless"), ("legacy", "laneless")])
+def test_a_drive_upload_that_the_cluster_refuses_finishes_through_the_controller(attempt, monkeypatch, item, case):
+    """The queue does not guess which record needs the cluster. The upload tries, and a refused call falls back."""
+    from controller import drive_transfer as drive
+    adapter, _, _, _ = attempt(direct=True)
+    archive.process(lambda _: adapter)
+    record = store.read("study")["result_archives"][0]
+    if item == "interrupted":
+        record["manifest"][0].update(route="B", drive_id="preallocated")  # The upload through the cluster stopped.
+    store.update_archive(record, "local")
+    if case == "laneless":
+        with store._write() as con:
+            con.execute("UPDATE campaigns SET spec=json_set(spec,'$.backend.ssh_host','removed','$.backend.manual_login',json('true'))")
+        sender = campaigns.slurm_adapter(store.read("study"))
+        monkeypatch.setattr(cluster_access, "_run_command", lambda *args, **kwargs: pytest.fail("a process started"))
+    else:
+        sender = ClosedLogin()
+        monkeypatch.setattr(cluster_access, "login_closed", lambda: True)
+    for name in ("generate_id", "upload", "verify"):
+        real = getattr(drive, name)
+        monkeypatch.setattr(drive, name, lambda remote, *args, real=real: real(remote, *args) if remote else "preallocated")
+    archive.process(lambda _: sender, upload=True)
+    record = store.read("study")["result_archives"][0]
+    assert record["state"] == "verified" and record["manifest"][0]["route"] == "A", record

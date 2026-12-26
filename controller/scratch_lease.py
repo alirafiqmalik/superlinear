@@ -70,7 +70,7 @@ def configure(settings, previous):
             state = {"retired": state.get("retired", []), "phase": "manual" if scratch["eligible"] else "idle"}
             if scratch["eligible"]:
                 state["reason"] = "existing manual allocation protected"
-                state["protected"] = store.at_root(scratch) if protected is None else protected
+                state["protected"] = store.at_root(scratch["path"]) if protected is None else protected
     else:
         state = {"retired": state["retired"]} if state.get("retired") else {}
     if state:
@@ -161,7 +161,7 @@ def _inventory(settings, now, *, manual=False):
     inventory = {"campaigns": {}, "outputs": {}, "jobs": {}, "attempts": {}, "sources": [], "assets": [], "grace": grace}
     copies = []
     claims = store.staging_claims()
-    for identity in store.at_root(scratch):
+    for identity in store.at_root(scratch["path"]):
         if identity in claims:
             return None, f"{identity} upload in progress"
         campaign = store.read(identity)
