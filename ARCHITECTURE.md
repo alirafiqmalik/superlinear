@@ -102,6 +102,7 @@ Holding the lock through submission prevents cancellation between the eligibilit
 
 The Worker counts the tasks, nodes, CPUs, and GPUs of the task slots by QOS and across the account. Each task uses its own QOS or its campaign's frozen default.
 A task holds its slot from the submission intent until Slurm reports that its job ended. Result transfer holds no slot.
+On a cluster with a limit of hours, a task also needs [enough free hours](docs/adr/0024-fit-jobs-to-the-remaining-hours.md), or it waits.
 Accepted and uncertain submissions add to the totals. After an admission exception, the Worker recounts because an intent may already have committed.
 A campaign error leaves other campaigns eligible for the pass unless the journal cannot record the error.
 

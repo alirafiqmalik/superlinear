@@ -524,6 +524,15 @@ def storage_references():
     return states, pinned
 
 
+def run_seconds(model_class):
+    """How long each completed task of this model class ran on this thread's cluster."""
+    mine, cluster = _mine("(SELECT spec FROM campaigns c WHERE c.id=t.campaign_id)")
+    with _read() as con:
+        return [seconds for (seconds,) in con.execute(
+            "SELECT json_extract(observation,'$.elapsed_seconds') AS seconds FROM tasks t WHERE state=? AND seconds>0"
+            f" AND json_extract(spec,'$.model_class')=? AND {mine}", (lifecycle.COMPLETED, model_class, *cluster))]
+
+
 def tasks_in_states(states):
     """Read capacity evidence without decoding campaign bundles or results. Each task row also carries
     "campaign_backend", its campaign's frozen backend settings, and "attempt_created_at"."""
