@@ -52,6 +52,10 @@ _Avoid_: partition, queue
 A list of exact GPU models a task accepts. Slurm assigns a model from the list. The attestation records which one.<br>
 _Avoid_: GPU fallback, any GPU
 
+**Neutral request**<br>
+A GPU count and a minimum GPU memory without any hardware name. The controller converts it to GPU options of the configured cluster.<br>
+_Avoid_: generic request, any GPU
+
 **Attestation**<br>
 The record a job makes before the scientific command runs. It identifies the node, driver, and assigned GPUs by UUID, name, and memory.<br>
 _Avoid_: probe, check
@@ -99,6 +103,14 @@ A record of a task change or retrieved artifact. A cursor identifies the positio
 _Avoid_: notification, message
 
 ## Cluster and telemetry
+
+**Cluster**<br>
+A Slurm system that the controller reaches through one SSH alias. The alias is the name of the cluster in a declaration.<br>
+_Avoid_: backend, site
+
+**Manual login**<br>
+An SSH login that needs a person. The controller uses it while it is open and never starts it.<br>
+_Avoid_: interactive session
 
 **Cluster access**<br>
 The SSH identity, alias, agent, remote commands, and file transfers that every part of the controller uses to reach Unity.<br>

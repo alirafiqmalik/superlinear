@@ -365,7 +365,7 @@ def _execute(run: dict, cfg: dict | None = None) -> dict:
         identity = cluster_access.clean_ssh_identity(cfg.get("ssh_identity"))
         cluster_access.restore_identity(host, identity)
         env["UNITY_TELEMETRY_SRC"] = host + ":" + run["source"].partition(":")[2]
-        env["RSYNC_RSH"] = cluster_access.rsync_rsh(identity)
+        env["RSYNC_RSH"] = cluster_access.rsync_rsh(host, identity)
     started = _now()
     try:
         timeout = int(os.environ.get("UNITY_HPC_SYNC_TIMEOUT") or SYNC_TIMEOUT)

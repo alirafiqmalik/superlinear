@@ -12,6 +12,7 @@ Announce the use of unity-hpc:dispatch to submit through the controller.
    With [managed storage](../../docs/managed-campaign-storage.md), declare peak scratch `storage_bytes`, retained `result_bytes` across attempts and any named assets with their `asset_sha256` pins. Keep credentials out of declarations and bundles.
    The [runner contract](../../docs/runner-contract.md) gives the rules for assets, bindings, errors and receipts.
    For a new adapter, read [the campaign contract](../../docs/backend-campaigns.md).
+   If any GPU with enough memory gives a valid result, declare `gpu_count` and `min_gpu_memory_mb` and no hardware names. The controller chooses the models.
    If the queue wait is long, let the task accept several GPU models (`gpu_options`). For many independent units of work, use a work pool (`work_pool`) and not fixed shards. The campaign contract describes both.
 2. Call `mcp__unity-hpc__unity_campaign_plan` with the absolute `specification_path`.
    Resolve errors before submission. A plan never submits jobs. In managed mode, check that each `assets[]` digest in the plan equals its pin.

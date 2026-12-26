@@ -13,6 +13,7 @@ This page defines the contract between a project runner and the controller in [m
 | `bundle.exclude` | Optional list of exclusion patterns. Credential names are always excluded. |
 | `storage_bytes` | Integer, at least the bundle size. Peak scratch writes for concurrent tasks and retries (extraction, logs, caches, working outputs, one temporary copy of the largest checkpoint), excluding assets (section 3.3). |
 | `result_storage` | Optional `auto` (default), `gdrive`, or `local`. See [project result storage](managed-campaign-storage.md#project-result-storage). |
+| `cluster` | Optional SSH alias of the configured cluster. Any other name gives HTTP 400. Send it only if the `capabilities` of the [health route](backend-campaigns.md#http-routes) list `cluster`. An older controller ignores it. |
 | `result_bytes` | Positive integer. Sum of all retained attempt copies (outputs and checkpoints). |
 | `assets` | Optional list of unique asset names matching `[A-Z][A-Z0-9_]{0,63}` in the operator catalog. |
 | `asset_sha256` | Required when `assets` is nonempty. Map `{"NAME": "<64 lowercase hex digits>"}` matching `assets` exactly. |
@@ -24,7 +25,7 @@ This page defines the contract between a project runner and the controller in [m
 | `tasks[].outputs` | Required nonempty list of relative file paths (section 5). |
 | `tasks[].checkpoints` | Optional list of relative file paths. |
 | `tasks[].container` | Optional. Must name a declared asset of kind `image`. |
-| `tasks[].resources` | `gpu_count` `0` for CPU. `gpu_options` [accepts several GPU models](backend-campaigns.md#accept-several-gpu-models). `cpus`, `memory_mb`, `walltime_seconds`, `partitions`, and `qos` follow the [campaign contract](backend-campaigns.md#declare-a-campaign). |
+| `tasks[].resources` | `gpu_count` `0` for CPU. `min_gpu_memory_mb` [lets the cluster choose the GPU](backend-campaigns.md#let-the-cluster-choose-the-gpu). `gpu_options` [accepts several GPU models](backend-campaigns.md#accept-several-gpu-models). `cpus`, `memory_mb`, `walltime_seconds`, `partitions`, and `qos` follow the [campaign contract](backend-campaigns.md#declare-a-campaign). |
 | `tasks[].depends_on` | Orders tasks inside one campaign without sharing outputs. To feed outputs into a later campaign, retrieve, verify, and copy them into the later bundle. |
 
 Unknown top-level keys are stored with the declaration and affect `request_hash` (section 7).

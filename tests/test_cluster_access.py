@@ -224,8 +224,8 @@ def test_local_shell_transfers_with_the_production_filters(tmp_path):
 
 def test_rsync_rsh_expands_the_identity_and_quotes_it(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
-    assert cluster_access.rsync_rsh("~/k x") == "ssh -i '" + str(tmp_path) + "/k x' -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3"
-    assert "-i" not in cluster_access.rsync_rsh("")
+    assert cluster_access.rsync_rsh("unity", "~/k x") == "ssh -i '" + str(tmp_path) + "/k x' -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3"
+    assert "-i" not in cluster_access.rsync_rsh("unity", "")
 
 
 def test_building_a_transport_runs_nothing(ssh_tools):

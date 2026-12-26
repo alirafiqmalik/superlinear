@@ -31,6 +31,28 @@ For SSH and rsync, the controller sets `BatchMode=yes`, `ConnectTimeout=10`, `Se
 These override the corresponding alias settings.
 `POST /api/v1/telemetry/ssh-test` adds only the first two options.
 
+## Share one connection
+
+The commands and transfers of campaigns share one SSH connection to the cluster. The first command opens it. It closes after 10 minutes without use, or when the service stops.
+The socket is in `$XDG_RUNTIME_DIR`. If this directory is not set, cannot be written, or has a path of more than 39 characters, each command opens its own connection.
+If the cluster refuses one more session on the shared connection, `ssh` opens a separate connection for that command. Telemetry and the SSH test always use separate connections.
+The connection keeps the group membership of its login. Restart the controller after your groups on the cluster change.
+
+## Use a cluster with a manual login
+
+Some clusters ask for a password and a second factor at each login. Add the SSH alias of such a cluster to `manual_login_hosts` in the [backend settings](../backend-campaigns.md#backend-settings).
+The controller then uses only a login that you opened. It never starts one. Give the alias a shared connection in your SSH configuration:
+
+```text
+Host example-cluster
+  ControlMaster auto
+  ControlPath ~/.ssh/control-%C
+  ControlPersist yes
+```
+
+Log in one time with `ssh example-cluster`. The login stays open after you close the terminal.
+When the login is closed, each command fails immediately with `The SSH login to example-cluster is closed` and the command that opens it again.
+
 ## Diagnose a failure
 
 Read `ssh.unlocked` and `ssh.needs_passphrase` in `GET /api/v1/health`.

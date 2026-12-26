@@ -37,6 +37,7 @@ Never put credentials in declarations, bundles, arguments, environment variables
 | Field | Meaning |
 |---|---|
 | `campaign_id` | Durable identity of the declaration and experiment bundle |
+| `cluster` | SSH alias of the cluster for this campaign. A name other than the configured `ssh_host` fails. Default: the configured cluster. |
 | `bundle.path` | Existing directory on the controller host. Use an absolute path. Relative paths resolve against the controller's working directory. |
 | `bundle.exclude` | Extra patterns for file and directory names or relative paths. Default `[]`. |
 | `bundle.sha256` | Optional pin for the ordered inventory of paths, modes, sizes, and file digests |
@@ -68,6 +69,7 @@ Optional `depends_on` lists task IDs in this campaign. Dependencies must form an
 | `constraint` | Empty | Exact features joined with `&` |
 | `nodelist` | Unrestricted | Slurm node list |
 | `gpu_count` | 0 | 0 to 64 on one node |
+| `min_gpu_memory_mb` | None | 1 to 1048576 MiB. Replaces all fields that name hardware. See [Let the cluster choose the GPU](#let-the-cluster-choose-the-gpu). |
 | `gpu_type` | Required for one model | Exact Slurm GPU type |
 | `expected_gpu_name` | Required for one model | Exact device name |
 | `expected_gpu_memory_mb` | Required for one model | 1 to 1048576 MiB |
@@ -82,6 +84,24 @@ Use that option if Unity rejects a typed name that the catalog lists.
 Before the command starts, the job checks the devices and writes `.controller/hardware-<attempt>.json` under `HPC_OUTPUT_DIR`.
 For MIG, it checks slice memory. A mismatch causes exit 86. The controller rechecks the attestation after retrieval.
 For one fixed model, the first valid retrieved attestation also binds the reported device name and memory.
+
+## Let the cluster choose the GPU
+
+State only what the task needs. This `resources` object names no hardware of one cluster, so each cluster can fit it.
+
+```json
+{"gpu_count": 1, "min_gpu_memory_mb": 40000, "cpus": 8, "memory_mb": 65536, "walltime_seconds": 7200}
+```
+
+At the plan and at acceptance, the controller adds the `gpu_options` of the configured cluster that have this memory. More models can give an earlier start, but Slurm decides.
+The campaign keeps `min_gpu_memory_mb` and the added `gpu_options`. The attestation records the assigned model.
+
+- Use this request only if each GPU with this memory gives a valid result.
+- Compare with the memory that the device reports. An L4 with 24 GB reports 23034 MiB, and an L40S with 48 GB reports 46068 MiB.
+- Do not add `gpu_type`, `gpu_options`, `expected_gpu_*`, `gpu_request_by_constraint`, `constraint`, `partitions`, `nodelist`, or `qos`.
+- The model class binds the request and not the models. A later campaign with the same class can get other models. For paired comparisons, use one model.
+
+The controller knows the x86 GPU models of Unity that finished jobs attested. For other models, set `gpu_models` in the [backend settings](#backend-settings).
 
 ## Accept several GPU models
 
@@ -125,6 +145,7 @@ An identifier starts with an ASCII letter or digit and can also contain dots, un
 |---|---|---|---|
 | `ssh_host` | `unity` | SSH alias, identifier up to 64 characters | New |
 | `ssh_identity` | `""` | Single-line key path up to 512 characters. Empty uses telemetry identity or SSH config. | New |
+| `manual_login_hosts` | `[]` | SSH aliases that need a person at each login. The controller uses only an [open login](guides/ssh-access.md#use-a-cluster-with-a-manual-login) to them. | Live |
 | `account` | `""` | Slurm identifier required for probe and acceptance | New |
 | `remote_root` | `""` | Absolute owned directory without whitespace or parent traversal for fixed placement | New |
 | `storage_locations` | `[]` | Ordered [locations](managed-campaign-storage.md#placement-without-managed-storage). Empty with managed storage. | New |
@@ -134,6 +155,7 @@ An identifier starts with an ASCII letter or digit and can also contain dots, un
 | `scratch_idle_seconds` | 0 | 0 to 2147483647. Zero adds no idle delay. | Live |
 | `asset_idle_seconds` | 0 | 0 to 2147483647. Zero disables asset promotion and retirement. | Live |
 | `automatic_reclaim` | `false` | Boolean. Remove eligible delivered results on Unity. | Live |
+| `gpu_models` | `[]` | GPU models for [`min_gpu_memory_mb`](#let-the-cluster-choose-the-gpu), in the form of `gpu_options`. Empty uses the shipped Unity list. | New |
 | `allowed_partitions` | `["gpu","gpu-preempt"]` | Nonempty list of GPU partition identifiers | New |
 | `cpu_partitions` | `["cpu","cpu-preempt"]` | Nonempty list of CPU partition identifiers | New |
 | `qos` | `normal` | Slurm identifier or empty | New |

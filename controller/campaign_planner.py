@@ -13,7 +13,7 @@ import time
 from lib import telemetry_archive
 from lib.gpu_types import canonical_gpu_type
 from controller import catalog
-from controller.campaign_contract import expand_nodes, inventory, validate
+from controller.campaign_contract import CampaignError, expand_nodes, inventory, validate
 
 
 def _percentile(values, fraction):
@@ -182,14 +182,51 @@ def select(resources, settings, observed=UNREAD, *, now=None, partition_nodes=No
             "gpu_utilization": None, "estimate_note": "Accounting wait percentiles describe prior workloads, not a guarantee. Submit now; Slurm backfill decides start time."}
 
 
+# The x86 GPU models of Unity, with the name and memory that finished jobs attested. Without: MIG slices and gh200 (ARM).
+UNITY_GPU_MODELS = [
+    {"gpu_type": gpu_type, "feature": feature, "expected_gpu_name": name, "expected_gpu_memory_mb": memory_mb}
+    for gpu_type, feature, name, memory_mb in (
+        ("2080_ti", "2080_ti", "NVIDIA GeForce RTX 2080 Ti", 11264),
+        ("5000_ada_generation", "5000_ada_generation", "NVIDIA RTX 5000 Ada Generation", 32760),
+        ("a100", "a100-80g", "NVIDIA A100-SXM4-80GB", 81920),
+        ("a16", "a16", "NVIDIA A16", 15356),
+        ("a40", "a40", "NVIDIA A40", 46068),
+        ("h100", "h100", "NVIDIA H100 80GB HBM3", 81559),
+        ("h200_nvl", "h200_nvl", "NVIDIA H200 NVL", 143771),
+        ("l4", "l4", "NVIDIA L4", 23034),
+        ("l40s", "l40s", "NVIDIA L40S", 46068),
+        ("rtx_pro_6000_blackwell_server_edition", "rtx_pro_6000_blackwell_server_edition", "NVIDIA RTX PRO 6000 Blackwell Server Edition", 97887),
+    )]
+
+
+def fit_to_cluster(specification, settings):
+    """Fit a validated declaration to the configured cluster, in place. The plan and the acceptance of a new
+    campaign both do this, after the request identity is known, so the identity depends only on the declaration.
+    A task that declares min_gpu_memory_mb gets the GPU models of the cluster that have this memory. It keeps
+    min_gpu_memory_mb, so the journal has the request and its result."""
+    cluster = settings["ssh_host"]
+    if specification.get("cluster", cluster) != cluster:
+        raise CampaignError(f"cluster {specification['cluster']!r} is not configured; this controller uses {cluster!r}")
+    models = settings.get("gpu_models") or UNITY_GPU_MODELS
+    largest = max(model["expected_gpu_memory_mb"] for model in models)
+    for task in specification["tasks"]:
+        needed = task["resources"].get("min_gpu_memory_mb")
+        if needed is None:
+            continue
+        if needed > largest:
+            raise CampaignError(f"no GPU of cluster {cluster!r} has {needed} MiB; the largest has {largest} MiB")
+        task["resources"]["gpu_options"] = [model for model in models if model["expected_gpu_memory_mb"] >= needed]
+
+
 def plan(raw, settings):
     specification = validate(raw)
+    fit_to_cluster(specification, settings)
     bundle = inventory(specification["bundle"])
     observed = catalog.load()
     partition_nodes, profiles = nodes_by_partition(observed), {}
     tasks = [{"task_id": task["task_id"], "model_class": task.get("model_class"), "resources": task["resources"],
               "placement": select(task["resources"], settings, observed, partition_nodes=partition_nodes, profiles=profiles)}
              for task in specification["tasks"]]
-    return {"schema_version": 1, "campaign_id": specification["campaign_id"], "bundle": bundle, "tasks": tasks,
+    return {"schema_version": 1, "campaign_id": specification["campaign_id"], "cluster": settings["ssh_host"], "bundle": bundle, "tasks": tasks,
             "ready": all(t["placement"]["selected_partitions"] and not t["placement"]["warnings"] for t in tasks),
             "max_concurrent": specification["max_concurrent"], "max_attempts": specification["max_attempts"]}
