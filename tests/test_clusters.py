@@ -659,6 +659,54 @@ def queued(routes):
         store.request_archive("on-delta", "model-a", attempt, state="local", manifest=[item(route)])
 
 
+@pytest.mark.parametrize("removed", [False, True], ids=["closed-login", "removed-cluster"])
+def test_waiting_drive_records_skip_file_checks_and_resume_in_order(delta, ssh_tools, monkeypatch, removed):
+    from controller import drive_transfer, result_archive
+
+    campaigns.create(delta)
+    with store._write() as con:
+        con.execute("UPDATE campaigns SET spec=json_set(spec,'$.backend.managed_storage',json(?)) WHERE id='on-delta'",
+                    (json.dumps({"drive": {"folder_id": "example-folder", "direct": True},
+                                 "results": {"path": "/work/example/results"}}),))
+    queued(["B"] * 1001)
+    last = store.archive_record(("on-delta", "model-a", 1001), ("local",))
+    del last["manifest"][0]["verified"]
+    store.update_archive(last, "local")
+    if removed:
+        remove("delta")
+    ssh_tools.respond("ssh -O", {"rc": 255})
+    ssh_tools.respond("ssh", {"rc": 255})
+
+    checks = []
+    monkeypatch.setattr(result_archive, "_verify", lambda path, receipt: checks.append(int(path.parent.name[1:])))
+
+    def verify(adapter, *_):
+        if adapter is not None:
+            assert adapter.command("true").returncode == 0
+
+    # The final record has a reserved Route B ID but can still upload through the controller.
+    monkeypatch.setattr(drive_transfer, "verify", verify)
+    monkeypatch.setattr(drive_transfer, "upload", lambda adapter, *_: verify(adapter))
+    for expected in ([1001], []):
+        checks.clear()
+        ssh_tools.clear()
+        on(None if removed else "delta", result_archive.process, campaigns.slurm_adapter, upload=True)
+        assert checks == expected
+        assert [call["argv"] for call in ssh_tools.calls()] == ([] if removed else [["ssh", "-O", "check", "delta"]])
+        assert store.archive_record(("on-delta", "model-a", 1001), ("verified",))["manifest"][0]["route"] == "A"
+
+    if removed:
+        restore("delta")
+    ssh_tools.respond("ssh -O", {"rc": 0})
+    ssh_tools.respond("ssh", {"rc": 0})
+    monkeypatch.setattr(drive_transfer, "verify", lambda *_: None)
+    for start in range(1, 1001, 32):
+        checks.clear()
+        on("delta", result_archive.process, campaigns.slurm_adapter, upload=True)
+        assert checks == list(range(start, min(start + 32, 1001)))
+    assert on("delta", store.archive_keys, ("local",), local=True) == []
+
+
 def test_a_pass_finds_every_ready_upload_after_31_refused_ones(delta, ssh_tools, monkeypatch):
     from controller import result_archive
     campaigns.create(delta)
