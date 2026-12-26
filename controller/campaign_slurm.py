@@ -172,6 +172,7 @@ UNPROVEN = {
 _SUBMIT_RETRY = r"\b(QOS|Assoc)[[:alnum:]_]*Submit[[:alnum:]_]*Limit\b|Unable to contact slurm controller \(connect failure\)"
 _SUBMIT_INTERRUPTED = r"timed out|zero bytes|connection reset|\b(send|receive|shutdown) failure"
 _SUBMIT_OUTCOMES = {"HPC_SUBMISSION_WAITING": "waiting", "HPC_SUBMISSION_REJECTED": "rejected"}
+_SSH_CONNECT_ERROR = re.compile(r"ssh: (?:connect to host .+ port [0-9]+|Could not resolve hostname .+): .+")
 
 
 def _observation_command(created_at, job_names):
@@ -323,14 +324,7 @@ class SlurmAdapter:
                    if backend.get("managed_storage") else "")
         body = script(self.settings, campaign, task, placement)
         part = path + ".tmp"
-        upload = f"cat > {part} && test $(wc -c < {part}) -eq {len(body.encode())} && mv -f {part} {path}"
-        try:
-            result = self.command("umask 077; " + prepare + upload, input=body)
-            failure = result.stderr[-1500:] if result.returncode else None
-        except (OSError, subprocess.SubprocessError) as exc:
-            failure = str(exc)
-        if failure is not None:
-            return {"outcome": "waiting", "error": "job script staging failed: " + failure}
+        write = f'{prepare}cat > {part} && test "$(wc -c < {part})" -eq {len(body.encode())} && mv -f -- {part} {path}'
         receipt, lock, pending = (shlex.quote(base + "/receipts/" + task["job_name"] + suffix) for suffix in ("", ".lock", ".tmp"))
         sbatch = "sbatch --parsable --export=NIL " if backend.get("managed_storage") else "sbatch --parsable "
         marker = start_marker(base, task["job_name"])
@@ -339,6 +333,7 @@ class SlurmAdapter:
             f"exec 9>{lock}; flock 9 || exit 1",
             f"if test -s {receipt}; then cat {receipt}; exit 0; fi",
             f"test ! -L {marker} || exit 1",
+            f"{write} || {{ rm -f -- {part}; echo HPC_JOB_SCRIPT_NOT_SUBMITTED; exit 0; }}",
             f'HPC_ERROR=$(exec {sbatch}{path} </dev/null 2>&1 >{pending})',
             'HPC_RC=$?',
             """if [[ -n "$HPC_ERROR" ]]; then printf '%s\\n' "$HPC_ERROR" >&2; fi""",
@@ -360,11 +355,23 @@ class SlurmAdapter:
             "fi",
             f"mv -- {pending} {receipt} && cat {receipt}",
         ])
-        result = self.command("bash -c " + shlex.quote(code))
+        try:
+            result = self.command("bash -c " + shlex.quote(code), input=body)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"outcome": "uncertain", "error": str(exc)}
         output = result.stdout.strip()
         match = re.fullmatch(r"(\d+)(?:;[A-Za-z0-9_.-]+)?", output)
         if result.returncode == 0 and match:
             return {"outcome": "accepted", "job_id": match[1]}
+        # OpenSSH can retry after losing the reply that opens a multiplexed session.
+        if re.search(r"(?m)^mux_client_request_session: ", result.stderr):
+            return {"outcome": "uncertain", "error": result.stderr[-1500:]}
+        if result.returncode == 0 and output == "HPC_JOB_SCRIPT_NOT_SUBMITTED":
+            error = result.stderr[-1500:].strip()
+            return {"outcome": "waiting", "error": "job script staging failed" + (": " + error if error else "")}
+        if (result.returncode == 255 and not result.stdout
+                and _SSH_CONNECT_ERROR.fullmatch(result.stderr.rstrip("\r\n"))):
+            return {"outcome": "waiting", "error": result.stderr[-1500:]}
         outcome = _SUBMIT_OUTCOMES.get(output, "uncertain") if result.returncode == 0 else "uncertain"
         return {"outcome": outcome, "error": result.stderr[-1500:] or "submission receipt missing"}
 

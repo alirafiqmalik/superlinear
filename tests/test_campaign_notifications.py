@@ -68,10 +68,10 @@ def test_scheduler_receives_mail_headers_for_cpu_and_gpu(campaign, monkeypatch, 
     adapter = campaign_slurm.SlurmAdapter(settings, transport=recorder)
     receipt = adapter.submit(campaign, task, {"selected_partitions": ["cpu"], "qos": "normal"})
     assert receipt["job_id"] == "123"
-    uploaded = recorder.calls[0][1]
+    (command, uploaded), = recorder.calls
     assert "#SBATCH --mail-user=operator@example.edu\n" in uploaded
     assert "#SBATCH --mail-type=END,FAIL,TIME_LIMIT,REQUEUE\n" in uploaded
-    assert "sbatch --parsable" in recorder.calls[1][0]
+    assert "sbatch --parsable" in command
 
 
 def test_mail_is_opt_in_for_other_controller_deployments(campaign):

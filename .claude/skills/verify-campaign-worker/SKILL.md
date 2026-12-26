@@ -45,7 +45,7 @@ The model covers these code paths. If your diff changes one of them, or changes 
 | `AdmitBegin`, `AdmitCancelWaiting` | `campaigns.tick` admission: `store.worker_read(campaign_id)`, `running`, `lifecycle.admission`; the skip of a finished campaign is the reconcile loop's check of `store.roll_up(campaign_id) or campaign["state"]`, which leaves it out of `reconciled` |
 | `Admissible`, `EffectiveQos`, `SameQos`, `AccountCount` | the capacity checks in `campaigns.tick` admission: `max_concurrent`, `max_active_tasks`, `max_active_gpus`, `exceeds` with `active[placement["qos"]]` for QOS job and TRES limits, `exceeds` with `overall` for account job and TRES limits; `planner.qos_for` |
 | `Intent` | `campaigns._intent`, `store.record_intent` |
-| `Submit` | `SlurmAdapter.submit` in `controller/campaign_slurm.py`, `lifecycle.uncertain_receipt`. The reply `"waiting"` is a failure that proves that no job exists |
+| `SendScript`, `Submit` | `SlurmAdapter.submit` writes the script from stdin and runs `sbatch` under one receipt lock and one SSH call. An explicit script-write failure gives `"waiting"`. A lost connection can leave a complete script and a remote shell that still runs. |
 | `RecordSubmission`, `RecordSubmissionFails` | `lifecycle.submitted`, `store.record_submission` (a waiting step takes the attempt number back, and `store.record_intent` replaces the refused attempt row), `active[placement["qos"]].update(requested)`, and `active = _active_totals()` after an admission exception in `campaigns.tick` |
 | `AdmitEnd`, `PassEnd` | `store.roll_up` after a campaign's admission; the end of `tick` |
 | `CancelBegin`, `CancelEnd` | `campaigns.cancel`: `lifecycle.cancel_campaign`, `store.record_cancel_request`, `adapter.cancel` for the tasks in `lifecycle.IN_SLURM` (a failure is recorded, not raised), `lifecycle.cancel_request`. A finished work pool takes the same path: `store.roll_up` sets the campaign to `cancelling` when `lifecycle.pool_finished` holds |
@@ -54,7 +54,7 @@ The model covers these code paths. If your diff changes one of them, or changes 
 | `Crash` | the controller process ends; `campaigns.db` and Slurm stay |
 | `QosRule`, `AccountRule` (`MCCampaignWorker.cfg`) | `"own-default"` and `"all-active"`: which tasks admission counts against a QOS job limit and against the account job limits |
 
-One model step is one journal transaction or one Slurm call in the code. If your change splits a transaction in two, or moves a Slurm call before a journal write, the model must split or move the step too.
+One model step is one journal transaction, one Slurm call, or a failure boundary within a remote command. If your change splits a transaction in two, or moves a Slurm call before a journal write, the model must split or move the step too.
 
 The models, the walks, and the code agree at version 0.37.0, and both checks end as expected. To see whether covered code changed since then, find the commit that set this version in `.claude-plugin/plugin.json`:
 

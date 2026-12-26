@@ -48,7 +48,7 @@ VARIABLES
     jobs,        \* Slurm jobs: [task, attempt, status: "live" | "ended" | "infra"], until their task is resolved
     inflight,    \* <<task, attempt>> of sbatch calls whose reply was lost and that can still create a job
     lock,        \* campaigns.lock(): "free" | "worker" | "cancel"
-    pc,          \* Worker: "idle" | "reconcile" | "admit" | "intent" | "submitted"
+    pc,          \* Worker: "idle" | "reconcile" | "admit" | "intent" | "script_ready" | "submitted"
     todo,        \* campaigns left in this pass step, in order
     reconciled,  \* campaigns whose reconcile succeeded in this pass, in order
     cur,         \* campaign under reconcile or admission, or None
@@ -314,15 +314,22 @@ Intent(t) ==
 
 NewJob(t) == [task |-> t, attempt |-> task[t].attempt, status |-> "live"]
 
-(* SlurmAdapter.submit: upload the script, then run sbatch under the      *)
-(* receipt flock. A raised call or a missing receipt                    *)
-(* gives uncertain_receipt, and the remote sbatch can still create the    *)
-(* job later.  A refusal is final only after the start fence is set.     *)
-(* A full submit                                                         *)
-(* limit, or a job script that did not arrive, proves that no job exists  *)
-(* and that a later try can succeed ("waiting").                          *)
-Submit ==
+(* The same remote shell holds the receipt lock across SendScript and  *)
+(* Submit. An explicit script-write failure or a failed SSH connect    *)
+(* proves sbatch did not run. Other lost replies leave it uncertain.   *)
+SendScript ==
     /\ pc = "intent"
+    /\ \/ /\ pc' = "script_ready" /\ UNCHANGED <<inflight, reply>>
+       \/ /\ pc' = "submitted" /\ reply' = "waiting" /\ UNCHANGED inflight
+       \/ /\ pc' = "submitted" /\ reply' = "lost"
+          /\ inflight' \in {inflight, inflight \cup {<<cand, task[cand].attempt>>}}
+    /\ UNCHANGED <<task, campaign, jobs, lock, todo, reconciled, cur, snap, cand, counted, running, cancelOf, looks, staging>>
+
+(* SlurmAdapter.submit: sbatch can still create the job after a lost    *)
+(* reply. A refusal is final after the withdrawal marker is set.      *)
+(* proves that no job exists and a later try can succeed ("waiting").  *)
+Submit ==
+    /\ pc = "script_ready"
     /\ \/ /\ jobs' = jobs \cup {NewJob(cand)} /\ reply' = "accepted" /\ UNCHANGED inflight
        \/ /\ jobs' = jobs \cup {NewJob(cand)} /\ reply' = "lost" /\ UNCHANGED inflight
        \/ /\ inflight' = inflight \cup {<<cand, task[cand].attempt>>} /\ reply' = "lost" /\ UNCHANGED jobs
@@ -425,7 +432,8 @@ Crash ==
     /\ cancelOf' = None
     /\ looks' = [t \in Tasks |-> NoLook]
     /\ stagers' = {}
-    /\ UNCHANGED <<task, campaign, jobs, inflight, staged, claims, writers>>
+    /\ inflight' \in IF pc = "script_ready" THEN {inflight, inflight \cup {<<cand, task[cand].attempt>>}} ELSE {inflight}
+    /\ UNCHANGED <<task, campaign, jobs, staged, claims, writers>>
 
 -----------------------------------------------------------------------------
 (* A Stager (controller/staging.py).  It never takes campaigns.lock(): each *)
@@ -498,6 +506,7 @@ Next ==
     \/ AdmitBegin
     \/ \E t \in Tasks : AdmitCancelWaiting(t)
     \/ \E t \in Tasks : Intent(t)
+    \/ SendScript
     \/ Submit
     \/ RecordSubmission
     \/ RecordSubmissionFails
@@ -522,7 +531,7 @@ Spec == Init /\ [][Next \/ Finished]_vars
 TypeOK ==
     /\ \A t \in Tasks : task[t].state \in TaskStates /\ task[t].attempt \in 0..MaxAttempts
     /\ \A c \in Campaigns : campaign[c] \in {"open", "cancelling", "done"}
-    /\ pc \in {"idle", "looked", "reconcile", "admit", "intent", "submitted"}
+    /\ pc \in {"idle", "looked", "reconcile", "admit", "intent", "script_ready", "submitted"}
     /\ lock \in {"free", "worker", "cancel"}
 
 (* Every Slurm job, and every sbatch that can still create one, belongs   *)

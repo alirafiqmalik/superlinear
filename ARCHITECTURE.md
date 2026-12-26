@@ -35,7 +35,7 @@ sequenceDiagram
 	S->>J: Record staged
 	S->>W: Wake for admission
 	W->>J: Record submission intent and unique job name
-	W->>U: sbatch
+	W->>U: Send script on stdin and run sbatch
 	U-->>W: Submission receipt
 	W->>J: Record receipt
 	U->>U: Attest hardware and run command
@@ -98,7 +98,7 @@ Bundle publication, import, retirement, and the orphan sweep of all lanes hold `
 
 Before taking the lock, the Worker groups active jobs by SSH host and identity and queries up to 200 names per batch. It discards an answer if the task identity changed after the query.
 Under the lock, it reconciles all unfinished campaigns before it admits new tasks, oldest campaign first.
-Holding the lock through submission prevents cancellation between the eligibility check and `sbatch`.
+Holding the lock through submission prevents cancellation between the eligibility check and `sbatch`. One remote command writes the script from standard input and calls `sbatch` under the receipt lock.
 
 The Worker counts the tasks, nodes, CPUs, and GPUs of the task slots by QOS and across the account. Each task uses its own QOS or its campaign's frozen default.
 A task holds its slot from the submission intent until Slurm reports that its job ended. Result transfer holds no slot.

@@ -8,7 +8,7 @@ The Worker did every step of every campaign in one pass, under one lock. An uplo
 
 ## Decision
 
-**Stagers.** `controller/staging.py` uploads sources and assets in its own threads. `max_concurrent_stagings` (default 3, at most 8) sets how many run at once. The Worker pass never uploads; it submits only campaigns that are staged. A Stager uploads a campaign before there is capacity for its tasks, so the tasks can start as soon as there is.
+**Stagers.** `controller/staging.py` uploads sources and assets in its own threads. `max_concurrent_stagings` (default 3, at most 8) sets how many run at once. The Worker submits only staged campaigns. Its submission command receives the job script on standard input. See [ADR 0030](0030-send-job-script-with-submission.md). A Stager uploads a campaign before there is capacity for its tasks, so the tasks can start as soon as there is.
 
 **The staging claim is the only shared state.** It is a journal row, written in the transaction that checks that the campaign is open. While it exists, the campaign's storage stays counted, its snapshot stays pinned, and its scratch root is not released, whatever the campaign state. `record_staged` ends the claim and marks the campaign staged in one transaction, and only when no cancel came first. After a failure or a crash the claim ends only when the local process groups ended and each remote lock file of the upload is free. Until then the claim is abandoned: it has no slot, and any Stager can end it. Each remote command that uploads data takes its lock before any slow check, so the lock file shows it.
 
