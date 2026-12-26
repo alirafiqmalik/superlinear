@@ -12,7 +12,7 @@ import time
 
 from lib import telemetry_archive
 from lib.gpu_types import canonical_gpu_type
-from controller import catalog
+from controller import allocation, catalog
 from controller.campaign_contract import CampaignError, expand_nodes, inventory, validate
 
 
@@ -221,6 +221,18 @@ def fit_to_cluster(specification, settings):
         task["resources"]["gpu_options"] = [model for model in models if model["expected_gpu_memory_mb"] >= needed]
 
 
+def _cost(tasks, settings, observed):
+    """What the campaign can use of the allocation: one attempt of each task, in its most expensive partition, for the
+    whole time limit. Empty for a cluster without a limit."""
+    highest = 0
+    for task in tasks:
+        for partition in task["placement"]["partitions"]:
+            partition["maximum_charge_hours"] = allocation.charge_hours(task["resources"], partition["partition"], observed, settings)
+        highest += max((p["maximum_charge_hours"] or 0 for p in task["placement"]["partitions"] if p["eligible"]), default=0)
+    limits = [row for row in allocation.report(observed, settings) if row.get("resource") == "billing"]
+    return {"allocation": {"maximum_charge_hours": round(highest, 4), "remaining_hours": min(row["remaining_hours"] for row in limits)}} if limits else {}
+
+
 def plan(raw, settings):
     specification = validate(raw)
     fit_to_cluster(specification, settings)
@@ -230,6 +242,6 @@ def plan(raw, settings):
     tasks = [{"task_id": task["task_id"], "model_class": task.get("model_class"), "resources": task["resources"],
               "placement": select(task["resources"], settings, observed, partition_nodes=partition_nodes, profiles=profiles)}
              for task in specification["tasks"]]
-    return {"schema_version": 1, "campaign_id": specification["campaign_id"], "cluster": settings["ssh_host"], "bundle": bundle, "tasks": tasks,
+    return {"schema_version": 1, **_cost(tasks, settings, observed), "campaign_id": specification["campaign_id"], "cluster": settings["ssh_host"], "bundle": bundle, "tasks": tasks,
             "ready": all(t["placement"]["selected_partitions"] and not t["placement"]["warnings"] for t in tasks),
             "max_concurrent": specification["max_concurrent"], "max_attempts": specification["max_attempts"]}

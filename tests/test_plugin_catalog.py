@@ -6,11 +6,11 @@ SKILLS = REPO_ROOT / "skills"
 
 def test_shipped_skill_dirs():
     dirs = sorted(p.name for p in SKILLS.iterdir() if p.is_dir())
-    assert dirs == ["connect", "dispatch", "doctor", "get-feedback"]
+    assert dirs == ["allocations", "connect", "dispatch", "doctor", "get-feedback"]
 
 
 def test_each_skill_has_skill_md():
-    for name in ("connect", "dispatch", "doctor", "get-feedback"):
+    for name in ("allocations", "connect", "dispatch", "doctor", "get-feedback"):
         assert (SKILLS / name / "SKILL.md").is_file()
 
 

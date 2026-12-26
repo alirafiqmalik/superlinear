@@ -50,11 +50,11 @@ EXPECTED = {
          "gpus": {}, "state": "ALLOCATED+DRAIN", "alloc_tres": "cpu=128", "free_memory_mb": 900000},
     ],
     "partitions": {
-        "gpu": {"state": "UP", "max_walltime_seconds": 172800, "priority_tier": 4, "preempt_mode": "OFF", "allow_accounts": ["pi_test", "pi_other"],
+        "gpu": {"state": "UP", "max_walltime_seconds": 172800, "priority_tier": 4, "preempt_mode": "OFF", "billing_weights": None, "allow_accounts": ["pi_test", "pi_other"],
                 "deny_accounts": [], "allow_groups": ["ALL"], "allow_qos": ["ALL"], "deny_qos": ["short"]},
-        "gpu-preempt": {"state": "UP", "max_walltime_seconds": None, "priority_tier": 0, "preempt_mode": "REQUEUE", "allow_accounts": ["ALL"],
+        "gpu-preempt": {"state": "UP", "max_walltime_seconds": None, "priority_tier": 0, "preempt_mode": "REQUEUE", "billing_weights": None, "allow_accounts": ["ALL"],
                         "deny_accounts": ["pi_banned"], "allow_groups": ["ALL"], "allow_qos": ["ALL"], "deny_qos": []},
-        "cpu": {"state": "DOWN", "max_walltime_seconds": 1209600, "priority_tier": 1, "preempt_mode": "OFF", "allow_accounts": ["ALL"],
+        "cpu": {"state": "DOWN", "max_walltime_seconds": 1209600, "priority_tier": 1, "preempt_mode": "OFF", "billing_weights": None, "allow_accounts": ["ALL"],
                 "deny_accounts": [], "allow_groups": ["research", "admins"], "allow_qos": ["normal", "long"], "deny_qos": []},
     },
     "qos": {
@@ -71,8 +71,9 @@ EXPECTED = {
                 "max_walltime_seconds": 604800, "grp_jobs": 500, "grp_submit_jobs": 1000},
     "source": "bounded SSH Slurm commands",
     "fairshare": {"factor": 0.512345, "effective_usage": 0.0123},
+    "allocation": None,
 }
-SURVEY_COMMAND = "export PAGER=NONE TZ=UTC LC_ALL=C; set -e; export PATH=/modules/user-resources/bin:$PATH; printf 'NODES\\n'; timeout 25 scontrol show node -o; printf 'PARTITIONS\\n'; timeout 20 scontrol show partition -o; printf 'QOS\\n'; timeout 20 sacctmgr -n -P show qos format=Name,MaxWall,MaxJobsPerUser,MaxSubmitJobsPerUser,MaxTRESPerUser; printf 'ASSOCIATIONS\\n'; timeout 20 sacctmgr -n -P show assoc where user=$(whoami) format=Account,QOS,MaxJobs,MaxSubmitJobs,GrpTRES,MaxWallDurationPerJob; printf 'ACCOUNT_LIMITS\\n'; timeout 20 sacctmgr -n -P show assoc where account=pi_test format=Account,User,GrpTRES,GrpJobs,GrpSubmitJobs; printf 'GROUPS\\n'; id -Gn; printf 'FAIRSHARE\\n'; timeout 15 sshare -U -n -P -o Account,User,FairShare,EffectvUsage"
+SURVEY_COMMAND = "export PAGER=NONE TZ=UTC LC_ALL=C; set -e; export PATH=/modules/user-resources/bin:$PATH; printf 'NODES\\n'; timeout 25 scontrol show node -o; printf 'PARTITIONS\\n'; timeout 20 scontrol show partition -o; printf 'QOS\\n'; timeout 20 sacctmgr -n -P show qos format=Name,MaxWall,MaxJobsPerUser,MaxSubmitJobsPerUser,MaxTRESPerUser; printf 'ASSOCIATIONS\\n'; timeout 20 sacctmgr -n -P show assoc where user=$(whoami) format=Account,QOS,MaxJobs,MaxSubmitJobs,GrpTRES,MaxWallDurationPerJob; printf 'ACCOUNT_LIMITS\\n'; timeout 20 sacctmgr -n -P show assoc where account=pi_test format=Account,User,GrpTRES,GrpJobs,GrpSubmitJobs; printf 'GROUPS\\n'; id -Gn; printf 'FAIRSHARE\\n'; timeout 15 sshare -U -n -P -o Account,User,FairShare,EffectvUsage; printf 'ALLOCATION\\n'; (timeout 15 scontrol show assoc_mgr accounts=pi_test flags=assoc; timeout 15 scontrol show assoc_mgr qos=normal flags=qos; timeout 15 scontrol show config | grep '^PriorityFlags') 2>/dev/null || true"
 T0 = datetime(2026, 11, 12, tzinfo=timezone.utc).timestamp()
 
 
@@ -152,9 +153,9 @@ def test_stored_file_is_read_without_rewrite(tmp_data_dir):
 
 def test_refresh_runs_the_unchanged_survey_and_stores_atomically(tmp_data_dir):
     rec = Recorder(SURVEY)
-    adapter = SlurmAdapter({"ssh_host": "alias-x", "account": "pi_test"}, transport=rec)
+    adapter = SlurmAdapter({"ssh_host": "alias-x", "account": "pi_test", "qos": "normal"}, transport=rec)
     value = catalog.refresh(adapter)
-    assert hashlib.sha256(SURVEY_COMMAND.encode()).hexdigest() == "e714a20759a1d5a07262aaddf8395936dc0ec89f398b336da1b5e45cd90ccbae"
+    assert hashlib.sha256(SURVEY_COMMAND.encode()).hexdigest() == "3d6e6f75c0e7ab370f1661eaba1bd98be5f3dfd7120a7b7fb428046077136443"
     assert rec.calls == [(SURVEY_COMMAND, 150, None)]
     assert {k: v for k, v in value.items() if k != "observed_at"} == EXPECTED
     assert catalog.path().read_text() == json.dumps(value, indent=2, sort_keys=True) + "\n"
@@ -167,7 +168,7 @@ def test_failed_survey_keeps_the_stored_catalog(tmp_data_dir):
     value = {**EXPECTED, "observed_at": "2026-11-12T00:00:00+00:00"}
     campaigns.paths.write_json(tmp_data_dir / "controller/backend-catalog.json", value)
     before = catalog.path().read_bytes()
-    adapter = SlurmAdapter({"ssh_host": "alias-x", "account": "pi_test"}, transport=Recorder("", returncode=1))
+    adapter = SlurmAdapter({"ssh_host": "alias-x", "account": "pi_test", "qos": "normal"}, transport=Recorder("", returncode=1))
     with pytest.raises(RuntimeError, match="backend probe failed"):
         catalog.refresh(adapter)
     assert catalog.path().read_bytes() == before

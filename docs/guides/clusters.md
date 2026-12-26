@@ -16,7 +16,7 @@ Send the first settings with `cluster` in the query. They must contain `account`
 ```sh
 curl --fail-with-body -X PATCH 'http://127.0.0.1:8300/api/v1/backend?cluster=delta' --data @- <<'JSON'
 {
-	"account": "example-delta-gpu", "qos": "example-delta-gpu", "manual_login": true,
+	"account": "example-delta-gpu", "qos": "example-delta-gpu", "manual_login": true, "billing_units_per_hour": 1000,
 	"remote_root": "/work/example/delta-controller-workspace",
 	"allowed_partitions": ["gpuA40x4", "gpuA100x4"], "cpu_partitions": [],
 	"gpu_models": [
@@ -34,6 +34,7 @@ The same request changes the settings later. The [settings reference](../backend
 |---|---|
 | Slurm accepts only a QOS with the name of the account | Set `qos` to that name. |
 | The nodes have no feature that names the GPU model | Set `feature` to `null` in each GPU model. |
+| The account has a number of hours | Set `billing_units_per_hour`, so that the [remaining hours](../backend-campaigns.md#remaining-hours) agree with the tool of the site. For NCSA Delta it is 1000. |
 | The account cannot run jobs without a GPU | Set `cpu_partitions` to `[]`. The plan then refuses such a task. |
 | A partition holds more than one GPU model | Put each model of the partition in `gpu_models`, or leave the partition out. |
 

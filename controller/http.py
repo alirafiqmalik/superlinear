@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import parse_qs
 
-from controller import events, telemetry, campaigns, campaign_lifecycle, campaign_store, catalog, cluster_access, clusters, mcp_tools, staging, storage_index, unity_usage_email, usage
+from controller import allocation, events, telemetry, campaigns, campaign_lifecycle, campaign_store, catalog, cluster_access, clusters, mcp_tools, staging, storage_index, unity_usage_email, usage
 from controller.campaign_contract import CampaignError, safe_id
 
 DEFAULT_HOST = "127.0.0.1"
@@ -127,6 +128,21 @@ def _logins():
     return found
 
 
+def _allocations(refresh, everything):
+    """The limits of every cluster. A cluster without a limit is in the answer only on request."""
+    rows = []
+    for name in clusters.names():
+        with clusters.lane(clusters.find(name)):
+            found = allocation.report(catalog.load(), campaigns.settings())
+            if refresh and (everything or found[0]["remaining_hours"] != allocation.NO_LIMIT):
+                try:
+                    found = allocation.report(campaigns.probe(), campaigns.settings())
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    found = [{**row, "note": f"not refreshed: {str(error)[-300:]}"} for row in found]
+            rows += found
+    return [row for row in rows if everything or row["remaining_hours"] != allocation.NO_LIMIT]
+
+
 def _backend_route(method: str, path: str, req: Request) -> Response:
     """The settings and the catalog of the cluster in the `cluster` query, or of the default cluster."""
     from controller import scratch_lease
@@ -151,6 +167,8 @@ def _route(method: str, path: str, req: Request) -> Response:
         return _backend_route(method, path, req)
     if _q(req, "cluster") is not None:
         raise CampaignError("only the backend routes accept cluster; a campaign names its cluster in the declaration")
+    if path == "/api/v1/allocations" and method == "GET":
+        return _json(200, {"allocations": _allocations(_q(req, "refresh") == "true", _q(req, "all") == "true")})
     if path == "/api/v1/storage/policy" and method == "GET":
         from controller import storage_policy
         return _json(200, storage_policy.read(campaigns.settings()))

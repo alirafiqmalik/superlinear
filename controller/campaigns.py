@@ -27,7 +27,7 @@ from controller import cluster_access, clusters, managed_assets, managed_storage
 from controller.campaign_slurm import SlurmAdapter
 from controller.cluster_access import clean_ssh_host, clean_ssh_identity
 
-DEFAULTS = {"ssh_host": "unity", "ssh_identity": "", "manual_login": False, "account": "", "remote_root": "", "storage_locations": [], "gpu_models": [], "allowed_partitions": ["gpu", "gpu-preempt"],
+DEFAULTS = {"ssh_host": "unity", "ssh_identity": "", "manual_login": False, "account": "", "remote_root": "", "storage_locations": [], "gpu_models": [], "billing_units_per_hour": 1, "allowed_partitions": ["gpu", "gpu-preempt"],
             "managed_storage": {}, "automatic_scratch": False, "scratch_idle_seconds": 0, "asset_idle_seconds": 0, "automatic_reclaim": False,
             "cpu_partitions": ["cpu", "cpu-preempt"], "qos": "normal", "mail_user": "", "poll_seconds": 30, "catalog_max_age_seconds": 3600,
             "max_active_tasks": 32, "max_active_gpus": 32, "max_new_tasks_per_pass": 4, "max_concurrent_stagings": 3, "admission_budget_seconds": 10, "allow_preemptible": True, "sample_gpu_metrics": True, "gpu_idle_limit_seconds": gpu_idle.DEFAULT_LIMIT_SECONDS, "retry_backoff_seconds": 60, "max_fetch_attempts": 5, "storage_index": {}}
@@ -162,7 +162,7 @@ def _configure(changes):
             raise contract.CampaignError(f"{key} must contain partition names")
     if cluster:
         _check_new_cluster(cluster, value)
-    for key, minimum, maximum in (("poll_seconds", 15, 3600), ("catalog_max_age_seconds", 60, 86400), ("max_active_tasks", 1, 128), ("max_active_gpus", 1, 128), ("max_new_tasks_per_pass", 1, 128), ("max_concurrent_stagings", 1, MAX_STAGERS), ("admission_budget_seconds", 1, 300), ("retry_backoff_seconds", 1, 86400), ("max_fetch_attempts", 1, 100), ("gpu_idle_limit_seconds", 0, 86400)):
+    for key, minimum, maximum in (("poll_seconds", 15, 3600), ("catalog_max_age_seconds", 60, 86400), ("max_active_tasks", 1, 128), ("max_active_gpus", 1, 128), ("max_new_tasks_per_pass", 1, 128), ("max_concurrent_stagings", 1, MAX_STAGERS), ("admission_budget_seconds", 1, 300), ("retry_backoff_seconds", 1, 86400), ("max_fetch_attempts", 1, 100), ("gpu_idle_limit_seconds", 0, 86400), ("billing_units_per_hour", 1, 10**6)):
         contract._positive(value[key], key, maximum, minimum)
     for key in ("allow_preemptible", "sample_gpu_metrics", "automatic_scratch", "automatic_reclaim", "manual_login"):
         if not isinstance(value[key], bool):
@@ -286,7 +286,7 @@ def _accept(specification, bundle, request_hash):
             planner.fit_to_cluster(specification, live)
             backend = live.copy()
             automatic = backend.pop("automatic_scratch")
-            for key in ("scratch_idle_seconds", "asset_idle_seconds", "automatic_reclaim", "manual_login", "gpu_models"):
+            for key in ("scratch_idle_seconds", "asset_idle_seconds", "automatic_reclaim", "manual_login", "gpu_models", "billing_units_per_hour"):
                 backend.pop(key)
             locations = storage_placement.parse_locations(backend.pop("storage_locations"))
             managed = managed_storage.parse(backend.pop("managed_storage"))

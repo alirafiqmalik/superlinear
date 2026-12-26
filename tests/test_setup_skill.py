@@ -12,7 +12,7 @@ def test_skills_reference_registered_tools_and_existing_docs():
     registered = {tool["name"] for tool in mcp_tools.TOOLS}
     for path in (ROOT / "skills").glob("*/SKILL.md"):
         text = path.read_text()
-        tools = set(re.findall(r"mcp__unity-hpc__(unity_\w+)", text))
+        tools = set(re.findall(r"mcp__unity-hpc__(\w+)", text))
         assert tools, f"{path.name} must reference the plugin's tools"
         assert tools <= registered, f"{path}: unknown tools {tools - registered}"
         for target in re.findall(r"\]\((\.\.?/[^)]+)\)", text):

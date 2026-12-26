@@ -14,7 +14,7 @@ import re
 from datetime import datetime, timezone
 
 from lib import paths
-from controller import clusters
+from controller import allocation, clusters
 
 REFRESH_SECONDS = 900
 
@@ -40,9 +40,11 @@ def _count(text):
     return int(text) if text.isdigit() else None
 
 
-def parse(text, account):
+def parse(text, account, qos=""):
     """Turn the survey output into a Catalog."""
-    value = {"observed_at": datetime.now(timezone.utc).isoformat(), "nodes": [], "partitions": {}, "qos": {}, "associations": {}, "groups": [], "account": {"name": account}, "source": "bounded SSH Slurm commands"}
+    text, _, limits = text.partition("\nALLOCATION\n")
+    value = {"observed_at": datetime.now(timezone.utc).isoformat(), "nodes": [], "partitions": {}, "qos": {}, "associations": {}, "groups": [], "account": {"name": account}, "source": "bounded SSH Slurm commands",
+             "allocation": allocation.parse(limits.splitlines(), account, qos)}
     section = ""
     for line in text.splitlines():
         if line in ("NODES", "PARTITIONS", "QOS", "ASSOCIATIONS", "ACCOUNT_LIMITS", "GROUPS", "FAIRSHARE"):
@@ -54,7 +56,7 @@ def parse(text, account):
             gpus = {name: int(count) for name, count in re.findall(r"gpu:([^:,()]+):(\d+)", fields.get("Gres", ""))}
             value["nodes"].append({"name": fields["NodeName"], "cpus": int(fields.get("CPUTot", 0)), "memory_mb": int(fields.get("RealMemory", 0)), "features": fields.get("ActiveFeatures", "").split(","), "partitions": fields.get("Partitions", "").split(","), "gpus": gpus, "state": fields.get("State"), "alloc_tres": fields.get("AllocTRES"), "free_memory_mb": _count(fields.get("FreeMem", ""))})
         elif section == "PARTITIONS" and "PartitionName" in fields:
-            value["partitions"][fields["PartitionName"]] = {"state": fields.get("State"), "max_walltime_seconds": seconds(fields.get("MaxTime")), "priority_tier": int(fields.get("PriorityTier", 0)), "preempt_mode": fields.get("PreemptMode", "OFF"), **{key: fields.get(source, "").split(",") if fields.get(source) not in (None, "(null)", "") else [] for key, source in (("allow_accounts", "AllowAccounts"), ("deny_accounts", "DenyAccounts"), ("allow_groups", "AllowGroups"), ("allow_qos", "AllowQos"), ("deny_qos", "DenyQos"))}}
+            value["partitions"][fields["PartitionName"]] = {"state": fields.get("State"), "max_walltime_seconds": seconds(fields.get("MaxTime")), "priority_tier": int(fields.get("PriorityTier", 0)), "preempt_mode": fields.get("PreemptMode", "OFF"), "billing_weights": fields.get("TRESBillingWeights"), **{key: fields.get(source, "").split(",") if fields.get(source) not in (None, "(null)", "") else [] for key, source in (("allow_accounts", "AllowAccounts"), ("deny_accounts", "DenyAccounts"), ("allow_groups", "AllowGroups"), ("allow_qos", "AllowQos"), ("deny_qos", "DenyQos"))}}
         elif section == "QOS" and len(row) >= 5:
             value["qos"][row[0]] = {"max_walltime_seconds": seconds(row[1]), "max_jobs": _count(row[2]), "max_submit_jobs": _count(row[3]), "max_tres_per_user": row[4] or None}
         elif section == "ASSOCIATIONS" and len(row) >= 6:

@@ -78,7 +78,7 @@ Install the `unity-hpc` plugin in your client.
 | Codex | `codex plugin add unity-hpc@phd-agentic-tools` |
 
 The plugin includes [connect](skills/connect/SKILL.md), [dispatch](skills/dispatch/SKILL.md),
-[doctor](skills/doctor/SKILL.md), and [get-feedback](skills/get-feedback/SKILL.md).
+[doctor](skills/doctor/SKILL.md), [allocations](skills/allocations/SKILL.md), and [get-feedback](skills/get-feedback/SKILL.md).
 Without the plugin, register the same endpoint directly in your client.
 
 ```bash

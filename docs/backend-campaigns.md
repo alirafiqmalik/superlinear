@@ -158,6 +158,7 @@ An identifier starts with an ASCII letter or digit and can also contain dots, un
 | `asset_idle_seconds` | 0 | 0 to 2147483647. Zero disables asset promotion and retirement. | Live |
 | `automatic_reclaim` | `false` | Boolean. Remove eligible delivered results on Unity. | Live |
 | `gpu_models` | `[]` | GPU models for [`min_gpu_memory_mb`](#let-the-cluster-choose-the-gpu), in the form of `gpu_options`. Empty uses the shipped Unity list. | New |
+| `billing_units_per_hour` | 1 | 1 to 1000000. The Slurm billing units that the site counts as one hour of the allocation. | Live |
 | `allowed_partitions` | `["gpu","gpu-preempt"]` | Nonempty list of GPU partition identifiers | New |
 | `cpu_partitions` | `["cpu","cpu-preempt"]` | List of CPU partition identifiers. Empty refuses each task without a GPU. | New |
 | `qos` | `normal` | Slurm identifier or empty | New |
@@ -207,6 +208,14 @@ Save each `next_cursor` and resume with `after` on the same route with the same 
 Result events start after cursor 0. Download artifacts through receipt URLs in `files` and `controller_files`. Verify sizes and SHA-256 digests.
 The project checks scientific results. See [receipts and evidence](runner-contract.md#8-receipts-and-evidence).
 
+## Remaining hours
+
+Some sites give an account a number of hours. The controller reads the limit, the used hours, and the hours that running jobs reserve from Slurm with each catalog refresh.
+`GET /api/v1/allocations` and the `hpc_allocations` tool show them. A cluster without a limit has `remaining_hours` -1 and is not in the default reply. `null` means that Slurm did not report the limits.
+
+If Slurm limits `billing`, set `billing_units_per_hour` to the units of one hour at your site, and compare `remaining_hours` with the tool of the site.
+The plan then shows `maximum_charge_hours` for each partition and for the campaign: one attempt of each task that uses its whole time limit. The price includes CPUs and memory, because some sites charge the largest part of a request and others charge the sum.
+
 ## HTTP routes
 
 The backend routes accept `cluster=NAME` for a cluster other than the default one. Other routes refuse it. A campaign names its cluster in the declaration.
@@ -220,6 +229,7 @@ Keep the service on loopback. The CLI uses `--url`, then `UNITY_CONTROLLER`, the
 | GET | `/api/v1/events` | Recent controller activity, default `limit=50` |
 | GET, PATCH | `/api/v1/backend` | Read settings, catalog, and the names of the clusters, or edit settings |
 | POST | `/api/v1/backend/probe` | Refresh the catalog |
+| GET | `/api/v1/allocations` | [Remaining hours](#remaining-hours) of each cluster. `all=true` includes clusters without a limit. `refresh=true` asks Slurm now. |
 | POST | `/api/v1/campaigns/plan` | Check a declaration |
 | GET, POST | `/api/v1/campaigns` | List summaries by `state` or `task_state`, or accept a declaration |
 | GET | `/api/v1/campaigns/{id}` | Declaration, tasks, attempts, and receipts |

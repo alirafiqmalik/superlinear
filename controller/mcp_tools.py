@@ -60,6 +60,11 @@ TOOLS: list[dict[str, Any]] = [
      "inputSchema": {"type": "object", "properties": {
          "action": {"type": "string", "enum": ["status", "probe"]},
          "cluster": {"type": "string", "description": "A configured cluster. Default: the default cluster."}}}},
+    {"name": "hpc_allocations",
+     "description": "Read the hours that remain on each cluster with an allocation: total, used, reserved by running jobs, remaining, and the price of a GPU hour in each partition.",
+     "inputSchema": {"type": "object", "properties": {
+         "refresh": {"type": "boolean", "description": "Ask Slurm now instead of using the last reading (observed_at). Takes some seconds for each cluster."},
+         "all": {"type": "boolean", "description": "Include clusters without a limit, with remaining_hours -1."}}}},
     {"name": "unity_accounting",
      "description": "Read archived Slurm accounting rows: requested and allocated resources, nodes, timing, and step high-water marks. Allocation counts are not time-weighted utilization.",
      "inputSchema": {"type": "object", "properties": {
@@ -174,6 +179,8 @@ def call(name: str, args: dict) -> tuple[int, str]:
         if action == "status":
             return _route("GET", "/api/v1/backend", query)
         return 400, json.dumps({"ok": False, "error": "action must be status or probe", "status": 400})
+    if name == "hpc_allocations":
+        return _route("GET", "/api/v1/allocations", {key: "true" for key in ("refresh", "all") if args.get(key)})
     if name == "unity_accounting":
         keys = ("user", "account", "partition", "gpu_type", "since", "until", "limit", "offset")
         return _route("GET", "/api/v1/telemetry/accounting", {k: args[k] for k in keys if args.get(k) not in (None, "")})
