@@ -27,14 +27,15 @@ def fingerprint(resources):
     return {**{key: resources.get(key) for key in FINGERPRINT_KEYS}, **several}
 
 
-def lock_text(resources):
-    """The fingerprint as the journal stores it in hardware_locks.fingerprint."""
-    return json.dumps(fingerprint(resources), sort_keys=True)
+def lock_text(resources, cluster=None):
+    """The fingerprint as the journal stores it in hardware_locks.fingerprint. It names the cluster of the
+    class; a lock without one belongs to the default cluster."""
+    return json.dumps({**fingerprint(resources), **({"cluster": cluster} if cluster else {})}, sort_keys=True)
 
 
-def class_locks(tasks):
+def class_locks(tasks, cluster=None):
     """(model_class, lock text) for each GPU task, in declaration order."""
-    return [(task["model_class"], lock_text(task["resources"])) for task in tasks if task["resources"]["gpu_count"]]
+    return [(task["model_class"], lock_text(task["resources"], cluster)) for task in tasks if task["resources"]["gpu_count"]]
 
 
 def conflicting_class(locks, locked):

@@ -116,7 +116,8 @@ def _gpu_options(resources):
 
 def gpu_models(options, field):
     """The GPU models that one job accepts. Slurm gives the first free one, and the job attests which one it got.
-    `feature` is the node feature that selects the model, when the GPU type alone does not (two A100 sizes)."""
+    `feature` is the node feature that selects the model, when the GPU type alone does not (two A100 sizes).
+    It is null for each model of a cluster without such features. There the partition decides the model."""
     if not isinstance(options, list) or not 1 <= len(options) <= 32:
         raise CampaignError(f"{field} must list 1 to 32 GPU models")
     for option in options:
@@ -125,11 +126,14 @@ def gpu_models(options, field):
             raise CampaignError("each GPU option needs gpu_type, expected_gpu_name and expected_gpu_memory_mb")
         _device(option, "GPU options require")
         option.setdefault("feature", option["gpu_type"])
-        if not isinstance(option["feature"], str) or not TOKEN.fullmatch(option["feature"]):
-            raise CampaignError("a GPU option feature must be one node feature")
-    if len({option["feature"] for option in options}) != len(options):
-        raise CampaignError(f"{field} must not repeat a node feature")
-    return sorted(options, key=lambda option: option["feature"])
+        if option["feature"] is not None and (not isinstance(option["feature"], str) or not TOKEN.fullmatch(option["feature"])):
+            raise CampaignError("a GPU option feature must be one node feature, or null for each option")
+    features = {option["feature"] for option in options}
+    if None in features and len(features) > 1:
+        raise CampaignError(f"{field} must give a node feature for each GPU model or for none")
+    if len({option["feature"] or option["gpu_type"] for option in options}) != len(options):
+        raise CampaignError(f"{field} must not repeat a node feature or a GPU type without one")
+    return sorted(options, key=lambda option: option["feature"] or option["gpu_type"])
 
 
 def expand_nodes(expression):

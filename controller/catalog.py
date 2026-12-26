@@ -14,12 +14,13 @@ import re
 from datetime import datetime, timezone
 
 from lib import paths
+from controller import clusters
 
 REFRESH_SECONDS = 900
 
 
 def path():
-    return paths.controller_dir() / "backend-catalog.json"
+    return clusters.directory() / "backend-catalog.json"
 
 
 def seconds(value):

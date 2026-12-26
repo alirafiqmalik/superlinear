@@ -56,8 +56,10 @@ TOOLS: list[dict[str, Any]] = [
      "description": "Request cancellation of only the named controller campaign and its recorded jobs.",
      "inputSchema": {"type": "object", "properties": _IDENTITY, "required": ["campaign_id"]}},
     {"name": "unity_backend",
-     "description": "Read backend settings and a catalog summary (status), or refresh the Slurm catalog and return its timestamp and node and partition counts (probe).",
-     "inputSchema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["status", "probe"]}}}},
+     "description": "Read the settings and a catalog summary of one cluster and the names of all configured clusters (status), or refresh the Slurm catalog and return its timestamp and node and partition counts (probe).",
+     "inputSchema": {"type": "object", "properties": {
+         "action": {"type": "string", "enum": ["status", "probe"]},
+         "cluster": {"type": "string", "description": "A configured cluster. Default: the default cluster."}}}},
     {"name": "unity_accounting",
      "description": "Read archived Slurm accounting rows: requested and allocated resources, nodes, timing, and step high-water marks. Allocation counts are not time-weighted utilization.",
      "inputSchema": {"type": "object", "properties": {
@@ -135,6 +137,8 @@ def _doctor() -> tuple[int, str]:
     fixes = []
     if not (health.get("ssh") or {}).get("unlocked", True):
         fixes.append("Unlock the SSH key: run scripts/hpc-ssh-auth-setup.")
+    fixes += [f"Open the login to {cluster['name']}: run ssh {cluster['name']} in a terminal."
+              for cluster in health.get("clusters", []) if cluster["login"] == "closed"]
     if signal.get("warning"):
         fixes.append(signal["warning"] + " Call unity_storage with action status.")
     if fixes:
@@ -164,10 +168,11 @@ def call(name: str, args: dict) -> tuple[int, str]:
         return _route("POST", f"/api/v1/campaigns/{quote(str(args['campaign_id']), safe='')}/cancel", payload={})
     if name == "unity_backend":
         action = args.get("action", "status")
+        query = {"summary": "true", **({"cluster": args["cluster"]} if args.get("cluster") else {})}
         if action == "probe":
-            return _route("POST", "/api/v1/backend/probe", {"summary": "true"}, payload={})
+            return _route("POST", "/api/v1/backend/probe", query, payload={})
         if action == "status":
-            return _route("GET", "/api/v1/backend", {"summary": "true"})
+            return _route("GET", "/api/v1/backend", query)
         return 400, json.dumps({"ok": False, "error": "action must be status or probe", "status": 400})
     if name == "unity_accounting":
         keys = ("user", "account", "partition", "gpu_type", "since", "until", "limit", "offset")

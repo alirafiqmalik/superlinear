@@ -20,13 +20,13 @@ The harness uses the Worker harness's pinned TLC 1.7.4 and Java. The model explo
 
 | Model action | Code |
 | --- | --- |
-| `PubBegin`, `PubWrite`, and `PubSync` | `controller/campaigns.py:create` and `controller/storage_cli.py:import_campaign` hold `campaigns.lock`. `controller/bundle_storage.py:_publish` verifies, publishes and syncs each object before returning. |
+| `PubBegin`, `PubWrite`, and `PubSync` | `controller/campaigns.py:create` and `controller/storage_cli.py:import_campaign` hold `controller/bundle_storage.py:lock`, which all clusters share. `controller/bundle_storage.py:_publish` verifies, publishes and syncs each object before returning. |
 | `PubCommit` | `controller/campaign_store.py:accept` or `import_bundle` commits the SQLite bundle reference. |
-| `ReadBegin`, `ReadOne`, and `ReadEnd` | A Stager (`controller/staging.py:stage_next`) claims an open campaign with `controller/campaign_store.py:claim_staging` and runs `controller/campaign_slurm.py:SlurmAdapter.stage` and `controller/bundle_storage.py:staging_archive` without `campaigns.lock`. `record_staged` ends the claim. Transfer children read a private archive. |
+| `ReadBegin`, `ReadOne`, and `ReadEnd` | A Stager (`controller/staging.py:stage_next`) claims an open campaign with `controller/campaign_store.py:claim_staging` and runs `controller/campaign_slurm.py:SlurmAdapter.stage` and `controller/bundle_storage.py:staging_archive` without this lock. `record_staged` ends the claim. Transfer children read a private archive. |
 | `CleanBegin`, `CleanSelect`, and `CleanUnlink` | `controller/storage_cli.py:sweep_orphans` reads reachability and unlinks under the same lock. |
 | `RetireVerify` and `RetireUnlink` | `controller/storage_cli.py:retire_campaign` rechecks terminal state, no active staging claim, registered identity, replacement bytes, and the legacy files under the lock. |
 
-The model assumes SHA-256 identities, one local authority for the campaign lock, and storage that honors file and directory sync and SQLite commits. It does not model Slurm, artifact retention, filesystem corruption, or the transfer subprocess. The Worker model and the local CLI and HTTP tests exercise those separate interfaces.
+The model assumes SHA-256 identities, one local authority for the bundle lock, and storage that honors file and directory sync and SQLite commits. It does not model Slurm, artifact retention, filesystem corruption, or the transfer subprocess. The Worker model and the local CLI and HTTP tests exercise those separate interfaces.
 
 ## Read a failure
 
@@ -34,4 +34,4 @@ Use `/statechart` to read the TLC result in campaign terms. A stale cleanup scan
 
 To verify that the real-code check can fail, use a disposable checkout and remove the replacement verification call in `retire_campaign`. Run `python3 -m pytest -q tests/test_campaign_storage.py -k cleanup_preserves_archive`. The test must fail. Restore the call and confirm it passes.
 
-The model matches the code of version 0.33.0. Update this table and rerun both checks whenever a listed operation changes.
+The model matches the code of version 0.35.0. Update this table and rerun both checks whenever a listed operation changes.

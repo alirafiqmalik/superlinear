@@ -1,20 +1,20 @@
 ---
 name: verify-campaign-worker
-description: "Check a change to the campaign Worker pass, the Stagers, admission capacity, submission intent, reconciliation, or HTTP cancel against the TLA+ model in tests/formal/campaign_worker and the generated walks of the real code. Use when a change touches controller/campaigns.py tick, _look, _intent, _reconcile, cancel, or lock; controller/staging.py; the capacity checks in admission; campaign_lifecycle.py IN_SLURM, observed, submitted, withdrawn, salvaged, admission, or cancel_request; campaign_slurm.py submit, withdraw, refusal, or start_guard; or campaign_store.py record_intent, record_submission, tasks_in_states, roll_up, claim_staging, record_staged, or release_staging."
+description: "Check a change to the campaign Worker pass, the Stagers, admission capacity, submission intent, reconciliation, or HTTP cancel against the TLA+ model in tests/formal/campaign_worker and the generated walks of the real code. Use when a change touches controller/campaigns.py tick, _look, _intent, _reconcile, _accept, cancel, or lock; controller/clusters.py; bundle_storage.py lock; controller/staging.py; the capacity checks in admission; campaign_lifecycle.py IN_SLURM, observed, submitted, withdrawn, salvaged, admission, or cancel_request; campaign_slurm.py submit, withdraw, refusal, or start_guard; or campaign_store.py record_intent, record_submission, tasks_in_states, roll_up, claim_staging, record_staged, or release_staging."
 ---
 
 # Verify the campaign Worker
 
 ## The rule and the harm
 
-**Rule.** Slurm never holds campaign work that the journal does not count, a withdrawn attempt never does any work, and admission never counts past the controller ceilings, a campaign's `max_concurrent`, or the known QOS and account job limits. After a cancel request is recorded, that campaign records no new submission intent and is not marked staged. An upload that can still write on Unity always has a staging claim.
+**Rule.** Slurm never holds campaign work that the journal does not count, a withdrawn attempt never does any work, and admission never counts past the controller ceilings, a campaign's `max_concurrent`, or the known QOS and account job limits. After a cancel request is recorded, that campaign records no new submission intent and is not marked staged. An upload that can still write on Unity always has a staging claim. A cluster that does not answer delays no other cluster, a campaign name is accepted once, and a model class runs on one cluster.
 
 **Harm when it breaks.** A task runs twice and wastes allocation, a job runs that no campaign tracks or cancels, an upload fills storage that acceptance gave to another campaign, or the controller submits past a Slurm limit and `sbatch` refuses the task, which delays it.
 
 ## The two checks
 
-1. **TLA+ model** (`tests/formal/campaign_worker/CampaignWorker.tla`). TLC explores every order of the Worker pass, one upload, HTTP cancel, Slurm job ends, lost `sbatch` replies, journal write failures, and controller crashes for two campaigns and three tasks. It also runs broken variants of the model and the findings recorded below, and each of them must fail.
-2. **Generated walks** (`tests/formal/test_campaign_worker_walks.py`). Random walks drive the real `staging.stage_next`, `campaigns.tick`, and `campaigns.cancel` through a fake Slurm with the same faults, and check the same rules on the real journal after every step. The walks tie the model to the code. A pass or a cancel also runs in the middle of an upload, and a cancel in the middle of a Slurm query. They do not cover other concurrency.
+1. **TLA+ model** (`tests/formal/campaign_worker/CampaignWorker.tla`). TLC explores every order of the Worker pass, one upload, HTTP cancel, Slurm job ends, lost `sbatch` replies, journal write failures, and controller crashes for two campaigns and three tasks. It also runs broken variants of the model and the findings recorded below, and each of them must fail. This model is one lane. A second small model (`ClusterLanes.tla`) covers what the lanes of two clusters share: the journal and the bundle lock.
+2. **Generated walks** (`tests/formal/test_campaign_worker_walks.py`). Random walks drive the real `staging.stage_next`, `campaigns.tick`, and `campaigns.cancel` through a fake Slurm with the same faults, and check the same rules on the real journal after every step. The walks tie the model to the code. A pass or a cancel also runs in the middle of an upload, and a cancel in the middle of a Slurm query. Half of the walks run in the lane of a second cluster, and a campaign of the other lane must not change. They do not cover other concurrency.
 
 Run both:
 
@@ -48,16 +48,18 @@ The model covers these code paths. If your diff changes one of them, or changes 
 | `RecordSubmission`, `RecordSubmissionFails` | `lifecycle.submitted`, `store.record_submission` (a waiting step takes the attempt number back, and `store.record_intent` replaces the refused attempt row), `active[placement["qos"]].update(requested)`, and `active = _active_totals()` after an admission exception in `campaigns.tick` |
 | `AdmitEnd`, `PassEnd` | `store.roll_up` after a campaign's admission; the end of `tick` |
 | `CancelBegin`, `CancelEnd` | `campaigns.cancel`: `lifecycle.cancel_campaign`, `store.record_cancel_request`, `adapter.cancel` for the tasks in `lifecycle.IN_SLURM` (a failure is recorded, not raised), `lifecycle.cancel_request`. A finished work pool takes the same path: `store.roll_up` sets the campaign to `cancelling` when `lifecycle.pool_finished` holds |
+| `Start`, `Remote` (`ClusterLanes.tla`) | `campaigns.lock` of the lane, `campaigns._already_accepted`, then the remote commands of an acceptance, a Worker pass, or a cancel |
+| `Publish`, `Commit` (`ClusterLanes.tla`) | `campaigns._accept`: `bundle_storage.lock`, the second `campaigns._already_accepted`, `bundle_storage.publish`, `store.accept` |
 | `Crash` | the controller process ends; `campaigns.db` and Slurm stay |
 | `QosRule`, `AccountRule` (`MCCampaignWorker.cfg`) | `"own-default"` and `"all-active"`: which tasks admission counts against a QOS job limit and against the account job limits |
 
 One model step is one journal transaction or one Slurm call in the code. If your change splits a transaction in two, or moves a Slurm call before a journal write, the model must split or move the step too.
 
-The model, the walks, and the code agree at version 0.33.0, and both checks end as expected. To see whether covered code changed since then, find the commit that set this version in `.claude-plugin/plugin.json`:
+The models, the walks, and the code agree at version 0.35.0, and both checks end as expected. To see whether covered code changed since then, find the commit that set this version in `.claude-plugin/plugin.json`:
 
 ```sh
-since=$(git log --format=%H -S'"version": "0.33.0"' -- .claude-plugin/plugin.json | tail -1)
-git log --oneline "$since"..HEAD -- controller/campaigns.py controller/campaign_lifecycle.py controller/campaign_store.py controller/campaign_slurm.py controller/staging.py
+since=$(git log --format=%H -S'"version": "0.35.0"' -- .claude-plugin/plugin.json | tail -1)
+git log --oneline "$since"..HEAD -- controller/campaigns.py controller/campaign_lifecycle.py controller/campaign_store.py controller/campaign_slurm.py controller/staging.py controller/clusters.py controller/bundle_storage.py
 ```
 
 Change the version here only after you read the covered code, confirm that each row above still describes it, and both checks end as expected.
@@ -87,7 +89,7 @@ Never delete a broken variant to get a green run.
 - Two campaigns (oldest first, as `ORDER BY created_at,id`), three tasks, two attempts, two QOS names, one GPU per GPU task. The controller ceilings stay fixed during a run; lowering a ceiling can leave more task slots in use than the new ceiling, by design.
 - Slurm observation by job name is exact when it succeeds. A failed observation keeps the state of its task, and its campaign is not admitted in that pass. A lost `sbatch` reply can still create the job later.
 - Only the upload of `c1` is modeled; `c2` starts staged. Two uploads share no state but the storage totals. The queue order, slots, and backoff are left out: `tests/test_staging.py` checks them.
-- One pass runs at a time. The comparison of a Slurm answer with its task record matters only when a second controller process shares the journal, which the model leaves out.
+- One pass runs at a time in each lane. The comparison of a Slurm answer with its task record matters only when a second controller process shares the journal, which the model leaves out.
 - Campaign acceptance, catalog refresh, staging details, dependencies, budgets (`max_new_tasks_per_pass`, `admission_budget_seconds`), TRES ceilings, and result delivery details are left out. Placement failures act like the end of a campaign's admission.
 - The rule counts only this controller's tasks. Jobs that the same account runs outside the controller also use the Slurm limits, and the controller cannot see them.
 - `sbatch` can report a broken connection after Slurm created the job. The submission shell then asks `squeue` for the unique job name. When it finds no job, the attempt is `uncertain`, because the job can appear later. Any other refusal ends as `rejected`.

@@ -13,7 +13,7 @@ import tarfile
 from pathlib import Path
 
 from controller import bundle_storage, campaign_contract as contract, campaign_lifecycle as lifecycle
-from controller import campaign_store as store, campaigns
+from controller import campaign_store as store
 from lib import paths
 
 
@@ -45,7 +45,7 @@ def _identity(campaign):
 
 
 def import_campaign(identity, reserve_bytes):
-    with campaigns.lock():
+    with bundle_storage.lock():
         if store.bundle_reference(identity) is not None:
             return {"outcome": "already_registered"}
         campaign = store.read(identity, include_files=True)
@@ -61,7 +61,7 @@ def import_campaign(identity, reserve_bytes):
 
 
 def retire_campaign(identity):
-    with campaigns.lock():
+    with bundle_storage.lock():
         archive, declaration = legacy_paths(identity)
         files = [(path, _receipt(path)) for path in (archive, declaration)]
         pending = [(path, info) for path, info in files if info is not None]
@@ -106,7 +106,7 @@ def retire_preview(identity):
 
 
 def sweep_orphans(limit, *, apply=False):
-    with campaigns.lock():
+    with bundle_storage.lock():
         referenced = store.referenced_objects()
         objects = bundle_storage.object_dir()
         if objects.is_symlink():

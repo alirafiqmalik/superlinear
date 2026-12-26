@@ -23,14 +23,18 @@ from urllib.parse import urlencode
 
 from lib import paths
 from controller import bundle_storage, campaign_contract as contract, campaign_lifecycle as lifecycle, campaign_planner as planner, campaign_store as store, catalog, events, gpu_idle, hardware_class
-from controller import managed_assets, managed_storage, scratch_lease, storage_index, storage_placement
+from controller import cluster_access, clusters, managed_assets, managed_storage, scratch_lease, storage_index, storage_placement
 from controller.campaign_slurm import SlurmAdapter
 from controller.cluster_access import clean_ssh_host, clean_ssh_identity
 
-DEFAULTS = {"ssh_host": "unity", "ssh_identity": "", "manual_login_hosts": [], "account": "", "remote_root": "", "storage_locations": [], "gpu_models": [], "allowed_partitions": ["gpu", "gpu-preempt"],
+DEFAULTS = {"ssh_host": "unity", "ssh_identity": "", "manual_login": False, "account": "", "remote_root": "", "storage_locations": [], "gpu_models": [], "allowed_partitions": ["gpu", "gpu-preempt"],
             "managed_storage": {}, "automatic_scratch": False, "scratch_idle_seconds": 0, "asset_idle_seconds": 0, "automatic_reclaim": False,
             "cpu_partitions": ["cpu", "cpu-preempt"], "qos": "normal", "mail_user": "", "poll_seconds": 30, "catalog_max_age_seconds": 3600,
             "max_active_tasks": 32, "max_active_gpus": 32, "max_new_tasks_per_pass": 4, "max_concurrent_stagings": 3, "admission_budget_seconds": 10, "allow_preemptible": True, "sample_gpu_metrics": True, "gpu_idle_limit_seconds": gpu_idle.DEFAULT_LIMIT_SECONDS, "retry_backoff_seconds": 60, "max_fetch_attempts": 5, "storage_index": {}}
+# What a cluster other than the default one starts with. Its operator names the account, the partitions, the GPU models,
+# and the storage. The settings in DEFAULT_CLUSTER_ONLY use commands that only the first cluster has.
+NEW_CLUSTER = {**DEFAULTS, "allowed_partitions": [], "cpu_partitions": []}
+DEFAULT_CLUSTER_ONLY = ("managed_storage", "automatic_scratch", "scratch_idle_seconds", "asset_idle_seconds", "automatic_reclaim", "storage_index")
 MAX_STAGERS = 8
 OBSERVE_BATCH = 200
 SLOW_PASS_SECONDS = 60
@@ -58,9 +62,7 @@ class Signal:
 
 upload_wanted = Signal()
 pass_wanted = Signal()
-_thread = None
-_worker = None
-_transfers = []
+_lanes = {}
 
 
 def _scratch_defaults(value):
@@ -74,12 +76,17 @@ def _scratch_defaults(value):
 
 
 def settings():
-    out = dict(DEFAULTS)
+    """The settings of this thread's cluster. The environment and the telemetry settings belong to the default cluster."""
+    cluster = clusters.current()
+    out = dict(NEW_CLUSTER if cluster else DEFAULTS)
     try:
-        saved = json.loads((paths.controller_dir() / "backend.json").read_text())
+        saved = json.loads((clusters.directory() / "backend.json").read_text())
         out.update({key: val for key, val in saved.items() if key in DEFAULTS})
     except (OSError, ValueError):
         pass
+    if cluster:
+        out["ssh_host"] = cluster
+        return out
     try:
         telemetry = json.loads((paths.controller_dir() / "telemetry.json").read_text())
     except (OSError, ValueError):
@@ -92,9 +99,20 @@ def settings():
     return out
 
 
-def configure(changes):
-    with lock():
-        return _configure(changes)
+def configure(changes, cluster=None):
+    """Change the settings of one cluster. The first settings of a cluster add it, and its lane starts at once."""
+    if cluster is not None:
+        if cluster in clusters.names():
+            cluster = clusters.find(cluster)
+        elif not isinstance(changes, dict) or not changes.get("account"):
+            raise contract.CampaignError(f"cluster {cluster!r} is not configured; its first settings need an account")
+        else:
+            cluster = clean_ssh_host(cluster)
+    with clusters.lane(cluster), lock():
+        value = _configure(changes)
+    if _lanes and cluster not in _lanes:
+        _start_lane(cluster)
+    return value
 
 
 def update_storage_policy(changes):
@@ -114,9 +132,9 @@ def _configure(changes):
         contract._positive(value[key], key, 2**31 - 1, 0)
     value["ssh_host"] = clean_ssh_host(value["ssh_host"])
     value["ssh_identity"] = clean_ssh_identity(value["ssh_identity"])
-    if not isinstance(value["manual_login_hosts"], list) or not all(value["manual_login_hosts"]):
-        raise contract.CampaignError("manual_login_hosts must be a list of SSH config aliases")
-    value["manual_login_hosts"] = [clean_ssh_host(host) for host in value["manual_login_hosts"]]
+    cluster = clusters.current()
+    if cluster and value["ssh_host"] != cluster or not cluster and value["ssh_host"] in clusters.others():
+        raise contract.CampaignError("ssh_host is the name of the cluster, and each cluster has one name")
     recipient = value["mail_user"]
     if not isinstance(recipient, str) or (recipient and (
             len(recipient) > 254 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", recipient))):
@@ -136,20 +154,35 @@ def _configure(changes):
         raise contract.CampaignError(str(exc)) from exc
     if managed and (value["storage_locations"] or index["auto_reclaim"]):
         raise contract.CampaignError("managed_storage requires empty storage_locations and disabled auto_reclaim")
-    if value["gpu_models"] != []:
+    if value["gpu_models"] != [] or cluster:
         value["gpu_models"] = contract.gpu_models(value["gpu_models"], "gpu_models")
     for key in ("allowed_partitions", "cpu_partitions"):
-        if not isinstance(value[key], list) or not value[key] or not all(isinstance(p, str) and contract.TOKEN.fullmatch(p) for p in value[key]):
+        if (not isinstance(value[key], list) or not value[key] and key == "allowed_partitions"
+                or not all(isinstance(p, str) and contract.TOKEN.fullmatch(p) for p in value[key])):
             raise contract.CampaignError(f"{key} must contain partition names")
+    if cluster:
+        _check_new_cluster(cluster, value)
     for key, minimum, maximum in (("poll_seconds", 15, 3600), ("catalog_max_age_seconds", 60, 86400), ("max_active_tasks", 1, 128), ("max_active_gpus", 1, 128), ("max_new_tasks_per_pass", 1, 128), ("max_concurrent_stagings", 1, MAX_STAGERS), ("admission_budget_seconds", 1, 300), ("retry_backoff_seconds", 1, 86400), ("max_fetch_attempts", 1, 100), ("gpu_idle_limit_seconds", 0, 86400)):
         contract._positive(value[key], key, maximum, minimum)
-    for key in ("allow_preemptible", "sample_gpu_metrics", "automatic_scratch", "automatic_reclaim"):
+    for key in ("allow_preemptible", "sample_gpu_metrics", "automatic_scratch", "automatic_reclaim", "manual_login"):
         if not isinstance(value[key], bool):
             raise contract.CampaignError(f"{key} must be boolean")
     scratch_lease.configure(value, settings())
-    paths.write_json(paths.controller_dir() / "backend.json", value)
+    paths.write_json(clusters.directory() / "backend.json", value)
     value.pop("_lease", None)
     return value
+
+
+def _check_new_cluster(cluster, value):
+    """The rules for each cluster other than the default one. Two clusters can share a file system, so the name of
+    the cluster is in each workspace path."""
+    changed = [key for key in DEFAULT_CLUSTER_ONLY if value[key] != DEFAULTS[key]]
+    if changed:
+        raise contract.CampaignError(f"only the default cluster supports {', '.join(changed)}")
+    workspace = cluster + "-controller-workspace"
+    roots = [value["remote_root"], *(location["path"] for location in value["storage_locations"])]
+    if any(root and workspace not in Path(root).parts for root in roots):
+        raise contract.CampaignError(f"each storage path of cluster {cluster!r} must be in a directory with the name {workspace}")
 
 
 def slurm_adapter(campaign=None, live=None):
@@ -170,23 +203,31 @@ def probe(adapter=None):
     return catalog.refresh(adapter or slurm_adapter(live=value))
 
 
+def _requested_lane(declaration):
+    """The lane of the cluster that a declaration names, else the lane of the default cluster."""
+    named = isinstance(declaration, dict) and "cluster" in declaration
+    return clusters.lane(clusters.find(declaration["cluster"]) if named else None)
+
+
 def plan(raw):
-    backend = settings()
-    planned = planner.plan(raw, backend)
-    managed = managed_storage.parse(backend["managed_storage"])
-    planned["result_storage"] = managed_storage.destination(managed, raw)
-    if managed:
-        specification = contract.validate(raw)
-        _, _, assets = managed_storage.declaration(managed, specification, planned["bundle"]["size_bytes"])
-        planned["assets"] = managed_assets.public(assets)
-    else:
-        managed_assets.reject_unmanaged(raw)
-    return planned
+    with _requested_lane(raw):
+        backend = settings()
+        planned = planner.plan(raw, backend)
+        managed = managed_storage.parse(backend["managed_storage"])
+        planned["result_storage"] = managed_storage.destination(managed, raw)
+        if managed:
+            specification = contract.validate(raw)
+            _, _, assets = managed_storage.declaration(managed, specification, planned["bundle"]["size_bytes"])
+            planned["assets"] = managed_assets.public(assets)
+        else:
+            managed_assets.reject_unmanaged(raw)
+        return planned
 
 
 @contextmanager
 def lock():
-    directory = paths.controller_dir() / "locks"
+    """One acceptance, cancellation, Worker pass, or change of the settings at a time for this thread's cluster."""
+    directory = clusters.directory() / "locks"
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / "campaigns.lock").open("a+b") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
@@ -209,34 +250,43 @@ def create(raw):
             raise contract.Conflict("campaign_id already identifies a different declaration or source")
         accepted["idempotent"] = True
         return accepted
-    try:
-        return _accept(specification, bundle, request_hash)
-    except managed_assets.MissingUnity as missing:
-        from controller import asset_store
+    with _requested_lane(specification):
         try:
-            asset_store.restore(missing.names, specification["asset_sha256"])
-        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
-            raise contract.Unavailable(str(missing)) from error
-        return _accept(specification, bundle, request_hash)
+            return _accept(specification, bundle, request_hash)
+        except managed_assets.MissingUnity as missing:
+            from controller import asset_store
+            try:
+                asset_store.restore(missing.names, specification["asset_sha256"])
+            except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+                raise contract.Unavailable(str(missing)) from error
+            return _accept(specification, bundle, request_hash)
+
+
+def _already_accepted(identity, request_hash, hardware):
+    """True when the journal has this campaign. A different one with its name, or a Model class that is locked to
+    other hardware or to another cluster, is a conflict."""
+    existing, locked = store.prior_acceptance(identity, [model_class for model_class, _ in hardware])
+    if existing is not None:
+        if existing != request_hash:
+            raise contract.Conflict("campaign_id already identifies a different declaration or source")
+        return True
+    conflict = hardware_class.conflicting_class(hardware, locked)
+    if conflict is not None:
+        raise contract.Conflict(f"model_class {conflict} is locked to different hardware; use an explicit new scientific regime")
+    return False
 
 
 def _accept(specification, bundle, request_hash):
     identity = specification["campaign_id"]
     with lock():
-        hardware = hardware_class.class_locks(specification["tasks"])
-        existing, locked = store.prior_acceptance(identity, [model_class for model_class, _ in hardware])
-        if existing is not None and existing != request_hash:
-            raise contract.Conflict("campaign_id already identifies a different declaration or source")
-        already = existing is not None
+        hardware = hardware_class.class_locks(specification["tasks"], clusters.current())
+        already = _already_accepted(identity, request_hash, hardware)
         if not already:
-            conflict = hardware_class.conflicting_class(hardware, locked)
-            if conflict is not None:
-                raise contract.Conflict(f"model_class {conflict} is locked to different hardware; use an explicit new scientific regime")
             live = settings()
             planner.fit_to_cluster(specification, live)
             backend = live.copy()
             automatic = backend.pop("automatic_scratch")
-            for key in ("scratch_idle_seconds", "asset_idle_seconds", "automatic_reclaim", "manual_login_hosts", "gpu_models"):
+            for key in ("scratch_idle_seconds", "asset_idle_seconds", "automatic_reclaim", "manual_login", "gpu_models"):
                 backend.pop(key)
             locations = storage_placement.parse_locations(backend.pop("storage_locations"))
             managed = managed_storage.parse(backend.pop("managed_storage"))
@@ -278,11 +328,14 @@ def _accept(specification, bundle, request_hash):
                 backend.update(remote_root=location.path, quota_anchor=location.quota_anchor, quota_pool=location.quota_pool)
             elif not backend["remote_root"]:
                 raise contract.CampaignError("configure controller backend remote_root or storage_locations before accepting campaigns")
-            bundle_storage.publish(specification["bundle"], bundle)
-            specification["bundle_manifest"] = bundle
-            specification["backend"] = backend
-            store.accept(identity, specification, request_hash, hardware,
-                         {"source_sha256": bundle["sha256"], "task_count": len(specification["tasks"])}, bundle_published=True)
+            with bundle_storage.lock():
+                # The checks above can be slow, and another cluster can accept in the meantime.
+                _already_accepted(identity, request_hash, hardware)
+                bundle_storage.publish(specification["bundle"], bundle)
+                specification["bundle_manifest"] = bundle
+                specification["backend"] = backend
+                store.accept(identity, specification, request_hash, hardware,
+                             {"source_sha256": bundle["sha256"], "task_count": len(specification["tasks"])}, bundle_published=True)
             upload_wanted.set()
     value = store.read(identity)
     value["idempotent"] = already
@@ -690,7 +743,7 @@ def tick(identity=None, adapter=None, clock=None, stop=None):
 def cancel(identity, adapter=None):
     """Record the request first. When scancel fails, the campaign shows the error and the next Worker
     pass sends it again for each job that still lives."""
-    with lock():
+    with clusters.lane(store.cluster_of(identity)), lock():
         campaign = store.read(identity)
         state = lifecycle.cancel_campaign(campaign["state"])
         if state is None:
@@ -716,7 +769,7 @@ def artifact(identity, task_id, output, project=None, attempt=None, stream=False
 
 
 class Worker:
-    """The Worker thread: its clock, its catalog refresh schedule, and its stop signal."""
+    """The Worker thread of one cluster: its clock, its catalog refresh schedule, and its stop signal."""
 
     def __init__(self, *, clock=None, adapter=None, refresh_catalog=None, stop=None):
         self.clock = Clock() if clock is None else clock
@@ -724,12 +777,21 @@ class Worker:
         self.refresh_catalog = probe if refresh_catalog is None else refresh_catalog
         self.stop = threading.Event() if stop is None else stop
         self.catalog_schedule = catalog.RefreshSchedule(self.clock.monotonic())
+        self.login_closed = False
 
     def run_pass(self):
         """One pass: refresh the catalog when due, then tick. Catalog failure must never
         suppress receipt reconciliation or fetch. Returns tick's report, or None when no
-        campaign needs work."""
+        campaign needs work, or when the campaigns wait for a person to log in."""
         if not store.identities_excluding(lifecycle.CAMPAIGN_TERMINAL):
+            return None
+        closed = cluster_access.login_closed()
+        if closed != self.login_closed:
+            self.login_closed = closed
+            name = settings()["ssh_host"]
+            events.record("cluster-login", f"the login to {name} is closed, so its campaigns wait. Run: ssh {name}" if closed
+                          else f"the login to {name} is open again", ok=not closed)
+        if closed:
             return None
         if self.catalog_schedule.claim(self.clock.monotonic()):
             try:
@@ -756,41 +818,47 @@ class Worker:
 
 
 def start():
-    from controller import asset_store, result_archive, staging
-    global _worker, _thread
-    if _thread and _thread.is_alive():
+    if _lanes:
         return
     try:
         store.prepare()
     except Exception:
         pass
-    _worker = Worker()
-    _thread = threading.Thread(target=_worker.run, name="portable-campaigns", daemon=True)
-    _thread.start()
-    for mode in ("staging", "drive", "checkpoints"):
-        thread = threading.Thread(target=result_archive.run, args=(_worker.stop, slurm_adapter, mode),
-                                  name="campaign-" + mode, daemon=True)
-        thread.start()
-        _transfers.append(thread)
-    for slot in range(MAX_STAGERS):
-        thread = threading.Thread(target=staging.run, args=(_worker.stop, slot), name=f"campaign-staging-{slot}", daemon=True)
-        thread.start()
-        _transfers.append(thread)
-    thread = threading.Thread(target=asset_store.run, args=(_worker.stop,), name="campaign-assets", daemon=True)
-    thread.start()
-    _transfers.append(thread)
+    for cluster in (None, *clusters.others()):
+        _start_lane(cluster)
+
+
+def _start_lane(cluster):
+    """The threads of one cluster. Each one serves only this cluster (clusters.lane)."""
+    from controller import asset_store, result_archive, staging
+    worker = Worker()
+
+    def thread(name, target, *args):
+        def serve():
+            with clusters.lane(cluster):
+                target(*args)
+        started = threading.Thread(target=serve, name=f"{name}-{cluster}" if cluster else name, daemon=True)
+        started.start()
+        return started
+
+    _lanes[cluster] = (worker, thread("portable-campaigns", worker.run), [
+        *(thread("campaign-" + mode, result_archive.run, worker.stop, slurm_adapter, mode) for mode in ("staging", "drive", "checkpoints")),
+        *(thread(f"campaign-staging-{slot}", staging.run, worker.stop, slot) for slot in range(MAX_STAGERS)),
+        thread("campaign-assets", asset_store.run, worker.stop)])
 
 
 def stop():
-    """Let the Worker end its pass, so no Slurm call loses its reply. Uploads and transfers can take
+    """Let each Worker end its pass, so no Slurm call loses its reply. Uploads and transfers can take
     hours, and the next start repeats them, so they get a short wait."""
-    if _worker:
-        _worker.stop.set()
-        pass_wanted.set()
-        upload_wanted.set()
-    if _thread:
-        _thread.join(timeout=PASS_END_SECONDS)
-    deadline = time.monotonic() + 3
-    for thread in _transfers:
+    for worker, _, _ in _lanes.values():
+        worker.stop.set()
+    pass_wanted.set()
+    upload_wanted.set()
+    deadline = time.monotonic() + PASS_END_SECONDS
+    for _, thread, _ in _lanes.values():
         thread.join(timeout=max(0, deadline - time.monotonic()))
-    _transfers.clear()
+    deadline = time.monotonic() + 3
+    for _, _, transfers in _lanes.values():
+        for thread in transfers:
+            thread.join(timeout=max(0, deadline - time.monotonic()))
+    _lanes.clear()

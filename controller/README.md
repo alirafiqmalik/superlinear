@@ -35,6 +35,7 @@ See [architecture](../ARCHITECTURE.md) for the order of operations and [the camp
 | [`drive_transfer.py`](drive_transfer.py) | Select a transfer route and coordinate uploads, verification, and restores. |
 | [`drive_transfer_remote.py`](drive_transfer_remote.py) | Run the standalone Drive transfer protocol. |
 | **Cluster** | |
+| [`clusters.py`](clusters.py) | List the configured clusters and select the one that a thread serves. |
 | [`cluster_access.py`](cluster_access.py) | Check SSH identity, run remote commands, and transfer files. |
 | [`campaign_slurm.py`](campaign_slurm.py) | Stage source, build job scripts, submit, observe, cancel, collect, and survey Slurm. |
 | [`catalog.py`](catalog.py) | Save the Slurm survey and decide Catalog freshness and refresh times. |

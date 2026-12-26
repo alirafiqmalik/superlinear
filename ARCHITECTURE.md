@@ -76,9 +76,15 @@ When the failure proves that Slurm holds no job, the task returns to `waiting` a
 The journal derives campaign state from task states. In a work pool, one completed task triggers cancellation of the remaining work.
 See [states](docs/backend-campaigns.md#task-and-campaign-states) and [failure and recovery](docs/backend-campaigns.md#failure-and-recovery).
 
+## Lanes
+
+Each configured cluster has a lane: its own settings, Catalog, limits, `campaigns.lock`, Worker, Stagers, and archive threads. So a cluster that does not answer delays no other cluster.
+[`clusters.lane`](controller/clusters.py) sets the cluster that a thread serves. The settings, locks, and journal queries for work follow it. The frozen SSH alias of a campaign selects its lane.
+Lanes share the journal, the bundle objects, the activity log, and Google Drive. While the login to a cluster with a [manual login](docs/guides/ssh-access.md#use-a-cluster-with-a-manual-login) is closed, its lane waits. See [ADR 0023](docs/adr/0023-one-lane-for-each-cluster.md).
+
 ## Worker pass
 
-One Worker runs one pass at a time. It waits up to `poll_seconds` between passes. A Stager can wake it sooner. If a pass admits work and defers more eligible work, the next pass starts immediately.
+One Worker for each lane runs one pass at a time. It waits up to `poll_seconds` between passes. A Stager can wake it sooner. If a pass admits work and defers more eligible work, the next pass starts immediately.
 
 | Work | Holds `campaigns.lock` | Outside the lock |
 |---|---|---|
@@ -86,7 +92,9 @@ One Worker runs one pass at a time. It waits up to `poll_seconds` between passes
 | Worker | Reconciliation, unmanaged retrieval, placement, intent, and submission | Catalog refresh and batched Slurm observations |
 | Staging and assets | Asset catalog changes and capacity checks for missing cached assets | Bundle reads, uploads, and asset copies |
 | Managed results | Result capacity check and extra retry reservation | Snapshot, retrieval, checkpoint copies, and Drive transfers |
-| Storage | Scratch lease changes, bundle import, retirement, and orphan sweep | Storage index scans |
+| Storage | Scratch lease changes | Storage index scans, bundle import, retirement, and orphan sweep |
+
+Bundle publication, import, retirement, and the orphan sweep of all lanes hold `bundles.lock`. An acceptance takes it after `campaigns.lock` for its last conflict check, the publication, and the commit. No remote command runs under it.
 
 Before taking the lock, the Worker groups active jobs by SSH host and identity and queries up to 200 names per batch. It discards an answer if the task identity changed after the query.
 Under the lock, it reconciles all unfinished campaigns before it admits new tasks, oldest campaign first.
@@ -125,7 +133,8 @@ The journal locks each GPU model class to a fingerprint across campaigns.
 One exact GPU model uses typed GRES. A list of [GPU options](docs/backend-campaigns.md#accept-several-gpu-models) uses an untyped count and a feature constraint. The fingerprint covers the whole list. The attestation records the assigned model.
 The job and controller use the same [device match rule](controller/attestation.py) before the command and after retrieval.
 Only a single-model request also binds the observed device names and memory.
-A [minimum GPU memory](docs/backend-campaigns.md#let-the-cluster-choose-the-gpu) names no hardware. The Planner fits it to the configured cluster as GPU options, and the fingerprint covers the request.
+A [minimum GPU memory](docs/backend-campaigns.md#let-the-cluster-choose-the-gpu) names no hardware. The Planner fits it to the campaign's cluster as GPU options, and the fingerprint covers the request.
+The lock of a class also names its cluster. A lock without a name belongs to the default cluster.
 
 ## Cluster access
 
@@ -148,6 +157,7 @@ See [state and backups](docs/backend-campaigns.md#state-and-backups) before you 
 | Path | Contents |
 |---|---|
 | `backend.json` and `backend-catalog.json` | Operator settings and scratch lease proof, and the latest Catalog, respectively |
+| `clusters/` | Settings, Catalog, and locks of each cluster other than the default one |
 | `campaigns.db` | Campaign journal, bundle inventories, hardware locks, staging claims, and archive receipts |
 | `bundle-objects/` | Immutable file bytes shared across experiment bundles |
 | `campaigns/` | Retrieved files, checkpoints, local archives, and any [legacy archives](docs/guides/operate.md#import-and-retire-legacy-archives) |

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import parse_qs
 
-from controller import events, telemetry, campaigns, campaign_lifecycle, campaign_store, catalog, mcp_tools, staging, storage_index, unity_usage_email, usage
+from controller import events, telemetry, campaigns, campaign_lifecycle, campaign_store, catalog, cluster_access, clusters, mcp_tools, staging, storage_index, unity_usage_email, usage
 from controller.campaign_contract import CampaignError, safe_id
 
 DEFAULT_HOST = "127.0.0.1"
@@ -117,9 +117,40 @@ def _stage_backoff(campaign):
             "next_try_at": datetime.fromtimestamp(campaign["stage_retry_at"], timezone.utc).isoformat()}
 
 
+def _logins():
+    """Each configured cluster, and whether the controller can use it now."""
+    found = []
+    for name in clusters.names():
+        with clusters.lane(clusters.find(name)):
+            manual = campaigns.settings()["manual_login"]
+            found.append({"name": name, "login": "automatic" if not manual else "closed" if cluster_access.login_closed() else "open"})
+    return found
+
+
+def _backend_route(method: str, path: str, req: Request) -> Response:
+    """The settings and the catalog of the cluster in the `cluster` query, or of the default cluster."""
+    from controller import scratch_lease
+    cluster = _q(req, "cluster")
+    if path == "/api/v1/backend" and method == "PATCH":
+        return _json(200, {"settings": campaigns.configure(_read_json(req), cluster)})
+    with clusters.lane(clusters.find(cluster) if cluster else None):
+        if path == "/api/v1/backend" and method == "GET":
+            reply = {"settings": campaigns.settings(), "clusters": clusters.names(), "catalog": _catalog_reply(req, catalog.load())}
+            if reply["settings"]["automatic_scratch"]:
+                reply["scratch_lease"] = scratch_lease.status()
+            return _json(200, reply)
+        if path == "/api/v1/backend/probe" and method == "POST":
+            return _json(200, {"catalog": _catalog_reply(req, campaigns.probe())})
+    return _error(404, f"no route {method} {path}")
+
+
 def _route(method: str, path: str, req: Request) -> Response:
     if path == "/mcp":
         return mcp_tools.handle(req)
+    if path in ("/api/v1/backend", "/api/v1/backend/probe"):
+        return _backend_route(method, path, req)
+    if _q(req, "cluster") is not None:
+        raise CampaignError("only the backend routes accept cluster; a campaign names its cluster in the declaration")
     if path == "/api/v1/storage/policy" and method == "GET":
         from controller import storage_policy
         return _json(200, storage_policy.read(campaigns.settings()))
@@ -139,16 +170,6 @@ def _route(method: str, path: str, req: Request) -> Response:
         if _q(req, "summary") == "true":
             plan["kept_for_unfinished_campaigns_count"] = len(plan.pop("kept_for_unfinished_campaigns"))
         return _json(202 if body.get("apply") else 200, plan)
-    if path == "/api/v1/backend" and method == "GET":
-        from controller import scratch_lease
-        reply = {"settings": campaigns.settings(), "catalog": _catalog_reply(req, catalog.load())}
-        if reply["settings"]["automatic_scratch"]:
-            reply["scratch_lease"] = scratch_lease.status()
-        return _json(200, reply)
-    if path == "/api/v1/backend" and method == "PATCH":
-        return _json(200, {"settings": campaigns.configure(_read_json(req))})
-    if path == "/api/v1/backend/probe" and method == "POST":
-        return _json(200, {"catalog": _catalog_reply(req, campaigns.probe())})
     if path == "/api/v1/campaigns/plan" and method == "POST":
         plan = campaigns.plan(_read_json(req))
         if _q(req, "include_files") != "true":
@@ -216,6 +237,7 @@ def _route(method: str, path: str, req: Request) -> Response:
             "mcp": "/mcp",
             "campaign_schema_version": 1,
             "capabilities": ["gpu_request_by_constraint", "gpu_options", "work_pool", "squashfs_assets", "cluster", "min_gpu_memory_mb"],
+            "clusters": _logins(),
             "ssh": {
                 "needs_passphrase": ssh.get("needs_passphrase"),
                 "key_path": ssh.get("key_path") or "",

@@ -5,6 +5,7 @@
 | Run a first campaign | [Quickstart](../README.md#quickstart) and [CPU example](../examples/cpu-result/README.md) |
 | Connect a coding agent | [Plugin and MCP setup](../README.md#connect-a-coding-agent) |
 | Set up noninteractive access | [SSH access](guides/ssh-access.md) |
+| Use more than one Slurm cluster | [Add a cluster](guides/clusters.md) |
 | Run the service, deploy changes, or collect telemetry | [Operator guide](guides/operate.md) |
 | Configure the backend, declare tasks, or call HTTP routes | [Campaign reference](backend-campaigns.md) |
 | Recover a campaign | [Failure and recovery](backend-campaigns.md#failure-and-recovery) |

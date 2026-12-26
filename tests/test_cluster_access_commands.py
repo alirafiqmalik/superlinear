@@ -45,7 +45,7 @@ def test_command_line_is_unchanged(recorded, operation, identity, connection, tm
     if connection != "separate":
         monkeypatch.setenv("XDG_RUNTIME_DIR", "/tmp")
     if connection == "manual":
-        campaigns.configure({"manual_login_hosts": ["alias-x"]})
+        campaigns.configure({"ssh_host": "alias-x", "manual_login": True})
     M = MANUAL if connection == "manual" else []
     S = M or (SHARED if connection == "shared" else [])
     P = ["-i", identity] if identity else []

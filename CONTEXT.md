@@ -16,7 +16,7 @@ _Avoid_: retry, try, submission
 
 **Task slot**<br>
 The place of one task under the task, GPU, QOS, and account limits. The task holds it from its submission intent until its Slurm job ends.<br>
-_Avoid_: active task, lane
+_Avoid_: active task
 
 **Lifecycle**<br>
 The rules for task transitions, attempt outcomes, and campaign state. An ordinary campaign needs all tasks to complete. A work pool needs one.<br>
@@ -41,7 +41,7 @@ _Avoid_: spec, manifest, config
 ## Hardware requests
 
 **Model class**<br>
-A scientific comparison group bound across campaigns to one hardware class. It can specify one GPU model or a list of GPU options.<br>
+A scientific comparison group bound across campaigns to one hardware class on one cluster. It can specify one GPU model or a list of GPU options.<br>
 _Avoid_: hardware profile, GPU type (that is only one field of the class)
 
 **Hardware class / fingerprint**<br>
@@ -53,7 +53,7 @@ A list of exact GPU models a task accepts. Slurm assigns a model from the list. 
 _Avoid_: GPU fallback, any GPU
 
 **Neutral request**<br>
-A GPU count and a minimum GPU memory without any hardware name. The controller converts it to GPU options of the configured cluster.<br>
+A GPU count and a minimum GPU memory without any hardware name. The controller converts it to GPU options of the campaign's cluster.<br>
 _Avoid_: generic request, any GPU
 
 **Attestation**<br>
@@ -67,7 +67,7 @@ _Avoid_: queue, backend
 ## Controller and clients
 
 **Controller**<br>
-The local process that manages campaigns on Unity after a client disconnects.<br>
+The local process that manages campaigns on the clusters after a client disconnects.<br>
 _Avoid_: daemon, monitor, MCP server, plugin
 
 **Plugin**<br>
@@ -107,6 +107,14 @@ _Avoid_: notification, message
 **Cluster**<br>
 A Slurm system that the controller reaches through one SSH alias. The alias is the name of the cluster in a declaration.<br>
 _Avoid_: backend, site
+
+**Default cluster**<br>
+The cluster that runs a campaign whose declaration names no cluster. Its settings are in the controller directory.<br>
+_Avoid_: main cluster, Unity (that is only one possible default)
+
+**Lane**<br>
+The settings, limits, locks, and threads that serve one cluster. A lane waits for no other lane.<br>
+_Avoid_: queue, backend, shard
 
 **Manual login**<br>
 An SSH login that needs a person. The controller uses it while it is open and never starts it.<br>

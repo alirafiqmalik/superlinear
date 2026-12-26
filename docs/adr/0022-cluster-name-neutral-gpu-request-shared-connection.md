@@ -1,6 +1,6 @@
 # Name the cluster, state the GPU need, and share one SSH connection
 
-Accepted on 2026-12-25. Amends [ADR 0009](0009-headless-campaign-controller.md), [ADR 0011](0011-controller-module-ownership.md), and [ADR 0020](0020-gpu-options-and-work-pools.md).
+Accepted on 2026-12-25. [ADR 0023](0023-one-lane-for-each-cluster.md) replaces the list `manual_login_hosts` with one setting for each cluster. Amends [ADR 0009](0009-headless-campaign-controller.md), [ADR 0011](0011-controller-module-ownership.md), and [ADR 0020](0020-gpu-options-and-work-pools.md).
 
 ## Context
 

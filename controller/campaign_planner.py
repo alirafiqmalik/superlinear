@@ -116,11 +116,14 @@ def select(resources, settings, observed=UNREAD, *, now=None, partition_nodes=No
         association.update({key: value for key, value in observed["associations"].get(account, {}).items() if value not in (None, "", [])})
     allowed_qos = association.get("qos", [])
     requested_nodes = expand_nodes(resources.get("nodelist", ""))
+    gpu_only = not resources.get("gpu_count") and settings.get("cpu_partitions") == []
     partition_nodes = nodes_by_partition(observed) if partition_nodes is None else partition_nodes
     for name in dict.fromkeys(candidates):
         reasons = []
         entry = partitions.get(name)
-        if allowed and name not in allowed:
+        if gpu_only:
+            reasons.append("this cluster has no partition for a task without a GPU")
+        elif allowed and name not in allowed:
             reasons.append("partition outside controller allowlist")
         if not entry:
             reasons.append("partition policy has not been verified")
@@ -159,10 +162,12 @@ def select(resources, settings, observed=UNREAD, *, now=None, partition_nodes=No
             gpus = node.get("gpus", {})
             if options:
                 # The job names the models as node features, because one Slurm GPU request holds only one type.
-                offered = {option["gpu_type"] for option in options if option["feature"] in node.get("features", [])}
-                if all(gpus.get(gpu_type, 0) < resources["gpu_count"] for gpu_type in offered):
+                # Without node features Slurm can use each GPU node of the partition, so all of them count for mixed.
+                offered = {option["gpu_type"] for option in options if option["feature"] in (None, *node.get("features", []))}
+                fitting = any(gpus.get(gpu_type, 0) >= resources["gpu_count"] for gpu_type in offered)
+                mixed = mixed or (fitting or options[0]["feature"] is None) and bool(gpus.keys() - offered)
+                if not fitting:
                     continue
-                mixed = mixed or bool(gpus.keys() - offered)
             elif resources.get("gpu_count") and gpus.get(resources.get("gpu_type"), 0) < resources["gpu_count"]:
                 continue
             fits.append(node["name"])
@@ -205,8 +210,6 @@ def fit_to_cluster(specification, settings):
     A task that declares min_gpu_memory_mb gets the GPU models of the cluster that have this memory. It keeps
     min_gpu_memory_mb, so the journal has the request and its result."""
     cluster = settings["ssh_host"]
-    if specification.get("cluster", cluster) != cluster:
-        raise CampaignError(f"cluster {specification['cluster']!r} is not configured; this controller uses {cluster!r}")
     models = settings.get("gpu_models") or UNITY_GPU_MODELS
     largest = max(model["expected_gpu_memory_mb"] for model in models)
     for task in specification["tasks"]:

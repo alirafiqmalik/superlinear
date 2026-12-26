@@ -7,6 +7,7 @@ The walk picks submit outcomes (accepted, reply lost after sbatch, reply lost
 while sbatch can still run, refused, submit limit full), jobs that appear after Slurm answered,
 job ends, controller crashes before and after journal writes and Slurm calls, and journal write errors. After every
 step it checks the model's rules on the real journal and the fake Slurm.
+Half of the walks run in the lane of a second cluster. An open campaign of the other lane must not change.
 
 CAMPAIGN_WORKER_WALKS and CAMPAIGN_WORKER_STEPS make the run longer.
 A failure prints the seed and the steps; rerun one walk with
@@ -23,7 +24,7 @@ import sqlite3
 
 import pytest
 
-from controller import campaign_lifecycle as lifecycle, campaign_planner as planner, campaign_store as store, campaigns, catalog, staging
+from controller import campaign_lifecycle as lifecycle, campaign_planner as planner, campaign_store as store, campaigns, catalog, clusters, staging
 
 WALKS = int(os.environ.get("CAMPAIGN_WORKER_WALKS", "45"))
 STEPS = int(os.environ.get("CAMPAIGN_WORKER_STEPS", "24"))
@@ -263,7 +264,7 @@ def faulty(world, name, function):
     return wrapped
 
 
-def walk(seed, profile_name, tmp_path, monkeypatch):
+def walk(seed, profile_name, lane, tmp_path, monkeypatch):
     profile = PROFILES[profile_name]
     rng = random.Random(seed)
     world = World(rng)
@@ -279,23 +280,32 @@ def walk(seed, profile_name, tmp_path, monkeypatch):
 
     monkeypatch.setattr(planner, "select", placement)
     monkeypatch.setattr(catalog, "load", lambda: {})
-    campaigns.configure({"account": "pi_test", "remote_root": "/work/pi_test/controller", "retry_backoff_seconds": 1, "qos": "normal",
-                         "max_active_tasks": profile["max_active_tasks"], "max_active_gpus": profile["max_active_gpus"]})
     base = {"schema_version": 1, "bundle": {"path": str(source)}, "max_attempts": 2}
+    campaigns.configure({"account": "pi_test", "remote_root": "/work/pi_test/controller"})
+    campaigns.configure({"account": "pi_test", "remote_root": "/work/pi_test/second-controller-workspace", "allowed_partitions": ["gpu"],
+                         "gpu_models": [{"gpu_type": "a100", "expected_gpu_name": "NVIDIA A100-SXM4-80GB", "expected_gpu_memory_mb": 81151}]}, "second")
+    walked, other = ("unity", "second") if lane is None else ("second", "unity")
+    campaigns.create({**copy.deepcopy(base), "campaign_id": "bystander", "cluster": other, "tasks": [cpu_task("z")]})
+    campaigns.configure({"retry_backoff_seconds": 1, "qos": "normal",
+                         "max_active_tasks": profile["max_active_tasks"], "max_active_gpus": profile["max_active_gpus"]}, walked)
+    base["cluster"] = walked
     campaigns.create({**copy.deepcopy(base), "campaign_id": "c1", "max_concurrent": 2, "tasks": [gpu_task("a"), cpu_task("b", "long")]})
-    campaigns.configure({"qos": "long"})
+    campaigns.configure({"qos": "long"}, walked)
     campaigns.create({**copy.deepcopy(base), "campaign_id": "c2", "max_concurrent": 1, "tasks": [gpu_task("c")]})
+    untouched = store.read("bystander")
     for name in WRITES:
         monkeypatch.setattr(store, name, faulty(world, name, getattr(store, name)))
     clock = Clock()
 
     def act(action, target):
-        if action == "tick":
-            campaigns.tick(adapter=world, clock=clock)
-        elif action == "upload":
-            staging.stage_next(rng.randrange(2), adapter=world, clock=clock)
-        else:
+        if action == "cancel":
             campaigns.cancel(target, adapter=world)
+            return
+        with clusters.lane(lane):
+            if action == "tick":
+                campaigns.tick(adapter=world, clock=clock)
+            else:
+                staging.stage_next(rng.randrange(2), adapter=world, clock=clock)
 
     def meanwhile(actions):
         if rng.random() < 0.3:
@@ -323,6 +333,8 @@ def walk(seed, profile_name, tmp_path, monkeypatch):
             world.faults = False
         clock.now += 1000
         problems = violations(world, profile, before, journal())
+        if store.read("bystander") != untouched:
+            problems.append("the campaign of the other cluster changed")
         if problems:
             return problems, world.log
     return [], world.log
@@ -336,6 +348,6 @@ def seeds():
 
 @pytest.mark.parametrize("seed", seeds())
 def test_worker_walk_keeps_the_model_rules(seed, tmp_path, monkeypatch):
-    profile = list(PROFILES)[seed % len(PROFILES)]
-    problems, log = walk(seed, profile, tmp_path, monkeypatch)
-    assert not problems, f"seed {seed} ({profile}): {problems[0]}\n" + "\n".join(log)
+    profile, lane = list(PROFILES)[seed % len(PROFILES)], (None, "second")[seed // len(PROFILES) % 2]
+    problems, log = walk(seed, profile, lane, tmp_path, monkeypatch)
+    assert not problems, f"seed {seed} ({profile}, {lane or 'default'} lane): {problems[0]}\n" + "\n".join(log)

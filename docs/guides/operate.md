@@ -30,6 +30,7 @@ Keep the data directory when you change releases.
 
 A version before 0.33.0 cannot submit a task again after a refused submission. Before such a rollback, wait until no `waiting` task has a `rejected` attempt, or cancel its campaign.
 Such a version also does not know the start markers in `receipts/`, so it never releases a scratch lease on which version 0.33.0 ran a job.
+A version before 0.35.0 runs the campaigns of all clusters in one Worker pass and does not know `manual_login`. Before such a rollback, wait until no campaign of [another cluster](clusters.md) is unfinished.
 
 To roll back, set `PREVIOUS` to the prior release name in the deploy output.
 Use your release directory if you passed `--releases`.
