@@ -138,3 +138,26 @@ def test_a_closed_login_is_known_from_a_lost_connection(monkeypatch, tmp_data_di
     else:
         assert transport.run("true", timeout=5).returncode == code
     assert cluster_access.known_closed("delta") is closed
+
+
+@pytest.mark.parametrize("login", [255, 0], ids=["closed", "open"])
+@pytest.mark.parametrize("step", ["run", "run_script", "transfer"])
+def test_a_timeout_at_a_manual_login_checks_the_login_once(monkeypatch, tmp_data_dir, ssh_tools, step, login):
+    def late(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, 5)
+    monkeypatch.setattr(cluster_access, "_run_command", late)
+    monkeypatch.setattr(cluster_access, "_run_transfer", late)
+    monkeypatch.setattr(cluster_access.subprocess, "run", lambda argv, **kwargs: (
+        subprocess.CompletedProcess(argv, login) if argv[:2] == ["ssh", "-O"] else subprocess.CompletedProcess(argv, 124, "", "")))
+    monkeypatch.setattr(cluster_access, "_ssh_config", lambda host: ({}, None))
+    transport = cluster_access.Ssh("delta", manual=True)
+    call = {"run": lambda: transport.run("true", timeout=5), "run_script": lambda: transport.run_script("true", timeout=5),
+            "transfer": lambda: transport.transfer("/tmp/example", "/work/example", timeout=5)}[step]
+    if login:
+        with pytest.raises(cluster_access.LoginClosed):
+            call()
+    elif step == "run_script":
+        assert call().returncode == 124
+    else:
+        with pytest.raises(subprocess.TimeoutExpired):
+            call()

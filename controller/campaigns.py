@@ -896,6 +896,8 @@ def cancel(identity, adapter=None):
         jobs = [t["job_id"] for t in campaign["tasks"] if t["state"] in lifecycle.IN_SLURM and t["job_id"]]
         try:
             slurm.cancel(jobs)
+        except cluster_access.LoginClosed:
+            pass  # The Worker sends it again when the login is open.
         except Exception as exc:
             _campaign_failed(identity, "reconcile", exc)
         for task in campaign["tasks"]:

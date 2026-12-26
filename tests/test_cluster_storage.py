@@ -544,6 +544,23 @@ def test_a_large_scratch_is_the_rule_of_the_default_cluster_only(ncsa):
     assert on("delta", QUOTA, command, location, "scratch") == (20 * 10**12, 0, 10**12)
 
 
+def test_a_replaced_asset_sees_a_reservation_of_another_cluster_during_the_measurement(ncsa, monkeypatch):
+    scratch = on("delta", lambda: managed_storage.parse(campaigns.settings()["managed_storage"])["scratch"])
+    ncsa.quota["scratch"] = (10**9, 0, 21)
+    asset = {"sha256": "b" * 64, "size_bytes": 11}
+    fit = managed_storage._fit
+    with contextlib.ExitStack() as other:
+        def claim_meanwhile(*args, **kwargs):
+            failure = fit(*args, **kwargs)
+            with clusters.lane("deltaai"):  # Another cluster reserves 11 of the 21 free bytes during the measurement.
+                other.enter_context(result_archive._exclusive(asset_store._LOCK))
+                campaigns.paths.write_json(asset_store._claim_path(), {"ncsa-work": 11})
+            return failure
+        monkeypatch.setattr(managed_storage, "_fit", claim_meanwhile)
+        with pytest.raises(CampaignError, match="insufficient quota"):
+            on("delta", managed_storage.reserve_asset_replacement, "missing", scratch, asset, "fence", None)
+
+
 def test_a_replaced_asset_counts_an_asset_import_of_another_cluster(ncsa):
     scratch = on("delta", lambda: managed_storage.parse(campaigns.settings()["managed_storage"])["scratch"])
     ncsa.quota["scratch"] = (10**9, 0, 15)

@@ -153,11 +153,13 @@ def _read():
 
 
 def _mine(spec="spec"):
-    """An SQL condition that keeps the campaigns of this thread's cluster (clusters.of), and its arguments."""
+    """An SQL condition that keeps the campaigns of this thread's cluster (clusters.of), and its arguments.
+    A campaign of a removed cluster with a manual login is in no lane (clusters.laneless)."""
     others, host = clusters.others(), f"json_extract({spec},'$.backend.ssh_host')"
     if clusters.current():
         return f"{host}=?", (clusters.current(),)
-    return (f"coalesce({host},'') NOT IN ({','.join('?' for _ in others)})", tuple(others)) if others else ("1", ())
+    known = f"(coalesce(json_extract({spec},'$.backend.manual_login'),0)=0 OR {host}=?)"
+    return f"coalesce({host},'') NOT IN ({','.join('?' for _ in others)}) AND {known}", (*others, clusters.names()[0])
 
 
 def _event(connection, campaign_id, task_id, kind, payload=None):

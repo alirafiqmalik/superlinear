@@ -444,19 +444,80 @@ def test_a_waiting_campaign_of_a_removed_cluster_can_be_cancelled(delta, setup):
     assert store.read("on-delta")["state"] == "cancelled"
 
 
-def test_a_closed_login_skips_only_its_cluster_in_the_result_queue(tmp_data_dir, monkeypatch):
+def remove(cluster):
+    shutil.move(campaigns.paths.controller_dir() / "clusters" / cluster, campaigns.paths.controller_dir() / "removed")
+
+
+def restore(cluster):
+    shutil.move(campaigns.paths.controller_dir() / "removed", campaigns.paths.controller_dir() / "clusters" / cluster)
+
+
+def test_a_campaign_of_a_removed_cluster_with_a_manual_login_is_in_no_lane(delta, setup):
+    """Its records come first in the result queue, and its staged campaign is ready for admission."""
+    spec, _ = setup
+    remote, unity = FakeSlurm(), FakeSlurm()
+    campaigns.create(delta)
+    on("delta", staging.stage_next, adapter=remote)
+    on("delta", campaigns.Worker(adapter=remote, refresh_catalog=lambda: None).run_pass)
+    store.request_archive("on-delta", "model-a", 1)
+    campaigns.create({**delta, "campaign_id": "later"})
+    on("delta", staging.stage_next, adapter=remote)
+    remove("delta")
+    campaigns.create(spec)
+    assert staging.stage_next(adapter=unity) == "study"
+    campaigns.Worker(adapter=unity, refresh_catalog=lambda: None).run_pass()
+    store.request_archive("study", "model-a", 1)
+    waiting = store.read("later")
+    assert len(unity.submissions) == 1 and waiting["tasks"][0]["attempt"] == 0 and waiting["error"] is None
+    assert store.identities_excluding(()) == ["study"]
+    assert [record["campaign_id"] for record in store.archive_queue(("pending",), limit=1)] == ["study"]
+    assert http("GET", "/api/v1/campaigns/later")[1]["campaign"]["login"] == (
+        "The cluster delta is not configured, so the campaign waits until it is configured again.")
+    restore("delta")
+    assert on("delta", store.identities_excluding, ()) == ["on-delta", "later"]
+    assert http("GET", "/api/v1/campaigns/later")[1]["campaign"]["login"] is None
+
+
+def test_a_cancel_of_a_job_on_a_removed_cluster_waits_for_the_cluster(delta):
+    campaigns.create(delta)
+    remote = FakeSlurm()
+    on("delta", staging.stage_next, adapter=remote)
+    on("delta", campaigns.Worker(adapter=remote, refresh_catalog=lambda: None).run_pass)
+    remove("delta")
+
+    class Closed(FakeSlurm):
+        def cancel(self, job_ids):
+            raise cluster_access.LoginClosed("delta")
+    campaign = campaigns.cancel("on-delta", adapter=Closed())
+    assert campaign["state"] == "cancelling" and campaign["error"] is None
+    assert "not configured" in http("GET", "/api/v1/campaigns/on-delta")[1]["campaign"]["login"]
+
+
+def test_a_direct_cancel_at_a_closed_login_records_no_error(delta):
+    campaigns.create(delta)
+    remote = FakeSlurm()
+    on("delta", staging.stage_next, adapter=remote)
+    on("delta", campaigns.Worker(adapter=remote, refresh_catalog=lambda: None).run_pass)
+
+    class Closed(FakeSlurm):
+        def cancel(self, job_ids):
+            raise cluster_access.LoginClosed("delta")
+    campaign = campaigns.cancel("on-delta", adapter=Closed())
+    assert campaign["state"] == "cancelling" and campaign["error"] is None
+
+
+def test_a_closed_login_stops_the_result_queue_of_its_lane(tmp_data_dir, monkeypatch):
+    """A lane has one cluster with a manual login, so the other records of the pass would wait for the same login."""
     from controller import result_archive
-    hosts = {"first": "removed", "other": "unity", "second": "removed"}
-    records = [{"campaign_id": name, "task_id": "t", "attempt": 1, "state": "pending"} for name in hosts]
+    records = [{"campaign_id": name, "task_id": "t", "attempt": 1, "state": "pending"} for name in ("first", "second")]
     monkeypatch.setattr(store, "archive_queue", lambda states, **kwargs: records)
-    monkeypatch.setattr(store, "worker_read", lambda name: {"id": name, "spec": {"backend": {"ssh_host": hosts[name]}},
+    monkeypatch.setattr(store, "worker_read", lambda name: {"id": name, "spec": {"backend": {"ssh_host": "delta"}},
                                                             "tasks": [{"task_id": "t", "attempt": 1, "state": "fetching"}]})
     tried = []
 
     def stage(adapter, campaign, task, record):
         tried.append(campaign["id"])
-        if hosts[campaign["id"]] == "removed":
-            raise cluster_access.LoginClosed("removed")
+        raise cluster_access.LoginClosed("delta")
     monkeypatch.setattr(result_archive, "_stage", stage)
     result_archive.process(lambda campaign: None)
-    assert tried == ["first", "other"]
+    assert tried == ["first"]

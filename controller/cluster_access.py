@@ -166,12 +166,19 @@ def known_closed(host) -> bool:
 
 
 # The exit codes of a failed connection: ssh uses 255, and rsync 12 or 255 when its ssh ends.
-_COMMAND_LOST, _TRANSFER_LOST = (255,), (12, 255)
+_COMMAND_LOST, _SCRIPT_LOST, _TRANSFER_LOST = (255,), (124, 255), (12, 255)
 
 
-def _checked(result, host, manual, lost=_COMMAND_LOST):
-    """Raise LoginClosed when the connection failed and the manual login of the host is closed: before the
-    command (the ProxyCommand) or during it (the login expired). A command that failed by itself keeps its result."""
+def _checked(run, host, manual, lost=_COMMAND_LOST):
+    """Raise LoginClosed when the connection failed or did not end in time, and the manual login of the host is
+    closed: before the command (the ProxyCommand) or during it (the login expired). A command that failed by
+    itself keeps its result, and a timeout at an open login stays a timeout."""
+    try:
+        result = run()
+    except subprocess.TimeoutExpired:
+        if _manual(host, manual) and _closed_now(host):
+            raise LoginClosed(host) from None
+        raise
     if result.returncode not in lost:
         _closed_hosts.discard(host)
     elif _manual(host, manual) and _closed_now(host):
@@ -573,19 +580,19 @@ class Ssh:
         return _ssh_words(self.identity, (*SSH_OPTIONS, *_connection_options(self.host, self.manual)), identity_first=False)
 
     def run(self, command, *, timeout, input=None):
-        return _checked(_run_command([*self._words(), self.host, command], input=input, timeout=timeout, env=self._agent()),
+        return _checked(lambda: _run_command([*self._words(), self.host, command], input=input, timeout=timeout, env=self._agent()),
                         self.host, self.manual)
 
     def run_script(self, script, *, timeout):
         words = _ssh_words(self.identity, (*SSH_OPTIONS, *_login_options(self.host, self.manual)))
-        return _checked(subprocess.run(["timeout", "--foreground", str(int(timeout)), *words, self.host, "bash", "-s"],
-                                       input=script, capture_output=True, text=True), self.host, self.manual)
+        return _checked(lambda: subprocess.run(["timeout", "--foreground", str(int(timeout)), *words, self.host, "bash", "-s"],
+                                               input=script, capture_output=True, text=True), self.host, self.manual, _SCRIPT_LOST)
 
     def transfer(self, local, remote, *, pull=False, include=(), timeout=TRANSFER_WAIT_S):
         remote_spec = self.host + ":" + remote
         endpoints = [remote_spec, str(local)] if pull else [str(local), remote_spec]
-        return _checked(_run_transfer([*_rsync_words(include), "-e", shlex.join(self._words()), *endpoints],
-                                      timeout=timeout, env=self._agent()), self.host, self.manual, _TRANSFER_LOST)
+        return _checked(lambda: _run_transfer([*_rsync_words(include), "-e", shlex.join(self._words()), *endpoints],
+                                              timeout=timeout, env=self._agent()), self.host, self.manual, _TRANSFER_LOST)
 
 
 class LocalShell:

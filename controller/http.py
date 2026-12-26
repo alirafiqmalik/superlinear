@@ -111,6 +111,8 @@ def _campaign_reply(campaign, req):
     if host and campaign["state"] not in campaign_lifecycle.CAMPAIGN_TERMINAL:
         # What the lane found last, not stored: the note goes away when the login opens, and no attempt is used.
         campaign["login"] = cluster_access.closed_message(host) if cluster_access.known_closed(host) else None
+        if clusters.laneless(campaign["spec"]["backend"]):
+            campaign["login"] = f"The cluster {host} is not configured, so the campaign waits until it is configured again."
     return {"campaign": campaign}
 
 

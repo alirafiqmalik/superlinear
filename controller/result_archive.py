@@ -337,12 +337,9 @@ def process(adapter_for, *, upload=False, due_only=False):
     with _exclusive("drive.lock" if upload else "staging.lock") as available:
         if not available:
             return
-        closed = set()
         for record in store.archive_queue(states, due_only=due_only):
             try:
                 campaign = store.worker_read(record["campaign_id"])
-                if campaign["spec"]["backend"]["ssh_host"] in closed:
-                    continue
                 adapter = adapter_for(campaign)
                 if upload:
                     _deliver(adapter, campaign, record)
@@ -354,8 +351,8 @@ def process(adapter_for, *, upload=False, due_only=False):
                         raise contract.CampaignError("the attempt is not ready for staging")
                     _stage(adapter, campaign, task, record)
             except cluster_access.LoginClosed:
-                # The record keeps its state and its retry time. Records of other clusters go on.
-                closed.add(campaign["spec"]["backend"]["ssh_host"])
+                # The record keeps its state and its retry time. The other records of the lane need the same login.
+                break
             except Exception as exc:
                 from controller.drive_transfer_remote import DriveTransferError, CODES
                 message = ("Drive unverified, retaining all copies" if upload else
@@ -483,18 +480,15 @@ def reclaim_verified(adapter_for):
     live = campaigns.settings()
     if not live["automatic_reclaim"]:
         return
-    closed = set()
     for record in store.archive_queue(("verified", "local_verified"), due_only=True):
         campaign = store.read(record["campaign_id"])
-        if campaign["spec"]["backend"]["ssh_host"] in closed:
-            continue
         retention = campaign["spec"]["backend"]["managed_storage"]["drive"]["retention_seconds"]
         if campaign["state"] not in CAMPAIGN_TERMINAL or time.time() < record["updated"] + retention:
             continue
         try:
             reclaim(campaign, record["task_id"], record["attempt"], live=live, adapter=adapter_for(campaign), apply=True)
         except cluster_access.LoginClosed:
-            closed.add(campaign["spec"]["backend"]["ssh_host"])
+            break
         except Exception as exc:
             store.update_archive(record, record["state"], error=f"Unity copy retained: {exc}")
 

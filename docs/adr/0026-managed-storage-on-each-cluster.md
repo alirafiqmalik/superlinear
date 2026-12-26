@@ -31,6 +31,6 @@ On this file system, the normal file system query gives the project limit of all
 
 ## Consequences
 
-- Two clusters can measure the same free bytes at the same time. Each acceptance then reads the reservations of its pools again under `bundle_storage.lock` and compares them with its measurement, so only one of them can take the last free bytes. Space that other programs use is still limited only by the file system.
+- Two clusters can measure the same free bytes at the same time. Each acceptance, asset import, and replacement of a lost asset then reads the reservations of its pools again under `bundle_storage.lock` and compares them with its measurement, so only one of them can take the last free bytes. Space that other programs use is still limited only by the file system.
 - An operator removes old run files and assets on these clusters. The controller only adds files there.
 - Assets of these clusters have no Drive backup.
