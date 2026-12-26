@@ -210,12 +210,22 @@ def _requested_lane(declaration):
     return clusters.lane(clusters.find(declaration["cluster"]) if named else None)
 
 
+def _shared_drive():
+    """The Drive for the results of a cluster without managed storage: the one of the default cluster, or {}.
+    The controller sends the results itself, so it needs its own rclone remote, and the cluster needs no credential."""
+    if not clusters.current():
+        return {}
+    with clusters.lane():
+        drive = managed_storage.parse(settings()["managed_storage"]).get("drive", {})
+    return {"drive": drive} if drive.get("rclone_remote") else {}
+
+
 def plan(raw):
     with _requested_lane(raw):
         backend = settings()
         planned = planner.plan(raw, backend)
         managed = managed_storage.parse(backend["managed_storage"])
-        planned["result_storage"] = managed_storage.destination(managed, raw)
+        planned["result_storage"] = managed_storage.destination(managed or _shared_drive(), raw)
         if managed:
             specification = contract.validate(raw)
             _, _, assets = managed_storage.declaration(managed, specification, planned["bundle"]["size_bytes"])
@@ -292,9 +302,12 @@ def _accept(specification, bundle, request_hash):
             locations = storage_placement.parse_locations(backend.pop("storage_locations"))
             managed = managed_storage.parse(backend.pop("managed_storage"))
             backend.pop("storage_index", None)
-            destination = managed_storage.destination(managed, specification)
+            shared = {} if managed else _shared_drive()
+            destination = managed_storage.destination(managed or shared, specification)
             if not managed:
                 managed_assets.reject_unmanaged(specification)
+                if destination == "gdrive":
+                    backend.update(shared)
             if not backend["account"]:
                 raise contract.CampaignError("configure controller backend account before accepting campaigns")
             budget = contract.validate_storage_bytes(specification)
@@ -448,6 +461,10 @@ def _collect(campaign, task, adapter, successful, archive=None):
             raise contract.Conflict("local result differs from the verified snapshot")
     metadata = {"files": artifacts, "controller_files": diagnostics,
                 "missing": missing, "hardware": hardware, "attempt": task["attempt"], "job_id": task["job_id"]}
+    if artifacts and "drive" in campaign["spec"]["backend"]:
+        # Before the task completes, so a restart in between cannot lose the upload.
+        store.request_archive(campaign["id"], task["task_id"], task["attempt"], state="local", manifest=[
+            {**{key: item[key] for key in ("path", "size_bytes", "sha256")}, "cluster": clusters.current()} for item in artifacts])
     step = lifecycle.delivered(metadata, successful=successful)
     store.record_transition(campaign["id"], task["task_id"], step.state, **step.fields)
 

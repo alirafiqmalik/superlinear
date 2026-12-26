@@ -123,7 +123,7 @@ Set `project_id` and optional `result_storage` on each campaign. Acceptance free
 | `gdrive` | Requires a configured Drive folder. Reads verify each requested object against its frozen receipt. |
 | `local` | Keeps verified files on the controller host. Needs no Drive credentials or connectivity. |
 
-Omit `managed_storage.drive` for a local-only setup, or supply only `retention_seconds`. Unmanaged campaigns keep local retrieval and reject explicit `gdrive`.
+Omit `managed_storage.drive` for a local-only setup, or supply only `retention_seconds`. On the default cluster, unmanaged campaigns keep local retrieval and reject explicit `gdrive`. On another cluster, they [use the same Drive](guides/clusters.md#results-in-google-drive).
 
 ## Transfers and recovery
 

@@ -40,7 +40,8 @@ def validate_drive(raw):
 
 def _layout(campaign):
     """The pinned rclone remote, Drive root and project when this campaign froze the layout route, else None."""
-    policy = campaign["spec"]["backend"]["managed_storage"]["drive"]
+    backend = campaign["spec"]["backend"]
+    policy = backend["drive"] if "drive" in backend else backend["managed_storage"]["drive"]
     remote = policy.get("rclone_remote")
     if remote is None:
         return None
@@ -137,8 +138,13 @@ def _staging_budget(campaign, record, results, adapter, actual):
         return remaining + additional
 
 
+def _stored(campaign):
+    """Where the results of a campaign with managed storage are final: local, gdrive, or None for an old campaign."""
+    return campaign["spec"]["backend"].get("managed_storage", {}).get("result_storage")
+
+
 def _final_on_controller(campaign):
-    return campaign["spec"]["backend"]["managed_storage"].get("result_storage") == "local"
+    return _stored(campaign) == "local"
 
 
 def _cause(exc):
@@ -237,7 +243,8 @@ def _deliver_layout(campaign, record, layout):
     """The layout module uploads, verifies and records each row, saving after each step. Never fall back to the API."""
     from controller import drive_layout
     remote, root, project = layout
-    local = _local(record)
+    # Without managed storage, the results are where the Worker collected them, and they stay there.
+    local = store.root(campaign["id"]) / "results" / record["task_id"] if "drive" in campaign["spec"]["backend"] else _local(record)
     for item in record["manifest"]:
         _verify(local / item["path"], item)
     drive_layout.deliver(remote, root, project, campaign["id"], record["task_id"], record["attempt"],
@@ -333,7 +340,7 @@ def process(adapter_for, *, upload=False, due_only=False):
                 adapter = adapter_for(campaign)
                 if upload:
                     _deliver(adapter, campaign, record)
-                    if campaign["spec"]["backend"]["managed_storage"].get("result_storage") == "gdrive":
+                    if _stored(campaign) == "gdrive":
                         _discard_transfer(record)
                 else:
                     task = next(t for t in campaign["tasks"] if t["task_id"] == record["task_id"])
@@ -356,7 +363,7 @@ def process(adapter_for, *, upload=False, due_only=False):
 def run(stop, adapter_for, mode):
     while not stop.is_set():
         try:
-            if cluster_access.login_closed():
+            if mode != "drive" and cluster_access.login_closed():
                 pass
             elif mode == "checkpoints":
                 with _exclusive("checkpoints.lock") as available:

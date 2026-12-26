@@ -193,7 +193,7 @@ def read(identity, *, include_files=False):
     with _read() as con:
         value = _campaign(con, identity, "*")
         spec = value["spec"]
-        if spec.get("backend", {}).get("managed_storage"):
+        if spec.get("backend", {}).keys() & {"managed_storage", "drive"}:
             value["result_archives"] = [_archive(row) for row in con.execute(
                 "SELECT * FROM result_archives WHERE campaign_id=? ORDER BY task_id,attempt", (identity,))]
         if "tasks" not in spec:
@@ -362,13 +362,14 @@ def _archive(row):
     return {**dict(row), "manifest": json.loads(row["manifest"])}
 
 
-def request_archive(identity, task_id, attempt):
-    """A terminal observation fences the next attempt until the snapshot is safe locally."""
+def request_archive(identity, task_id, attempt, *, state="pending", manifest=()):
+    """A terminal observation fences the next attempt until the snapshot is safe locally. Results that the
+    controller already collected and verified start as "local", with their receipts."""
     key = identity, task_id, attempt
     with _write() as con:
         con.execute("INSERT OR IGNORE INTO result_archives(campaign_id,task_id,attempt,state,manifest,staged_bytes,updated) "
-                    "VALUES(?,?,?,'pending','[]',0,?)",
-                    (*key, time.time()))
+                    "VALUES(?,?,?,?,?,0,?)",
+                    (*key, state, json.dumps(list(manifest)), time.time()))
         return _archive(con.execute(
             "SELECT * FROM result_archives WHERE campaign_id=? AND task_id=? AND attempt=?", key).fetchone())
 

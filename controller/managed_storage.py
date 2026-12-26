@@ -117,7 +117,9 @@ def destination(config, spec):
     if choice == "gdrive" and not configured:
         raise contract.CampaignError("Google Drive is not configured for result storage")
     if choice == "auto":
-        return "gdrive" if configured else "local"
+        choice = "gdrive" if configured else "local"
+    if choice == "gdrive" and config["drive"].get("rclone_remote"):
+        _layout_project(spec)
     return choice
 
 
@@ -127,8 +129,6 @@ def declaration(config, spec, bundle_size):
     if scratch_bytes is None or scratch_bytes < bundle_size:
         raise contract.CampaignError(f"storage_bytes must be declared and cover the {bundle_size}-byte bundle")
     result_bytes = contract._positive(spec.get("result_bytes"), "result_bytes", 2**63 - 1)
-    if config["drive"].get("rclone_remote") and spec.get("result_storage") != "local":
-        _layout_project(spec)
     assets = managed_assets.resolve(config.get("assets", {}), spec, config=config)
     managed_assets.require_pins(spec, assets)
     closed = {config[role]["path"]: role for role in ("home", "pi") if not config[role]["eligible"]}

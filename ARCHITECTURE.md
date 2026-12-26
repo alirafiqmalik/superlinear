@@ -80,7 +80,7 @@ See [states](docs/backend-campaigns.md#task-and-campaign-states) and [failure an
 
 Each configured cluster has a lane: its own settings, Catalog, limits, `campaigns.lock`, Worker, Stagers, and archive threads. So a cluster that does not answer delays no other cluster.
 [`clusters.lane`](controller/clusters.py) sets the cluster that a thread serves. The settings, locks, and journal queries for work follow it. The frozen SSH alias of a campaign selects its lane.
-Lanes share the journal, the bundle objects, the activity log, and Google Drive. While the login to a cluster with a [manual login](docs/guides/ssh-access.md#use-a-cluster-with-a-manual-login) is closed, its lane waits. See [ADR 0023](docs/adr/0023-one-lane-for-each-cluster.md).
+Lanes share the journal, the bundle objects, the activity log, and Google Drive. While the login to a cluster with a [manual login](docs/guides/ssh-access.md#use-a-cluster-with-a-manual-login) is closed, its lane waits, except for uploads to Google Drive. See [ADR 0023](docs/adr/0023-one-lane-for-each-cluster.md).
 
 ## Worker pass
 
@@ -175,6 +175,7 @@ The separate [telemetry archive](docs/guides/operate.md#collect-telemetry) under
 A Stager checks asset verification stamps. Each compute allocation checks the full digest.
 The Worker checks the scratch lease against the task walltime before submission.
 Archive threads preserve checkpoints, retrieve results, and publish them on the controller host or Google Drive. Task completion and Drive verification have separate receipts. A task can finish before Drive verification.
+A cluster without managed storage uses only the last step: the Worker collects the results, and the archive thread sends them to the Drive of the default cluster. See [ADR 0025](docs/adr/0025-send-results-of-each-cluster-through-the-controller.md).
 
 ## Interfaces
 

@@ -8,7 +8,7 @@ This page defines the contract between a project runner and the controller in [m
 | --- | --- |
 | `schema_version` | Integer `1`. |
 | `campaign_id` | 1 to 101 characters (`A-Z`, `a-z`, `0-9`, `.`, `_`, `-`). Names one durable campaign. Use a new ID for new work. |
-| `project_id` | Stable plain identifier, shared across all campaigns of one project. Required when Drive uses a private project layout. |
+| `project_id` | Stable plain identifier, shared across all campaigns of one project. Required when Drive uses a private project layout, on each cluster. |
 | `bundle.path` | Path of an existing local directory on the controller host, at most 256 MiB after exclusions. Use an absolute path. A relative path resolves against the controller working directory. Regular single-link files only. Symbolic links are rejected. |
 | `bundle.exclude` | Optional list of exclusion patterns. Credential names are always excluded. |
 | `storage_bytes` | Integer, at least the bundle size. Peak scratch writes for concurrent tasks and retries (extraction, logs, caches, working outputs, one temporary copy of the largest checkpoint), excluding assets (section 3.3). |

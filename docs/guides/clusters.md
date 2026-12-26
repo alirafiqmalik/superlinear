@@ -52,8 +52,19 @@ curl --fail-with-body 'http://127.0.0.1:8300/api/v1/health'
 The probe reads the partitions, nodes, and limits. `clusters` in the health reply shows the login of each cluster as `automatic`, `open`, or `closed`.
 Then plan a campaign with `"cluster": "delta"`. A plan submits nothing.
 
+## Results in Google Drive
+
+All clusters use one Google Drive: the one in `managed_storage.drive` of the default cluster, if it has an `rclone_remote`. The controller collects the results of a job, verifies them, and sends them to Drive. The cluster needs no Google credential.
+
+- The files are in the [same layout](../managed-campaign-storage.md#project-result-storage) as the results of the default cluster. The `cluster` field in `manifest.json` names the cluster.
+- A campaign needs a `project_id`. To keep its results only on the controller, set `result_storage` to `local`.
+- The controller also keeps its copy of the files, and downloads use this copy.
+- Only the outputs of the last attempt go to Drive.
+- An upload continues while the login to the cluster is closed.
+
 ## Limits
 
+- Some clusters limit the sessions of one login. NCSA permits 10. With the default settings, a lane uses at most 8. Keep `max_concurrent_stagings` at 3 or less on such a cluster.
 - Managed storage, automatic scratch, the Storage index, and telemetry work only on the default cluster. Another cluster uses `remote_root` or `storage_locations`.
 - A model class belongs to one cluster. Use a new class for the same work on a different cluster.
 - To stop the use of a cluster, wait until its campaigns end. Stop the controller, and move `clusters/<alias>/` out of the [controller directory](../backend-campaigns.md#state-and-backups).
