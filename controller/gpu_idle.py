@@ -1,4 +1,4 @@
-"""Compute-node GPU idle guard, embedded in the Slurm script (Python 3.7+)."""
+"""Compute-node GPU idle guard, embedded in the Slurm script (Python 3.6+)."""
 
 import csv
 import json

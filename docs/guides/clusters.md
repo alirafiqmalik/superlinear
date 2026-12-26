@@ -37,7 +37,9 @@ The same request changes the settings later. The [settings reference](../backend
 | The account cannot run jobs without a GPU | Set `cpu_partitions` to `[]`. The plan then refuses such a task. |
 | A partition holds more than one GPU model | Put each model of the partition in `gpu_models`, or leave the partition out. |
 
-`expected_gpu_name` and `expected_gpu_memory_mb` are the values that `nvidia-smi` reports in a job. If they differ, the job ends with exit 86 before the command starts, and the [attestation](../../CONTEXT.md#hardware-requests) shows the correct values.
+`expected_gpu_name` and `expected_gpu_memory_mb` are the values that `nvidia-smi` reports in a job. If they differ, the job ends with exit 86 before the command starts, and the `error` of the task gives the reported name or memory.
+
+The programs that the controller adds to a job need `python3` 3.6 or later on the compute node.
 
 ## Check the cluster
 

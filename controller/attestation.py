@@ -3,7 +3,7 @@
 The controller sends the text of this file inside every job script, on the
 standard input of python3, with the declared resources as the only argument.
 On the compute node it runs alone: standard library only, no import from this
-repository, syntax that Python 3.7 accepts. It writes .controller/hardware-<attempt>.json
+repository, and nothing newer than Python 3.6. It writes .controller/hardware-<attempt>.json
 under HPC_OUTPUT_DIR and exits with status 86 when the devices do not match,
 so the job script stops before the scientific command.
 
@@ -82,7 +82,8 @@ def query_devices(environ, run=None, load=None):
     run replaces subprocess.run and load replaces ctypes.CDLL in tests."""
     run = run or subprocess.run
     load = load or ctypes.CDLL
-    p = run(['nvidia-smi', '--query-gpu=index,uuid,name,memory.total,driver_version', '--format=csv,noheader,nounits'], capture_output=True, text=True, check=True, timeout=15)
+    p = run(['nvidia-smi', '--query-gpu=index,uuid,name,memory.total,driver_version', '--format=csv,noheader,nounits'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, check=True, timeout=15)
     rows = list(csv.reader(p.stdout.splitlines(), skipinitialspace=True))
     visible_cuda = environ.get('CUDA_VISIBLE_DEVICES', '').split(',')
     if any(value.startswith('MIG-') for value in visible_cuda):
@@ -149,7 +150,7 @@ def verify(request, environ, gpus, query=None):
         if reason == 'name':
             raise ValueError('GPU model mismatch: ' + gpu['name'])
         if reason == 'memory':
-            raise ValueError('GPU memory mismatch')
+            raise ValueError('GPU memory mismatch: ' + str(gpu['memory_mb']) + ' MiB')
         if reason == 'uuid':
             raise ValueError('physical GPU UUID mismatch')
         gpus.append(gpu)
