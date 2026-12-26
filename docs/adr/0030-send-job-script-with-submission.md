@@ -6,6 +6,6 @@ The Worker formerly sent a job script in a separate remote command under `campai
 
 One remote command now takes the receipt lock, reads the script from standard input, and verifies its length. It publishes the script by rename, then calls `sbatch`. A short write leaves the previous file intact and returns proof that `sbatch` did not run.
 
-A confirmed SSH connection or DNS failure before the remote command starts lets the controller retry. A multiplexed session error leaves the outcome uncertain even if SSH then fails to connect again. A dropped connection without a reply can happen on either side of `sbatch`. The attempt stays uncertain. The Worker can recover it from a receipt or a Slurm observation. The start marker still fences withdrawals.
+An SSH exit of 255 with empty stdout lets the controller retry at the normal interval when stderr shows only DNS failure, one or more TCP connection failures, or a failure identified as occurring during the SSH banner exchange. OpenSSH exchanges the banner before authentication. Bare close, reset, and timeout diagnostics can also come from packet handling after login, so they leave the attempt uncertain. A multiplexed session error leaves the outcome uncertain even if SSH then fails to connect again. The Worker can recover an uncertain attempt from a receipt or a Slurm observation. The start marker still fences withdrawals.
 
 Preparing the script in a separate command outside the campaign lock would still require two remote calls and a check that the script belongs to the current intent.
