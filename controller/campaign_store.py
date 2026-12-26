@@ -169,9 +169,12 @@ def _event(connection, campaign_id, task_id, kind, payload=None):
 _GRANTED = "(SELECT json_extract(a.receipt,'$.granted') FROM attempts a WHERE a.campaign_id=t.campaign_id AND a.task_id=t.task_id AND a.attempt=t.attempt) AS granted"
 
 
-# The first attempt of the task that Slurm got with a time limit below the declared one, or None.
-_SHORTENED = ("(SELECT MIN(a.attempt) FROM attempts a WHERE a.campaign_id=t.campaign_id AND a.task_id=t.task_id AND a.state!='rejected'"
-              " AND json_extract(a.receipt,'$.granted.walltime_seconds')<json_extract(t.spec,'$.resources.walltime_seconds')) AS shortened")
+# The first attempt of the task that ended with TIMEOUT at a granted limit below the declared one, or None.
+# The same rule as lifecycle.ran_out_of_shorter_limit for an attempt with a record.
+_SHORTENED = ("(SELECT MIN(a.attempt) FROM attempts a WHERE a.campaign_id=t.campaign_id AND a.task_id=t.task_id"
+              " AND json_extract(a.observation,'$.state')='TIMEOUT'"
+              " AND json_extract(a.receipt,'$.granted.walltime_seconds')<json_extract(t.spec,'$.resources.walltime_seconds')"
+              " AND json_extract(a.observation,'$.elapsed_seconds')+60>=json_extract(a.receipt,'$.granted.walltime_seconds')) AS shortened")
 
 
 def _decode(row):

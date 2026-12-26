@@ -233,6 +233,8 @@ def test_an_attempt_without_a_record_keeps_the_older_rule():
     assert lifecycle.ran_out_of_shorter_limit(older, timeout)
     assert not lifecycle.ran_out_of_shorter_limit({**older, "granted": {"walltime_seconds": 3600, "partitions": ["gpu"]}}, timeout)
     assert lifecycle.ran_out_of_shorter_limit({**older, "granted": {"walltime_seconds": 900, "partitions": ["gpu"]}}, timeout)
+    lower = {**timeout, "elapsed_seconds": 600}
+    assert not lifecycle.ran_out_of_shorter_limit({**older, "granted": {"walltime_seconds": 900, "partitions": ["gpu"]}}, lower)
 
 
 def test_a_cancelled_task_does_not_say_that_it_starts(limited):
@@ -299,7 +301,8 @@ def test_the_survey_time_is_the_time_before_the_remote_read(tmp_data_dir):
             self.inside = now()
             return {"observed_at": now(), "partitions": {}}
     adapter = Adapter()
-    assert catalog.refresh(adapter)["observed_at"] <= adapter.inside
+    value = catalog.refresh(adapter)
+    assert value["survey_started_at"] <= adapter.inside < value["observed_at"]
 
 
 def test_a_refused_submission_leaves_its_hours_to_the_next_job(limited):
@@ -351,3 +354,48 @@ def test_the_short_attempt_does_not_use_up_an_attempt(limited, monkeypatch):
     slurm.end("NODE_FAIL", 60)
     tick(slurm)
     assert task("one")["state"] == "waiting" and task("one")["attempt"] == 2
+
+
+def test_hours_stay_used_when_the_journal_fails_after_slurm_accepted(limited, monkeypatch):
+    slurm = Slurm()
+    leave(1)
+    campaign(limited, "big", 3600)
+    campaign(limited, "small", 1800)
+    record = store.record_submission
+    def fails_for_big(identity, *args):
+        if identity == "big":
+            raise OSError("disk full")
+        return record(identity, *args)
+    monkeypatch.setattr(store, "record_submission", fails_for_big)
+    tick(slurm)
+    assert [name for name, _, _ in slurm.jobs] == ["t0"] and "allocation" in task("small")["error"]
+
+
+def test_a_withdrawn_short_intent_does_not_end_the_shorter_limit(limited, monkeypatch):
+    earlier_runs(monkeypatch, *[600] * 5)
+    slurm = Slurm()
+    leave(0.3)
+    campaign(limited, "one", 3600)
+    submit = slurm.submit
+    slurm.submit = lambda *_: (_ for _ in ()).throw(RuntimeError("connection lost"))
+    tick(slurm)
+    step = lifecycle.withdrawn({"outcome": "withdrawn"}, cancelling=False, now=0)
+    on("delta", store.record_transition, "one", "t0", step.state, **step.fields)
+    slurm.submit = submit
+    tick(slurm)
+    assert slurm.jobs == [("t0", 900, ["gpuA100x4", "gpuA40x4"])] and task("one")["shortened"] is None
+
+
+def test_a_job_that_is_pending_again_has_no_first_run():
+    first = {"job_id": "1", "state": "RUNNING", "observed_at": "2026-01-01T12:00:00+00:00", "seen_at": "2026-01-01T12:00:00+00:00"}
+    before = {"state": "running", "attempt": 1, "observation": first, "spec": {"resources": HOUR}}
+    requeued = {"job_id": "1", "state": "PENDING", "observed_at": "2026-01-01T13:00:00+00:00"}
+    step = lifecycle.observed(before, requeued, cancelling=False, max_attempts=1, now=0).step
+    assert step.state == "accepted" and "seen_at" not in step.fields["observation"]
+
+
+def test_an_older_catalog_uses_the_time_of_its_observation():
+    started = {**OBSERVED, "survey_started_at": "2026-01-01T11:00:00+00:00"}
+    seen = [attempt({"state": "RUNNING", "seen_at": "2026-01-01T11:30:00+00:00"})]
+    assert allocation.free_hours(OBSERVED, SETTINGS, lambda survey: seen) == 238
+    assert allocation.free_hours(started, SETTINGS, lambda survey: seen) == 237

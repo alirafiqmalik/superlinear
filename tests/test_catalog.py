@@ -157,7 +157,7 @@ def test_refresh_runs_the_unchanged_survey_and_stores_atomically(tmp_data_dir):
     value = catalog.refresh(adapter)
     assert hashlib.sha256(SURVEY_COMMAND.encode()).hexdigest() == "3d6e6f75c0e7ab370f1661eaba1bd98be5f3dfd7120a7b7fb428046077136443"
     assert rec.calls == [(SURVEY_COMMAND, 150, None)]
-    assert {k: v for k, v in value.items() if k != "observed_at"} == EXPECTED
+    assert {k: v for k, v in value.items() if k not in ("observed_at", "survey_started_at")} == EXPECTED
     assert catalog.path().read_text() == json.dumps(value, indent=2, sort_keys=True) + "\n"
     assert stat.S_IMODE(catalog.path().stat().st_mode) == 0o600
     assert list(catalog.path().parent.glob("*.tmp")) == []
@@ -206,7 +206,7 @@ def test_probe_route_answers_the_refreshed_catalog(tmp_data_dir, monkeypatch):
     body = json.loads(response.body)
     assert response.status == 200
     assert set(body) == {"catalog"}
-    assert {k: v for k, v in body["catalog"].items() if k != "observed_at"} == EXPECTED
+    assert {k: v for k, v in body["catalog"].items() if k not in ("observed_at", "survey_started_at")} == EXPECTED
     assert catalog.load() == body["catalog"]
 
 

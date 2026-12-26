@@ -74,10 +74,10 @@ def parse(text, account, qos=""):
 
 def refresh(adapter):
     """Survey the cluster through the adapter, store the Catalog, and return it.
-    A failed survey raises and leaves the stored Catalog as it was. observed_at is the time before the remote read,
-    so a job that the controller sees later is not in this survey."""
+    A failed survey raises and leaves the stored Catalog as it was. survey_started_at is the time before the
+    remote read, so a job that the controller sees later is not in this survey."""
     started = datetime.now(timezone.utc).isoformat()
-    value = {**adapter.probe(), "observed_at": started}
+    value = {**adapter.probe(), "survey_started_at": started}
     paths.write_json(path(), value)
     return value
 

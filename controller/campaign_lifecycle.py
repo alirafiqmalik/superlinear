@@ -110,13 +110,14 @@ def _retryable(observation, pool):
 def ran_out_of_shorter_limit(task, observation):
     """The job reached a time limit that the controller made shorter than the declared one to fit the allocation.
     "granted" is the time limit that the submission intent recorded. A lower limit of Slurm uses up attempts.
-    A task gets a shorter limit only once, so this occurs only once for each task.
+    After it, the task gets only its declared limit, so this occurs only once for each task.
     An attempt from before version 0.38.1 has no record, so a TIMEOUT before the declared limit counts."""
     if observation["state"] != "TIMEOUT":
         return False
     declared = task["spec"]["resources"]["walltime_seconds"]
     if task.get("granted"):
-        return task["granted"]["walltime_seconds"] < declared
+        granted = task["granted"]["walltime_seconds"]
+        return granted < declared and observation.get("elapsed_seconds", 0) + 60 >= granted
     return 0 < observation.get("elapsed_seconds", 0) < declared
 
 
@@ -130,9 +131,9 @@ def observed(task, observation, *, cancelling, max_attempts, now, pool=False):
     before = task.get("observation") or {}
     observation = {**observation, "fetch_attempts": before.get("fetch_attempts", 0)}
     state = observation["state"]
-    seen_at = before.get("seen_at") or state in SLURM_RUNNING | SLURM_TERMINAL and observation.get("observed_at")
+    seen_at = state in SLURM_RUNNING | SLURM_TERMINAL and (before.get("seen_at") or observation.get("observed_at"))
     if seen_at:
-        # The first time that the job ran or ended, in controller UTC. A later observation does not change it.
+        # The first time that the job ran or ended, in controller UTC. A job that is pending again has none.
         observation["seen_at"] = seen_at
     job = {"job_id": observation["job_id"], "observation": observation}
     if task["state"] == UNCERTAIN:

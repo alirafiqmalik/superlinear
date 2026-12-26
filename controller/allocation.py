@@ -99,7 +99,7 @@ def free_hours(observed, settings, attempts):
     remaining = [row["remaining_hours"] for row in report(observed, settings) if row.get("resource") == "billing"]
     if not remaining:
         return None
-    survey = observed["observed_at"]
+    survey = observed.get("survey_started_at") or observed["observed_at"]
     return min(remaining) - sum(_cost(attempt, observed, settings) for attempt in attempts(survey) if not _in_survey(attempt, survey))
 
 

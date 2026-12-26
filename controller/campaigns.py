@@ -758,6 +758,9 @@ def tick(identity=None, adapter=None, clock=None, stop=None):
                             break
                         _resolved(campaign, "scratch_lease")
                     task = _intent(campaign, task, placement)
+                    if free_hours is not None:
+                        # The hours stay used unless Slurm proves that it made no job.
+                        free_hours -= hours
                     admission_attempts += 1
                     try:
                         receipt = slurm.submit(campaign, task, placement)
@@ -767,8 +770,9 @@ def tick(identity=None, adapter=None, clock=None, stop=None):
                     store.record_submission(campaign["id"], task["task_id"], task["attempt"], receipt, step)
                     if step.state == lifecycle.WAITING:
                         refused.add(placement["qos"])
+                    if free_hours is not None and step.state in (lifecycle.WAITING, lifecycle.REJECTED):
+                        free_hours += hours
                     if step.state in lifecycle.ACTIVE:
-                        free_hours = free_hours if free_hours is None else free_hours - hours
                         admission_progress += 1
                         running += 1
                         active[placement["qos"]].update(requested)
