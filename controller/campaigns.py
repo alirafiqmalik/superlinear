@@ -15,6 +15,7 @@ import stat
 import subprocess
 import threading
 import time
+from unicodedata import category
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from pathlib import Path
@@ -912,9 +913,11 @@ def close_uncertain(identity, task_id, attempt, operator, reason, adapter=None):
     contract.safe_id(task_id, "task_id")
     if type(attempt) is not int or attempt < 1:
         raise ValueError("attempt must be a positive integer")
-    for label, value in (("operator", operator), ("reason", reason)):
+    for label, value, limit in (("operator", operator, 100), ("reason", reason, 500)):
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"{label} is required")
+        if len(value) > limit or any(category(char) in ("Cc", "Cf", "Cs") for char in value):
+            raise ValueError(f"{label} must have at most {limit} characters and contain no control characters")
     with clusters.lane(store.cluster_of(identity)):
         campaign = store.read(identity)
         task = next((row for row in campaign["tasks"] if row["task_id"] == task_id), None)

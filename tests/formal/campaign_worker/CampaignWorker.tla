@@ -217,7 +217,6 @@ Withdraw(t) ==
 CloseUncertain(t) ==
     /\ lock = "free" /\ pc = "idle"
     /\ task[t].state = "uncertain" /\ CurrentJob(t) = {}
-    /\ task[t].attempt < MaxAttempts \/ campaign[CampaignOf[t]] = "cancelling"
     /\ task' = [task EXCEPT ![t].state = IF campaign[CampaignOf[t]] = "cancelling" THEN "done" ELSE "waiting"]
     /\ inflight' = inflight \ {<<t, task[t].attempt>>}
     /\ UNCHANGED <<campaign, jobs, memory>>
@@ -305,6 +304,7 @@ Admissible(t) ==
 Intent(t) ==
     /\ pc = "admit" /\ cur = CampaignOf[t] /\ snap = "open"
     /\ task[t].state = "waiting"
+    /\ task[t].attempt < MaxAttempts
     /\ staged[cur]
     /\ Admissible(t)
     /\ task' = [task EXCEPT ![t] = [state |-> "submitting", attempt |-> @.attempt + 1, jobKnown |-> FALSE]]
@@ -315,8 +315,8 @@ Intent(t) ==
 NewJob(t) == [task |-> t, attempt |-> task[t].attempt, status |-> "live"]
 
 (* The same remote shell holds the receipt lock across SendScript and  *)
-(* Submit. Only its explicit short-script reply proves sbatch cannot   *)
-(* run. A lost reply can leave a shell with all the script bytes.       *)
+(* Submit. An explicit script-write failure or a failed SSH connect    *)
+(* proves sbatch did not run. Other lost replies leave it uncertain.   *)
 SendScript ==
     /\ pc = "intent"
     /\ \/ /\ pc' = "script_ready" /\ UNCHANGED <<inflight, reply>>
@@ -326,14 +326,16 @@ SendScript ==
     /\ UNCHANGED <<task, campaign, jobs, lock, todo, reconciled, cur, snap, cand, counted, running, cancelOf, looks, staging>>
 
 (* SlurmAdapter.submit: sbatch can still create the job after a lost    *)
-(* reply. An explicit refusal proves rejection. A full submit limit    *)
+(* reply. A refusal is final after the withdrawal marker is set.      *)
 (* proves that no job exists and a later try can succeed ("waiting").  *)
 Submit ==
     /\ pc = "script_ready"
     /\ \/ /\ jobs' = jobs \cup {NewJob(cand)} /\ reply' = "accepted" /\ UNCHANGED inflight
        \/ /\ jobs' = jobs \cup {NewJob(cand)} /\ reply' = "lost" /\ UNCHANGED inflight
        \/ /\ inflight' = inflight \cup {<<cand, task[cand].attempt>>} /\ reply' = "lost" /\ UNCHANGED jobs
-       \/ /\ reply' \in {"rejected", "waiting"} /\ UNCHANGED <<jobs, inflight>>
+       \/ /\ reply' = "waiting" /\ UNCHANGED <<jobs, inflight>>
+       \/ /\ reply' = "rejected" /\ UNCHANGED jobs
+          /\ inflight' = inflight \ {<<cand, task[cand].attempt>>}
     /\ pc' = "submitted"
     /\ UNCHANGED <<task, campaign, lock, todo, reconciled, cur, snap, cand, counted, running, cancelOf, looks, staging>>
 

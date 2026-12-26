@@ -24,7 +24,7 @@ A missing receipt does not prove rejection.
 An uncertain attempt remains fenced until there is evidence.
 The Worker searches the queue and accounting by job name to recover jobs that ended before it saw them. See [ADR 0029](0029-reconcile-ended-jobs-after-a-lost-reply.md).
 Since 2026-12-23, a submission that provably created no job returns to `waiting` and uses no attempt.
-Proof is a full submit limit, a connection to the Slurm controller that never opened, or an explicit script-write failure before `sbatch`.
+Proof is a full submit limit, a confirmed connection failure before the remote command or `sbatch` could run, or an explicit script-write failure before `sbatch`.
 
 Since 2026-12-24, the controller can also withdraw an uncertain attempt.
 Before that date, an attempt whose job never reached Slurm held its slot and kept its campaign open without end.
