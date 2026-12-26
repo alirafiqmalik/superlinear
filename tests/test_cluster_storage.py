@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -297,6 +298,56 @@ def test_storage_status_with_closed_login_and_no_measurement(ncsa, monkeypatch):
     shared = report["quota_pools"]["ncsa-work"]
     assert all(shared[key] is None for key in ("at", "total", "used", "free"))
     assert shared["reserved"] == 0 and "No quota measurement available" in shared["note"]
+
+
+def test_busy_quota_cache_does_not_delay_admission(ncsa):
+    location = on("delta", campaigns.settings)["managed_storage"]["scratch"]
+    storage_index.status(pool="ncsa-work")
+    database = campaigns.paths.controller_dir() / "storage-index.db"
+    with contextlib.closing(sqlite3.connect(database)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        checks = []
+        assert on("delta", managed_storage._fit, "scratch", location, 1, {}, None, checks) == ""
+        assert time.monotonic() - started < 0.5
+        assert len(checks) == 1 and checks[0]({}) == ""
+
+
+def test_storage_status_bounds_a_silent_probe_and_backs_off(ncsa, monkeypatch):
+    ncsa.configure(managed_storage={})
+    campaigns.configure({"manual_login": True}, "deltaai")
+    monkeypatch.setattr(cluster_access, "login_closed", lambda: True)
+    _, initial = http("GET", "/api/v1/storage")
+    last = initial["quota_pools"]["ncsa-work"]
+    assert last["at"]
+    monkeypatch.setattr(storage_index, "QUOTA_EVERY_S", 0)
+    monkeypatch.setattr(storage_index, "QUOTA_WAIT_S", 0.1)
+    release = threading.Event()
+    calls = []
+
+    def silent(*args):
+        calls.append(clusters.current())
+        assert release.wait(5)
+        return None
+
+    monkeypatch.setattr(managed_storage, "_quota", silent)
+    try:
+        started = time.monotonic()
+        status, report = http("GET", "/api/v1/storage")
+        assert status == 200 and time.monotonic() - started < 0.5
+        shared = report["quota_pools"]["ncsa-work"]
+        assert "scan" in report and "timed out" in shared["note"]
+        assert (shared["total"], shared["at"]) == (last["total"], last["at"])
+        assert http("GET", "/api/v1/storage")[0] == 200
+        assert calls == ["delta"]
+    finally:
+        release.set()
+    with storage_index._quota_lock:
+        job = storage_index._quota_jobs[campaigns.paths.controller_dir(), "ncsa-work"]
+    job.result(timeout=2)
+    status, report = http("GET", "/api/v1/storage")
+    assert status == 200 and "refresh unavailable" in report["quota_pools"]["ncsa-work"]["note"]
+    assert calls == ["delta"]
 
 
 def lustre_probe(tmp_path, lfs, kind="pi"):
