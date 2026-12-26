@@ -544,7 +544,7 @@ def sacct(args):
     return 0 if record["ok"] else 1
 
 
-TIMESTAMP_KEYS = frozenset({"created_at", "observed_at", "submit", "start", "end"})
+TIMESTAMP_KEYS = frozenset({"created_at", "observed_at", "seen_at", "survey_started_at", "submit", "start", "end"})
 MEASUREMENT_KEYS = frozenset({"elapsed_seconds", "freshness_seconds", "max_rss", "total_cpu", "tres_usage_in_max"})
 HINT_KEYS = frozenset({"pending_reason", "estimated_start", "estimated_start_source"})
 CURSOR_KEYS = frozenset({"cursor", "result_cursor", "next_cursor"})
