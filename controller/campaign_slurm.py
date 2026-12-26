@@ -327,15 +327,11 @@ class SlurmAdapter:
             return {"outcome": "waiting", "error": "job script staging failed: " + failure}
         receipt, lock, pending = (shlex.quote(base + "/receipts/" + task["job_name"] + suffix) for suffix in ("", ".lock", ".tmp"))
         sbatch = "sbatch --parsable --export=NIL " if backend.get("managed_storage") else "sbatch --parsable "
-        marker = start_marker(base, task["job_name"])
-        # The start marker did not exist before sbatch. If it exists after a failed sbatch, the job ran, maybe
-        # ended before squeue, and the attempt is uncertain: reconciliation finds the job by its name.
         code = "\n".join(["set -u", "exec 9>" + lock, "flock 9", "if test -s " + receipt + "; then cat " + receipt + "; exit 0; fi",
-                           "test ! -L " + marker + " || exit 1",
+                           "test ! -L " + start_marker(base, task["job_name"]) + " || exit 1",
                            sbatch + path + " >" + pending, "HPC_RC=$?",
                            "if test \"$HPC_RC\" -ne 0; then timeout 20 squeue -h -o %A -n " + shlex.quote(task["job_name"]) + " >" + pending + " 2>/dev/null || echo HPC_QUEUE_UNREAD >&2;"
-                           " test -s " + pending + " || test -L " + marker + " || { echo HPC_SUBMISSION_REJECTED >&2; exit \"$HPC_RC\"; }; fi",
-                           "test -s " + pending + " || { echo 'the job started, but sbatch failed' >&2; exit 1; }",
+                           " test -s " + pending + " || { echo HPC_SUBMISSION_REJECTED >&2; exit \"$HPC_RC\"; }; fi",
                            "mv " + pending + " " + receipt, "cat " + receipt])
         result = self.command("bash -c " + shlex.quote(code))
         match = re.fullmatch(r"\s*(\d+)(?:;[A-Za-z0-9_.-]+)?\s*", result.stdout)

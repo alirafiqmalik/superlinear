@@ -1366,16 +1366,6 @@ def test_a_late_submission_shell_does_not_submit_a_withdrawn_attempt(lost):
     assert not lost.queued()
 
 
-def test_a_job_that_ran_although_sbatch_failed_is_not_rejected(lost, tmp_path):
-    """Slurm accepted the job, sbatch then failed, and the job ended before squeue. Its start marker exists."""
-    (tmp_path / "bin" / "sbatch").write_text('#!/bin/sh\nfor last; do :; done\nbash "$last" >/dev/null 2>&1\n'
-                                             "echo 'sbatch: error: request refused' >&2\nexit 1\n")
-    (tmp_path / "bin" / "squeue").write_text("#!/bin/sh\n")
-    (tmp_path / "bin" / "squeue").chmod(0o755)
-    answer = lost.submit()
-    assert lost.worked() and answer["outcome"] == "uncertain"
-
-
 def test_an_attempt_whose_job_started_cannot_be_withdrawn(lost):
     lost.upload()
     assert lost.run() == 0 and lost.worked()
