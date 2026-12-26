@@ -5,13 +5,16 @@ Accepted on 2026-12-25. Amends [ADR 0013](0013-content-addressed-campaign-storag
 ## Context
 
 Containers, named models and datasets, and quota checks worked only on the default cluster, because its scratch has a lease, a special quota command, and fixed mount names.
-NCSA Delta and DeltaAI have no lease. They show the quota of an allocation in the normal file system query. Both mount the same work file system, and a file lock of one cluster is visible on the other one.
+NCSA Delta and DeltaAI have no lease. Both mount the same Lustre work file system, and a file lock of one cluster is visible on the other one.
+On this file system, the normal file system query gives the project limit of all pools of disks together: 2,000 GiB. Each pool, hdd and nvme, also has its own limit of 1,000 GiB soft and 1,100 GiB hard. A directory writes to one pool, so the normal query gives two times its real limit.
 
 ## Decision
 
 **The same managed storage, with fewer parts.** Another cluster has `scratch` without a lease and `pi` for assets and staged results. `home` does not exist there. All other code is the same as for the default cluster.
 
 **One asset copy for clusters that share a file system.** They use the same `pi` directory. The file name is the digest, and the existing lock for each digest works across the clusters. The second registration verifies the file and copies nothing. Each cluster keeps its own names, so a change on one cluster does not affect the other.
+
+**The quota is the smallest limit of the directory.** On Lustre, the quota probe also reads the user, group, and project limits with `lfs quota`, each also for the pool of the directory. It uses the limit with the fewest free bytes. A soft limit counts as the limit. If `lfs` gives no answer, the probe fails, so the controller accepts nothing there. Other file systems keep the normal query.
 
 **A pool name stands for one quota on all clusters.** Reservations are counted for each pool name over all lanes. The controller refuses settings that use one name for two different quotas. If the run files and the results use one quota, their needs are added.
 
@@ -21,7 +24,8 @@ NCSA Delta and DeltaAI have no lease. They show the quota of an allocation in th
 
 ## Rejected
 
-- A quota command for each site. The normal query already gives the correct limit.
+- A quota command for each site. `lfs quota` is the same on all Lustre file systems, and it needs no site names.
+- The normal file system query alone. On Lustre it can give more space than the limit of the pool of the directory.
 - One list of assets for all clusters. A container for one CPU type would then appear on clusters that cannot run it.
 - A shared directory without separate names. One operator could change the inputs of a different cluster.
 

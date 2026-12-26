@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from controller import asset_store, attestation, gpu_idle, hardware_class, managed_assets, result_snapshot
+from controller import asset_store, attestation, checkpoint_recovery, gpu_idle, hardware_class, managed_assets, result_snapshot, storage_placement
 from controller.campaign_slurm import script
 
 
@@ -247,7 +247,8 @@ def test_generated_job_script_stops_before_the_scientific_command_on_a_mismatch(
 
 @pytest.mark.parametrize("program", [
     Path(attestation.__file__).read_text(), Path(gpu_idle.__file__).read_text(), Path(result_snapshot.__file__).read_text(),
-    managed_assets._CACHE_PROGRAM, asset_store._DESCRIBE], ids=["attestation", "gpu_idle", "results", "assets", "register"])
+    managed_assets._CACHE_PROGRAM, asset_store._DESCRIBE, storage_placement._PROBE, checkpoint_recovery._REMOTE_PROGRAM],
+    ids=["attestation", "gpu_idle", "results", "assets", "register", "quota", "checkpoints"])
 def test_the_programs_on_a_cluster_run_on_python_3_6(program):
     """The python3 of a cluster can be this old. An error here ends the job before its command starts."""
     tree = ast.parse(program, feature_version=(3, 6))

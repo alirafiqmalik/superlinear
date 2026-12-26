@@ -4,12 +4,14 @@ The clusters are temporary directories (see test_runner_contract). delta and del
 """
 import hashlib
 import json
+import os
+import subprocess
 import sys
 
 import pytest
 
 import worker_pass
-from controller import asset_store, campaign_store as store, campaigns, clusters, managed_storage, result_archive
+from controller import asset_store, campaign_store as store, campaigns, clusters, managed_storage, result_archive, storage_placement
 from controller.campaign_contract import CampaignError, Conflict
 from test_clusters import DELTA, on
 from test_runner_contract import IMAGE, cluster, pin, plan, submit  # noqa: F401
@@ -178,3 +180,49 @@ def test_the_command_line_names_the_cluster(ncsa, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["verified"][0]["name"] == "DATA"
     assert "DATA" in on("delta", campaigns.settings)["managed_storage"]["assets"]
     assert "DATA" not in campaigns.settings()["managed_storage"]["assets"]
+
+
+LFS = """#!/bin/sh
+case "$*" in
+    "project -d "*) echo "7 P $3" ;;
+    "getstripe -d --pool "*) printf 'hdd\\n\\n' ;;
+    "quota -q -p 7 --pool hdd "*) echo "/x 100 1000 1100 - 1 0 0 -" ;;
+    "quota -q -p 7 "*) echo "/x 100 2000 2200 - 1 0 0 -" ;;
+    "quota "*) echo "/x 0 0 0 - 0 0 0 -" ;;
+    *) exit 1 ;;
+esac
+"""
+
+
+def lustre_probe(tmp_path, lfs, kind="pi"):
+    """Run the quota probe in tmp_path as if tmp_path were on Lustre, with lfs as the lfs command."""
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/lfs").write_text(lfs)
+    (tmp_path / "bin/lfs").chmod(0o700)
+    device = tmp_path.stat().st_dev
+    (tmp_path / "mountinfo").write_text(f"1 2 {os.major(device)}:{os.minor(device)} / {tmp_path} rw - lustre fs rw\n")
+    program = storage_placement._PROBE.replace("/proc/self/mountinfo", str(tmp_path / "mountinfo"))
+    return subprocess.run(["python3", "-I", "-c", program, str(tmp_path), str(tmp_path / "pool"), *([kind] if kind else [])],
+                          capture_output=True, text=True, env={"PATH": f"{tmp_path}/bin:/usr/bin:/bin"}, timeout=10)
+
+
+def test_the_probe_reads_the_lustre_quota_of_the_pool_of_the_directory(tmp_path):
+    """The file system query gives the project limit of all pools together, which is two times the limit of one pool."""
+    result = lustre_probe(tmp_path, LFS)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == [str(1000 * 1024), str(100 * 1024), str(900 * 1024)]
+
+
+def test_the_probe_uses_the_hard_lustre_limit_without_a_soft_limit(tmp_path):
+    result = lustre_probe(tmp_path, LFS.replace("100 1000 1100", "100 0 1100"), kind=None)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == [str(1000 * 1024)]
+
+
+@pytest.mark.parametrize("lfs", [LFS.replace('"quota "*)', '"quota -q -u"*) exit 1 ;;\n    "quota "*)'),
+                                 LFS.replace('echo "7 P $3"', "echo"), "#!/bin/sh\nexit 127\n"],
+                         ids=["user quota fails", "unknown project", "no lfs"])
+def test_the_probe_refuses_a_lustre_directory_whose_quota_it_cannot_read(tmp_path, lfs):
+    result = lustre_probe(tmp_path, lfs)
+    assert result.returncode and "the Lustre quota of the directory could not be read" in result.stderr
+

@@ -61,7 +61,7 @@ With [managed storage](../managed-campaign-storage.md), a campaign can use named
 | `scratch` | Source and run files of the campaigns | In `<alias>-controller-workspace`. It has no lease. |
 | `pi` | Named assets and staged results | Clusters that share a file system can use the same directory. Then one copy serves all of them. |
 
-Both directories must exist. `quota_anchor` is a directory that you own and whose file system query (`df`) gives your quota. If both locations use one quota, give them the same `quota_pool`, `quota_anchor`, and `headroom_bytes`. If two clusters share the quota, use the same `quota_pool` name on both. The controller then counts it once.
+Both directories must exist. `quota_anchor` is a directory that you own. The controller reads the free space at each path with the file system query (`df`). On Lustre, it also reads the user, group, and project limits with `lfs quota`, also for the pool of disks of the directory, and uses the smallest one. A soft limit counts as the limit. On NCSA Delta, `df` gives the limit of the hdd and the nvme tier together, and each tier has only half of it. If `lfs` cannot give the limits, the controller accepts no campaign there. If both locations use one quota, give them the same `quota_pool`, `quota_anchor`, and `headroom_bytes`. If two clusters share the quota, use the same `quota_pool` name on both. The controller then counts it once. If both locations use one quota, give them the same `quota_pool`, `quota_anchor`, and `headroom_bytes`. If two clusters share the quota, use the same `quota_pool` name on both. The controller then counts it once.
 
 ```sh
 curl --fail-with-body -X PATCH 'http://127.0.0.1:8300/api/v1/backend?cluster=delta' --data @- <<'JSON'
