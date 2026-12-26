@@ -35,7 +35,7 @@ DEFAULTS = {"ssh_host": "unity", "ssh_identity": "", "manual_login": False, "acc
 # What a cluster other than the default one starts with. Its operator names the account, the partitions, the GPU models,
 # and the storage. The settings in DEFAULT_CLUSTER_ONLY use commands that only the first cluster has.
 NEW_CLUSTER = {**DEFAULTS, "allowed_partitions": [], "cpu_partitions": []}
-DEFAULT_CLUSTER_ONLY = ("managed_storage", "automatic_scratch", "scratch_idle_seconds", "asset_idle_seconds", "automatic_reclaim", "storage_index")
+DEFAULT_CLUSTER_ONLY = ("automatic_scratch", "scratch_idle_seconds", "asset_idle_seconds", "automatic_reclaim", "storage_index")
 MAX_STAGERS = 8
 OBSERVE_BATCH = 200
 SLOW_PASS_SECONDS = 60
@@ -163,6 +163,7 @@ def _configure(changes):
             raise contract.CampaignError(f"{key} must contain partition names")
     if cluster:
         _check_new_cluster(cluster, value)
+    _check_quota_pools(cluster, value)
     for key, minimum, maximum in (("poll_seconds", 15, 3600), ("catalog_max_age_seconds", 60, 86400), ("max_active_tasks", 1, 128), ("max_active_gpus", 1, 128), ("max_new_tasks_per_pass", 1, 128), ("max_concurrent_stagings", 1, MAX_STAGERS), ("admission_budget_seconds", 1, 300), ("retry_backoff_seconds", 1, 86400), ("max_fetch_attempts", 1, 100), ("gpu_idle_limit_seconds", 0, 86400), ("billing_units_per_hour", 1, 10**6)):
         contract._positive(value[key], key, maximum, minimum)
     for key in ("allow_preemptible", "sample_gpu_metrics", "automatic_scratch", "automatic_reclaim", "manual_login"):
@@ -181,9 +182,24 @@ def _check_new_cluster(cluster, value):
     if changed:
         raise contract.CampaignError(f"only the default cluster supports {', '.join(changed)}")
     workspace = cluster + "-controller-workspace"
-    roots = [value["remote_root"], *(location["path"] for location in value["storage_locations"])]
+    managed = value["managed_storage"]
+    roots = [value["remote_root"], *(location["path"] for location in (*value["storage_locations"], *filter(None, [managed.get("scratch")])))]
     if any(root and workspace not in Path(root).parts for root in roots):
         raise contract.CampaignError(f"each storage path of cluster {cluster!r} must be in a directory with the name {workspace}")
+
+
+def _check_quota_pools(cluster, value):
+    """The same pool name on two clusters means one shared quota, whose reservations are counted together."""
+    def anchors(value):
+        managed = value["managed_storage"]
+        locations = [*value["storage_locations"], *(managed[role] for role in ("scratch", "home", "pi") if role in managed)]
+        return {location["quota_pool"]: location["quota_anchor"] for location in locations}
+    mine = anchors(value)
+    for other in {None, *clusters.others()} - {cluster}:
+        with clusters.lane(other):
+            for pool, anchor in anchors(settings()).items():
+                if mine.get(pool, anchor) != anchor:
+                    raise contract.CampaignError(f"another cluster uses the name {pool!r} for a different quota_pool")
 
 
 def slurm_adapter(campaign=None, live=None):
@@ -220,15 +236,22 @@ def _shared_drive():
     return {"drive": drive} if drive.get("rclone_remote") else {}
 
 
+def _managed(backend):
+    """The managed storage of this thread's cluster, with the Drive that all clusters share, or {}."""
+    managed = managed_storage.parse(backend["managed_storage"])
+    return {**managed, **_shared_drive()} if managed else {}
+
+
 def plan(raw):
     with _requested_lane(raw):
         backend = settings()
         planned = planner.plan(raw, backend)
-        managed = managed_storage.parse(backend["managed_storage"])
+        managed = _managed(backend)
         planned["result_storage"] = managed_storage.destination(managed or _shared_drive(), raw)
         if managed:
             specification = contract.validate(raw)
             _, _, assets = managed_storage.declaration(managed, specification, planned["bundle"]["size_bytes"])
+            managed_assets.require_cpu_type(assets, managed_assets.cpu_types(catalog.load(), backend))
             planned["assets"] = managed_assets.public(assets)
         else:
             managed_assets.reject_unmanaged(raw)
@@ -300,7 +323,8 @@ def _accept(specification, bundle, request_hash):
             for key in ("scratch_idle_seconds", "asset_idle_seconds", "automatic_reclaim", "manual_login", "gpu_models", "billing_units_per_hour"):
                 backend.pop(key)
             locations = storage_placement.parse_locations(backend.pop("storage_locations"))
-            managed = managed_storage.parse(backend.pop("managed_storage"))
+            managed = _managed(backend)
+            backend.pop("managed_storage")
             backend.pop("storage_index", None)
             shared = {} if managed else _shared_drive()
             destination = managed_storage.destination(managed or shared, specification)
@@ -315,6 +339,7 @@ def _accept(specification, bundle, request_hash):
                 if locations:
                     raise contract.CampaignError("managed_storage requires empty storage_locations")
                 scratch_bytes, result_bytes, assets = managed_storage.declaration(managed, specification, bundle["size_bytes"])
+                managed_assets.require_cpu_type(assets, managed_assets.cpu_types(catalog.load(), backend))
                 command = slurm_adapter(live=backend).command
                 managed_assets.require_unity(command, assets)
                 if automatic:

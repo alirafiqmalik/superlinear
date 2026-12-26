@@ -92,8 +92,7 @@ def resolve(catalog, specification, *, config=None):
         if type(size) is not int or size <= 0 or lengths.setdefault(digest, size) != size:
             raise CampaignError(f"invalid managed asset size for {name}")
         record = dict(name=name, kind=kind, sha256=digest, size_bytes=size)
-        if asset.get("format"):
-            record["format"] = asset["format"]
+        record.update({key: asset[key] for key in ("format", "cpu_type") if asset.get(key)})
         if asset.get("source") == "unity":
             record["unity_root"] = config[asset.get("location", "pi")]["path"]
         else:
@@ -114,6 +113,19 @@ def require_pins(specification, assets):
     for asset in assets:
         if pins[asset["name"]] != asset["sha256"]:
             raise Conflict(f"managed asset {asset['name']} catalog digest differs from asset_sha256")
+
+
+def cpu_types(observed, settings):
+    """The CPU types of the nodes that the controller uses. A cluster can also have service nodes of another type."""
+    used = {*settings["allowed_partitions"], *settings["cpu_partitions"]}
+    return {node["cpu_type"] for node in observed.get("nodes", []) if node.get("cpu_type") and used.intersection(node["partitions"])}
+
+
+def require_cpu_type(assets, types):
+    """Refuse a program for another CPU type than the nodes of this cluster have."""
+    for asset in assets:
+        if types and asset.get("cpu_type", next(iter(types))) not in types:
+            raise CampaignError(f"managed asset {asset['name']} is for {asset['cpu_type']} CPUs, and this cluster has {', '.join(sorted(types))}")
 
 
 def require_sources(assets):
@@ -150,7 +162,7 @@ def path(root, asset):
 
 _CACHE_PROGRAM = """\
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 import json
@@ -238,13 +250,15 @@ def receive(stream, size, origin):
     if origin.read(1):
         raise ValueError("asset source exceeds the pin")
 
+@contextmanager
 def open_origin():
     if operation == "upload":
-        return nullcontext(sys.stdin.buffer)
-    stream = os.fdopen(os.open(source[0], read_flags), "rb")
-    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-        raise ValueError("asset source is not a regular file")
-    return stream
+        yield sys.stdin.buffer
+        return
+    with os.fdopen(os.open(source[0], read_flags), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("asset source is not a regular file")
+        yield stream
 
 def evict(digest, size):
     try:

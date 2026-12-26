@@ -270,16 +270,21 @@ def test_a_cancel_uses_the_lock_of_the_cluster_of_the_campaign(delta):
     assert clusters.current() is None
 
 
-def test_storage_of_two_clusters_with_the_same_pool_name_is_counted_apart(delta, setup, monkeypatch):
+def test_a_pool_name_stands_for_one_quota_on_all_clusters(delta, setup, monkeypatch):
     spec, _ = setup
-    place = {"quota_pool": "work", "headroom_bytes": 0, "job_io": True}
-    campaigns.configure({"storage_locations": [{**place, "path": "/work/pi_test/controller", "quota_anchor": "/work/pi_test"}]})
-    campaigns.configure({"storage_locations": [{**place, "path": DELTA["remote_root"], "quota_anchor": "/work/example"}]}, "delta")
+
+    def place(pool, root, anchor):
+        return {"storage_locations": [{"quota_pool": pool, "headroom_bytes": 0, "job_io": True, "path": root, "quota_anchor": anchor}]}
+    campaigns.configure(place("work", "/work/pi_test/controller", "/work/pi_test"))
+    with pytest.raises(CampaignError, match="another cluster uses the name 'work' for a different quota_pool"):
+        campaigns.configure(place("work", DELTA["remote_root"], "/work/example"), "delta")
+    campaigns.configure(place("ncsa", DELTA["remote_root"], "/work/example"), "delta")
+    with pytest.raises(CampaignError, match="another cluster uses the name 'ncsa'"):
+        campaigns.configure(place("ncsa", "/work/pi_test/controller", "/work/pi_test"))
     monkeypatch.setattr(campaigns.storage_placement, "_free_bytes", lambda command, location: 10_000)
     campaigns.create({**spec, "storage_bytes": 4000})
     campaigns.create({**delta, "storage_bytes": 7000})
-    assert store.storage_reservations() == {"work": 4000}
-    assert on("delta", store.storage_reservations) == {"work": 7000}
+    assert store.storage_reservations() == on("delta", store.storage_reservations) == {"work": 4000, "ncsa": 7000}
     assert store.claim_staging("on-delta", 0, 1.0) and not store.staging_claims()["on-delta"]["mine"]
 
 

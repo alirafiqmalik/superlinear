@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from controller import attestation, gpu_idle, hardware_class
+from controller import asset_store, attestation, gpu_idle, hardware_class, managed_assets, result_snapshot
 from controller.campaign_slurm import script
 
 
@@ -245,9 +245,14 @@ def test_generated_job_script_stops_before_the_scientific_command_on_a_mismatch(
     assert not (output / "ran").exists()
 
 
-@pytest.mark.parametrize("program", [attestation, gpu_idle])
-def test_the_programs_of_each_job_run_on_python_3_6(program):
-    """The python3 of a compute node can be this old. An error here ends the job before its command starts."""
-    tree = ast.parse(Path(program.__file__).read_text(), feature_version=(3, 6))
+@pytest.mark.parametrize("program", [
+    Path(attestation.__file__).read_text(), Path(gpu_idle.__file__).read_text(), Path(result_snapshot.__file__).read_text(),
+    managed_assets._CACHE_PROGRAM, asset_store._DESCRIBE], ids=["attestation", "gpu_idle", "results", "assets", "register"])
+def test_the_programs_on_a_cluster_run_on_python_3_6(program):
+    """The python3 of a cluster can be this old. An error here ends the job before its command starts."""
+    tree = ast.parse(program, feature_version=(3, 6))
     keywords = {keyword.arg for call in ast.walk(tree) if isinstance(call, ast.Call) for keyword in call.keywords}
+    names = {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) for alias in node.names}
+    names |= {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
     assert not keywords & {"capture_output", "text", "missing_ok", "dirs_exist_ok"}
+    assert not names & {"nullcontext", "file_digest", "removeprefix", "removesuffix", "is_relative_to", "fromisoformat"}

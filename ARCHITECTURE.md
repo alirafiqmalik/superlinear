@@ -175,6 +175,7 @@ The separate [telemetry archive](docs/guides/operate.md#collect-telemetry) under
 A Stager checks asset verification stamps. Each compute allocation checks the full digest.
 The Worker checks the scratch lease against the task walltime before submission.
 Archive threads preserve checkpoints, retrieve results, and publish them on the controller host or Google Drive. Task completion and Drive verification have separate receipts. A task can finish before Drive verification.
+Another cluster has managed storage without a lease, and clusters with one file system can share the assets. See [ADR 0026](docs/adr/0026-managed-storage-on-each-cluster.md).
 A cluster without managed storage uses only the last step: the Worker collects the results, and the archive thread sends them to the Drive of the default cluster. See [ADR 0025](docs/adr/0025-send-results-of-each-cluster-through-the-controller.md).
 
 ## Interfaces

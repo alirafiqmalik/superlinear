@@ -52,6 +52,39 @@ curl --fail-with-body 'http://127.0.0.1:8300/api/v1/health'
 The probe reads the partitions, nodes, and limits. `clusters` in the health reply shows the login of each cluster as `automatic`, `open`, or `closed`.
 Then plan a campaign with `"cluster": "delta"`. A plan submits nothing.
 
+## Shared models, datasets, and containers
+
+With [managed storage](../managed-campaign-storage.md), a campaign can use named containers, models, and datasets, and the controller checks the free quota before it accepts a campaign. On a cluster that is not the default one, it has two locations:
+
+| Location | Contents | Rule |
+|---|---|---|
+| `scratch` | Source and run files of the campaigns | In `<alias>-controller-workspace`. It has no lease. |
+| `pi` | Named assets and staged results | Clusters that share a file system can use the same directory. Then one copy serves all of them. |
+
+Both directories must exist. `quota_anchor` is a directory that you own and whose file system query (`df`) gives your quota. If both locations use one quota, give them the same `quota_pool`, `quota_anchor`, and `headroom_bytes`. If two clusters share the quota, use the same `quota_pool` name on both. The controller then counts it once.
+
+```sh
+curl --fail-with-body -X PATCH 'http://127.0.0.1:8300/api/v1/backend?cluster=delta' --data @- <<'JSON'
+{"managed_storage": {
+	"scratch": {"path": "/work/example/operator/delta-controller-workspace", "quota_anchor": "/work/example/operator", "quota_pool": "ncsa-work", "headroom_bytes": 50000000000, "eligible": true},
+	"pi": {"path": "/work/example/operator/shared-assets", "quota_anchor": "/work/example/operator", "quota_pool": "ncsa-work", "headroom_bytes": 50000000000, "eligible": true}
+}}
+JSON
+```
+
+Then name a file that is already on the cluster. The program must see the settings of the running service in `UNITY_HPC_DATA`:
+
+```sh
+python3 -m controller.asset_store WEIGHTS --cluster delta --from-cluster /work/example/operator/weights.sqsh --kind model --squashfs
+python3 -m controller.asset_store WEIGHTS --cluster deltaai --from-cluster /work/example/operator/weights.sqsh --kind model --squashfs
+```
+
+The second command finds the verified copy of the first one and copies nothing. Each cluster has its own list of names.
+
+A container or runtime works only on one CPU type. NCSA Delta has `x86_64`, and DeltaAI has `aarch64`. Registration reads the type from an Apptainer image and takes the type of the nodes for a runtime. The controller refuses a program with the wrong type at registration, plan, and submission.
+
+The controller removes no asset and no staged result from these clusters by itself.
+
 ## Results in Google Drive
 
 All clusters use one Google Drive: the one in `managed_storage.drive` of the default cluster, if it has an `rclone_remote`. The controller collects the results of a job, verifies them, and sends them to Drive. The cluster needs no Google credential.
@@ -65,6 +98,7 @@ All clusters use one Google Drive: the one in `managed_storage.drive` of the def
 ## Limits
 
 - Some clusters limit the sessions of one login. NCSA permits 10. With the default settings, a lane uses at most 8. Keep `max_concurrent_stagings` at 3 or less on such a cluster.
-- Managed storage, automatic scratch, the Storage index, and telemetry work only on the default cluster. Another cluster uses `remote_root` or `storage_locations`.
+- Automatic scratch, automatic cleanup, the Storage index, and telemetry work only on the default cluster.
+- An asset of another cluster has no backup in Drive. Keep the source, or keep a copy.
 - A model class belongs to one cluster. Use a new class for the same work on a different cluster.
 - To stop the use of a cluster, wait until its campaigns end. Stop the controller, and move `clusters/<alias>/` out of the [controller directory](../backend-campaigns.md#state-and-backups).

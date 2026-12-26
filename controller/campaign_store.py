@@ -429,10 +429,10 @@ def at_root(root):
             f"SELECT id FROM campaigns WHERE json_extract(spec, '$.backend.remote_root')=? AND {mine}", (root, *cluster))]
 
 
-def _storage_claims():
+def _storage_claims(everywhere=False):
     states = tuple(sorted(lifecycle.CAMPAIGN_TERMINAL))
     placeholders = ",".join("?" for _ in states)
-    mine, cluster = _mine()
+    mine, cluster = ("TRUE", ()) if everywhere else _mine()
     with _read() as con:
         return list(con.execute(f"""
             SELECT json_extract(spec, '$.backend.quota_pool') AS pool,
@@ -498,8 +498,10 @@ def asset_project(digest):
 
 
 def storage_reservations():
+    """The reserved bytes of each quota pool. Clusters that share a file system use one pool name, so this counts
+    the campaigns of all clusters."""
     reserved, seen = Counter(), set()
-    for row in _storage_claims():
+    for row in _storage_claims(everywhere=True):
         reserved[row["pool"]] += row["budget"]
         if row["retained_pool"]:
             reserved[row["retained_pool"]] += max(0, row["retained"] - row["consumed"])

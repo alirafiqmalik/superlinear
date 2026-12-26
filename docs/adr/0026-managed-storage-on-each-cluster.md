@@ -1,0 +1,32 @@
+# Give each cluster managed storage, and share assets on one file system
+
+Accepted on 2026-12-25. Amends [ADR 0013](0013-content-addressed-campaign-storage.md), [ADR 0019](0019-home-first-assets-and-idle-retirement.md), and [ADR 0023](0023-one-lane-for-each-cluster.md).
+
+## Context
+
+Containers, named models and datasets, and quota checks worked only on the default cluster, because its scratch has a lease, a special quota command, and fixed mount names.
+NCSA Delta and DeltaAI have no lease. They show the quota of an allocation in the normal file system query. Both mount the same work file system, and a file lock of one cluster is visible on the other one.
+
+## Decision
+
+**The same managed storage, with fewer parts.** Another cluster has `scratch` without a lease and `pi` for assets and staged results. `home` does not exist there. All other code is the same as for the default cluster.
+
+**One asset copy for clusters that share a file system.** They use the same `pi` directory. The file name is the digest, and the existing lock for each digest works across the clusters. The second registration verifies the file and copies nothing. Each cluster keeps its own names, so a change on one cluster does not affect the other.
+
+**A pool name stands for one quota on all clusters.** Reservations are counted for each pool name over all lanes. The controller refuses settings that use one name for two different quotas. If the run files and the results use one quota, their needs are added.
+
+**A program names its CPU type.** Registration reads the type from an Apptainer image. A runtime gets the type of the nodes in the partitions that the controller uses. The same file cannot be a program for two types. A wrong type is refused at registration, plan, and acceptance.
+
+**No automatic removal.** Automatic cleanup stays a function of the default cluster, so no cluster can remove a file that another one needs.
+
+## Rejected
+
+- A quota command for each site. The normal query already gives the correct limit.
+- One list of assets for all clusters. A container for one CPU type would then appear on clusters that cannot run it.
+- A shared directory without separate names. One operator could change the inputs of a different cluster.
+
+## Consequences
+
+- Two clusters can accept campaigns at the same time and count the same free bytes. The file system still enforces the quota.
+- An operator removes old run files and assets on these clusters. The controller only adds files there.
+- Assets of these clusters have no Drive backup.

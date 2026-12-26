@@ -2,6 +2,8 @@
 
 Use managed campaign storage to run tasks in an allocated scratch directory, stage selected results under an owned home or PI root, and publish verified outputs to Google Drive or the controller host. Leave `managed_storage` empty for fixed-root or ordered placement. Settings changes never relocate an accepted attempt. For declaration fields, assets, bindings, errors, and receipts, see the [runner contract](runner-contract.md).
 
+This page describes the default cluster. [Another cluster](guides/clusters.md#shared-models-datasets-and-containers) has no lease, no home location, and no automatic cleanup.
+
 ## Operator settings
 
 Before enabling managed storage:

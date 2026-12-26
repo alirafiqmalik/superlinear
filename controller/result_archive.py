@@ -190,6 +190,8 @@ def _stage(adapter, campaign, task, record):
             blocked = _cause(exc)
             manifest = expected
             target = source
+        if clusters.current():
+            manifest = [{**item, "cluster": clusters.current()} for item in manifest]
         if not blocked:
             record["manifest"] = manifest
             store.update_archive(record, "staged")
@@ -390,7 +392,7 @@ def _protect_running(adapter_for):
             continue
         scratch = policy["scratch"]
         lease = live if live.get("path") == scratch["path"] else scratch
-        if time.time() + lease["margin_seconds"] >= lease["expires_at"]:
+        if "expires_at" in lease and time.time() + lease["margin_seconds"] >= lease["expires_at"]:
             events.record("scratch-expiry", f"{identity} needs an immediate scratch renewal", ok=False)
         for task in campaign["tasks"]:
             if task["state"] == "running" and task["spec"].get("checkpoints"):
