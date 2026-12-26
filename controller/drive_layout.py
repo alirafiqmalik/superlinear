@@ -340,7 +340,8 @@ def _archive(remote, root_id, project_id, campaign_id, task_id, attempt, local, 
     archive = files.get(MANIFEST)
     if archive is None and (not writable or any("drive_manifest_id" in item for item in manifest)):
         _fail("verification", "the Drive manifest is missing")
-    identity = {"drive_root_id": root_id, "drive_attempt_id": attempt_id, "route": "A"}
+    identity = {"drive_root_id": root_id, "drive_attempt_id": attempt_id, "route": "A",
+                **({"cluster": manifest[0]["cluster"]} if "cluster" in manifest[0] else {})}
     for path, item in paths.items():
         expected = {**identity, "drive_path": "/".join((prefix, *path))}
         _receipt(item, expected, required=not writable)

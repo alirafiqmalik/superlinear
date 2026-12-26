@@ -322,17 +322,20 @@ def test_drive_rclone_remote_is_opt_in_and_requires_direct_false(config):
 
 @pytest.mark.parametrize("project", [None, 5, "", ".", "..", "a/b", ".secrets", "token.json", "client_secret.json",
                                      "service-account.json", "x" * 102])
-def test_layout_declaration_requires_safe_project_id(config, project):
+def test_layout_destination_requires_safe_project_id(config, project):
     config["drive"] = {"folder_id": "fixture_folder", "direct": False, "rclone_remote": "gdrive"}
     policy = managed_storage.parse(config)
     spec = {"storage_bytes": 30, "result_bytes": 5, "tasks": []}
     if project is not None:
         spec["project_id"] = project
-    with pytest.raises(CampaignError):
-        managed_storage.declaration(policy, spec, 10)
-    assert managed_storage.declaration(policy, {**spec, "project_id": "thesis.v2"}, 10)[:2] == (30, 5)
-    legacy = managed_storage.parse({**config, "drive": {"folder_id": "fixture_folder"}})
-    assert managed_storage.declaration(legacy, spec, 10)[:2] == (30, 5)
+    for choice in ("auto", "gdrive"):
+        with pytest.raises(CampaignError):
+            managed_storage.destination(policy, {**spec, "result_storage": choice})
+    assert managed_storage.destination(policy, {**spec, "project_id": "thesis.v2"}) == "gdrive"
+    if project is None:
+        assert managed_storage.destination(policy, {**spec, "result_storage": "local"}) == "local"
+        legacy = managed_storage.parse({**config, "drive": {"folder_id": "fixture_folder"}})
+        assert managed_storage.destination(legacy, spec) == "gdrive"
 
 
 def test_layout_acceptance_checks_project_before_publication_and_retry_is_identical(campaign, config, monkeypatch):
