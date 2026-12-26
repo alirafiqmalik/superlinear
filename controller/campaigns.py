@@ -17,7 +17,6 @@ import threading
 import time
 from collections import Counter, defaultdict
 from contextlib import contextmanager
-from functools import partial
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlencode
@@ -359,8 +358,8 @@ def _accept(specification, bundle, request_hash):
 def _fit_allocation(task, placement, observed, limits, free):
     """The task and its placement as they fit into the free hours, and the hours that they reserve, or None."""
     resources = task["spec"]["resources"]
-    # After a TIMEOUT at a shorter limit, the task gets its declared limit.
-    declared_only = task["observation"] and lifecycle.ran_out_of_shorter_limit(task, task["observation"])
+    # A task gets a shorter limit only once. An attempt from before version 0.38.1 has no record.
+    declared_only = task.get("shortened") or task["observation"] and lifecycle.ran_out_of_shorter_limit(task, task["observation"])
     fitted = allocation.fit(resources, placement["selected_partitions"], observed, limits, free,
                             lambda: [] if declared_only else store.run_seconds(task["spec"].get("model_class")))
     if fitted is None:
@@ -370,14 +369,17 @@ def _fit_allocation(task, placement, observed, limits, free):
     return {**task, "spec": spec}, {**placement, "selected_partitions": partitions}, hours
 
 
-def _intent(campaign, task):
+def _intent(campaign, task, placement=None):
+    """The intent also records the time limit and the partitions that the job requests."""
     attempt = task["attempt"] + 1
     digest = hashlib.sha256(f"{campaign['id']}/{task['task_id']}/{attempt}".encode()).hexdigest()[:20]
     name = f"{campaign['id'][:64]}-{task['task_id'][:10]}-{digest}"
     step = lifecycle.intent(attempt, name)
-    store.record_intent(campaign["id"], task["task_id"], step)
+    granted = placement and {"walltime_seconds": allocation.minutes(task["spec"]["resources"]["walltime_seconds"]),
+                             "partitions": placement["selected_partitions"]}
+    store.record_intent(campaign["id"], task["task_id"], step, granted)
     return {**task, "attempt": attempt, "job_name": name, "state": step.state, "job_id": None,
-            "observation": None, "eligible_at": 0.0}
+            "observation": None, "eligible_at": 0.0, "granted": granted}
 
 
 def _file_receipts(campaign, task, local, names, *, allow_empty=False):
@@ -720,7 +722,7 @@ def tick(identity=None, adapter=None, clock=None, stop=None):
                     try:
                         if observed is planner.UNREAD:
                             observed = catalog.load()
-                            free_hours = allocation.free_hours(observed, controller_limits, partial(store.tasks_in_states, lifecycle.IN_SLURM))
+                            free_hours = allocation.free_hours(observed, controller_limits, store.attempts_for_hours)
                         placement = planner.select(task["spec"]["resources"], backend, observed, now=clock.wall())
                     except Exception as exc:
                         _campaign_failed(campaign_id, "placement", exc)
@@ -737,6 +739,7 @@ def tick(identity=None, adapter=None, clock=None, stop=None):
                             or exceeds(placement["qos_limits"], ("max_submit_jobs", "max_jobs"), "max_tres_per_user", active[placement["qos"]])
                             or exceeds(placement["account_limits"], ("max_submit_jobs", "max_jobs", "grp_submit_jobs", "grp_jobs"), "grp_tres", overall)):
                         continue
+                    hours = 0
                     if free_hours is not None:
                         fitted = _fit_allocation(task, placement, observed, controller_limits, free_hours)
                         if fitted is None:
@@ -744,7 +747,6 @@ def tick(identity=None, adapter=None, clock=None, stop=None):
                                 task["spec"]["resources"], placement["selected_partitions"], observed, controller_limits, free_hours))
                             continue
                         task, placement, hours = fitted
-                        free_hours -= hours
                     if admission_attempts >= controller_limits["max_new_tasks_per_pass"] or over_budget:
                         deferred_eligible = True
                         break
@@ -756,7 +758,10 @@ def tick(identity=None, adapter=None, clock=None, stop=None):
                             _campaign_failed(campaign_id, "scratch_lease", exc)
                             break
                         _resolved(campaign, "scratch_lease")
-                    task = _intent(campaign, task)
+                    task = _intent(campaign, task, placement)
+                    if free_hours is not None:
+                        # The hours stay used unless Slurm proves that it made no job.
+                        free_hours -= hours
                     admission_attempts += 1
                     try:
                         receipt = slurm.submit(campaign, task, placement)
@@ -766,6 +771,8 @@ def tick(identity=None, adapter=None, clock=None, stop=None):
                     store.record_submission(campaign["id"], task["task_id"], task["attempt"], receipt, step)
                     if step.state == lifecycle.WAITING:
                         refused.add(placement["qos"])
+                    if free_hours is not None and step.state in (lifecycle.WAITING, lifecycle.REJECTED):
+                        free_hours += hours
                     if step.state in lifecycle.ACTIVE:
                         admission_progress += 1
                         running += 1

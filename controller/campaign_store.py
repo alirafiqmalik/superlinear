@@ -165,9 +165,21 @@ def _event(connection, campaign_id, task_id, kind, payload=None):
                        (campaign_id, task_id, kind, json.dumps(payload or {}, sort_keys=True), now()))
 
 
+# The time limit and the partitions of the current attempt, which its intent keeps in the receipt column.
+_GRANTED = "(SELECT json_extract(a.receipt,'$.granted') FROM attempts a WHERE a.campaign_id=t.campaign_id AND a.task_id=t.task_id AND a.attempt=t.attempt) AS granted"
+
+
+# The first attempt of the task that ended with TIMEOUT at a granted limit below the declared one, or None.
+# The same rule as lifecycle.ran_out_of_shorter_limit for an attempt with a record.
+_SHORTENED = ("(SELECT MIN(a.attempt) FROM attempts a WHERE a.campaign_id=t.campaign_id AND a.task_id=t.task_id"
+              " AND json_extract(a.observation,'$.state')='TIMEOUT'"
+              " AND json_extract(a.receipt,'$.granted.walltime_seconds')<json_extract(t.spec,'$.resources.walltime_seconds')"
+              " AND json_extract(a.observation,'$.elapsed_seconds')>=json_extract(a.receipt,'$.granted.walltime_seconds')) AS shortened")
+
+
 def _decode(row):
     value = dict(row)
-    for key in ("spec", "observation", "artifacts", "receipt"):
+    for key in ("spec", "observation", "artifacts", "receipt", "granted", "resources"):
         if value.get(key):
             value[key] = json.loads(value[key])
     return value
@@ -179,7 +191,7 @@ def _campaign(con, identity, attempts=None):
     if row is None:
         raise FileNotFoundError(f"unknown campaign: {identity}")
     value = _decode(row)
-    value["tasks"] = [_decode(t) for t in con.execute("SELECT * FROM tasks WHERE campaign_id=? ORDER BY rowid", (identity,))]
+    value["tasks"] = [_decode(t) for t in con.execute(f"SELECT *,{_GRANTED},{_SHORTENED} FROM tasks t WHERE campaign_id=? ORDER BY rowid", (identity,))]
     if attempts:
         value["attempts"] = [_decode(t) for t in con.execute(f"SELECT {attempts} FROM attempts WHERE campaign_id=? ORDER BY task_id,attempt", (identity,))]
     return value
@@ -265,7 +277,7 @@ def worker_read(identity, *, attempt_identities=False):
     """The campaign and task records that one Worker step decides from, in one snapshot, without the
     Result cursor. With attempt_identities, also each attempt's task_id, attempt, job_name, job_id, and
     state, which reconciliation uses to name diagnostics from earlier attempts and to count the
-    withdrawn ones; never receipts or observations."""
+    withdrawn ones; never receipts or observations. Each task carries the "granted" limit of its attempt."""
     safe_id(identity, "campaign_id")
     with _read() as con:
         return _campaign(con, identity, "task_id,attempt,job_name,job_id,state" if attempt_identities else None)
@@ -543,7 +555,7 @@ def tasks_in_states(states):
     with _read() as con:
         rows = [_decode(row) for row in con.execute(
             f"SELECT *,(SELECT created_at FROM attempts a WHERE a.campaign_id=t.campaign_id AND a.task_id=t.task_id"
-            f" AND a.attempt=t.attempt) AS attempt_created_at FROM tasks t WHERE state IN ({placeholders}) AND {mine} ORDER BY rowid",
+            f" AND a.attempt=t.attempt) AS attempt_created_at,{_GRANTED} FROM tasks t WHERE state IN ({placeholders}) AND {mine} ORDER BY rowid",
             (*states, *cluster)
         )]
         backends = {identity: json.loads(backend or "{}") for identity, backend in con.execute(
@@ -553,6 +565,19 @@ def tasks_in_states(states):
     for row in rows:
         row["campaign_backend"] = backends[row["campaign_id"]]
     return rows
+
+
+def attempts_for_hours(survey):
+    """The attempts that a survey of the hours that started at `survey` can leave out: the current attempt of each
+    task in Slurm, and each attempt that the controller first saw run or end after that time (observation seen_at)."""
+    states = tuple(sorted(lifecycle.IN_SLURM))
+    mine, cluster = _mine("(SELECT spec FROM campaigns c WHERE c.id=t.campaign_id)")
+    with _read() as con:
+        return [_decode(row) for row in con.execute(
+            "SELECT json_extract(t.spec,'$.resources') AS resources,json_extract(a.receipt,'$.granted') AS granted,a.observation"
+            " FROM attempts a JOIN tasks t ON t.campaign_id=a.campaign_id AND t.task_id=a.task_id"
+            f" WHERE {mine} AND (a.attempt=t.attempt AND t.state IN ({','.join('?' for _ in states)})"
+            " OR unixepoch(json_extract(a.observation,'$.seen_at'))>=unixepoch(?))", (*cluster, *states, survey))]
 
 
 def results(identity, after=0, limit=100):
@@ -725,18 +750,20 @@ def accept(identity, specification, request_hash, hardware_locks, event, *, bund
         _event(con, identity, None, lifecycle.ACCEPTED, event)
 
 
-def record_intent(identity, task_id, step):
+def record_intent(identity, task_id, step, granted=None):
     """Record the attempt row, the task state, and the Result event in one transaction.
-    The event carries only the attempt number and the job name."""
+    The event carries only the attempt number and the job name. granted, the time limit and the partitions of
+    the job, goes into the receipt column, so the journal schema does not change and older versions can read it."""
     _check(step.state, step.fields)
     fields = step.fields
     attempt, name = fields["attempt"], fields["job_name"]
     with _write() as con:
         recorded = con.execute("""
-            INSERT INTO attempts(campaign_id,task_id,attempt,job_name,state,created_at) VALUES(?,?,?,?,?,?)
-                ON CONFLICT(campaign_id,task_id,attempt) DO UPDATE SET state=excluded.state,created_at=excluded.created_at,receipt=NULL
+            INSERT INTO attempts(campaign_id,task_id,attempt,job_name,state,created_at,receipt) VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(campaign_id,task_id,attempt) DO UPDATE SET state=excluded.state,created_at=excluded.created_at,receipt=excluded.receipt
              WHERE state=? AND job_id IS NULL AND job_name=excluded.job_name
-        """, (identity, task_id, attempt, name, lifecycle.attempt_outcome(step.state, None), now(), lifecycle.REJECTED))
+        """, (identity, task_id, attempt, name, lifecycle.attempt_outcome(step.state, None), now(),
+              json.dumps({"granted": granted}) if granted else None, lifecycle.REJECTED))
         if not recorded.rowcount:
             raise Conflict("the attempt already has a submission intent")
         con.execute("UPDATE tasks SET attempt=?,job_name=?,job_id=?,state=?,error=?,observation=?,eligible_at=? WHERE campaign_id=? AND task_id=?", (attempt, name, fields["job_id"], step.state, fields["error"], fields["observation"], fields["eligible_at"], identity, task_id))
@@ -749,7 +776,8 @@ def record_submission(identity, task_id, attempt, receipt, step):
     _check(step.state, step.fields)
     with _write() as con:
         _transition(con, identity, task_id, step.state, step.fields)
-        con.execute("UPDATE attempts SET receipt=? WHERE campaign_id=? AND task_id=? AND attempt=?",
+        con.execute("UPDATE attempts SET receipt=CASE WHEN json_extract(receipt,'$.granted') IS NULL THEN ?1"
+                    " ELSE json_set(?1,'$.granted',json(json_extract(receipt,'$.granted'))) END WHERE campaign_id=? AND task_id=? AND attempt=?",
                     (json.dumps(receipt), identity, task_id, attempt))
         if step.state == lifecycle.WAITING:
             con.execute("UPDATE attempts SET state=? WHERE campaign_id=? AND task_id=? AND attempt=?",
