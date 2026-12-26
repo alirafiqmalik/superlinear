@@ -16,7 +16,7 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from controller import bundle_storage, campaign_store as store, catalog, cluster_access, gpu_idle, hardware_class, managed_assets, managed_storage, storage_placement
+from controller import allocation, bundle_storage, campaign_store as store, catalog, cluster_access, gpu_idle, hardware_class, managed_assets, managed_storage, storage_placement
 from controller.campaign_contract import CampaignError
 
 
@@ -447,8 +447,8 @@ class SlurmAdapter:
                 raise RuntimeError(result.stderr[-1500:])
 
     def probe(self):
-        command = "set -e; export PATH=/modules/user-resources/bin:$PATH; printf 'NODES\\n'; timeout 25 scontrol show node -o; printf 'PARTITIONS\\n'; timeout 20 scontrol show partition -o; printf 'QOS\\n'; timeout 20 sacctmgr -n -P show qos format=Name,MaxWall,MaxJobsPerUser,MaxSubmitJobsPerUser,MaxTRESPerUser; printf 'ASSOCIATIONS\\n'; timeout 20 sacctmgr -n -P show assoc where user=$(whoami) format=Account,QOS,MaxJobs,MaxSubmitJobs,GrpTRES,MaxWallDurationPerJob; printf 'ACCOUNT_LIMITS\\n'; timeout 20 sacctmgr -n -P show assoc where account=" + shlex.quote(self.settings["account"]) + " format=Account,User,GrpTRES,GrpJobs,GrpSubmitJobs; printf 'GROUPS\\n'; id -Gn; printf 'FAIRSHARE\\n'; timeout 15 sshare -U -n -P -o Account,User,FairShare,EffectvUsage"
+        command = "set -e; export PATH=/modules/user-resources/bin:$PATH; printf 'NODES\\n'; timeout 25 scontrol show node -o; printf 'PARTITIONS\\n'; timeout 20 scontrol show partition -o; printf 'QOS\\n'; timeout 20 sacctmgr -n -P show qos format=Name,MaxWall,MaxJobsPerUser,MaxSubmitJobsPerUser,MaxTRESPerUser; printf 'ASSOCIATIONS\\n'; timeout 20 sacctmgr -n -P show assoc where user=$(whoami) format=Account,QOS,MaxJobs,MaxSubmitJobs,GrpTRES,MaxWallDurationPerJob; printf 'ACCOUNT_LIMITS\\n'; timeout 20 sacctmgr -n -P show assoc where account=" + shlex.quote(self.settings["account"]) + " format=Account,User,GrpTRES,GrpJobs,GrpSubmitJobs; printf 'GROUPS\\n'; id -Gn; printf 'FAIRSHARE\\n'; timeout 15 sshare -U -n -P -o Account,User,FairShare,EffectvUsage; printf 'ALLOCATION\\n'; " + allocation.query(*map(shlex.quote, (self.settings["account"], self.settings["qos"])))
         result = self.command(command, timeout=150)
         if result.returncode:
             raise RuntimeError("backend probe failed: " + result.stderr[-1500:])
-        return catalog.parse(result.stdout, self.settings["account"])
+        return catalog.parse(result.stdout, self.settings["account"], self.settings["qos"])
