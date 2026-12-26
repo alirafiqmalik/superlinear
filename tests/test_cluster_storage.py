@@ -338,7 +338,11 @@ def test_storage_status_bounds_a_silent_probe_and_backs_off(ncsa, monkeypatch):
         shared = report["quota_pools"]["ncsa-work"]
         assert "scan" in report and "timed out" in shared["note"]
         assert (shared["total"], shared["at"]) == (last["total"], last["at"])
-        assert http("GET", "/api/v1/storage")[0] == 200
+        monkeypatch.setattr(storage_index, "QUOTA_WAIT_S", 2)
+        started = time.monotonic()
+        status, report = http("GET", "/api/v1/storage")
+        assert status == 200 and time.monotonic() - started < 0.5
+        assert "still running" in report["quota_pools"]["ncsa-work"]["note"]
         assert calls == ["delta"]
     finally:
         release.set()
@@ -348,6 +352,59 @@ def test_storage_status_bounds_a_silent_probe_and_backs_off(ncsa, monkeypatch):
     status, report = http("GET", "/api/v1/storage")
     assert status == 200 and "refresh unavailable" in report["quota_pools"]["ncsa-work"]["note"]
     assert calls == ["delta"]
+
+
+@pytest.mark.parametrize("failure_at", ["settings", "command"])
+def test_storage_status_preserves_the_cached_quota_when_a_probe_raises(ncsa, monkeypatch, failure_at):
+    ncsa.configure(managed_storage={})
+    campaigns.configure({"manual_login": True}, "deltaai")
+    monkeypatch.setattr(cluster_access, "login_closed", lambda: True)
+    _, initial = http("GET", "/api/v1/storage")
+    last = initial["quota_pools"]["ncsa-work"]
+    assert last["at"]
+    monkeypatch.setattr(storage_index, "QUOTA_EVERY_S", 0)
+    calls = []
+
+    def failed():
+        calls.append(clusters.current())
+        raise OSError("unavailable")
+
+    if failure_at == "settings":
+        campaigns.configure({"manual_login": True}, "delta")
+        settings = campaigns.settings
+
+        def read_settings():
+            if clusters.current() == "delta" and threading.current_thread() is not threading.main_thread():
+                failed()
+            return settings()
+
+        monkeypatch.setattr(cluster_access, "login_closed", lambda: campaigns.settings()["manual_login"])
+        monkeypatch.setattr(campaigns, "settings", read_settings)
+    else:
+        monkeypatch.setattr(managed_storage, "_quota", lambda *args: failed())
+
+    for _ in range(2):
+        status, report = http("GET", "/api/v1/storage")
+        assert status == 200 and "scan" in report
+        shared = report["quota_pools"]["ncsa-work"]
+        assert (shared["total"], shared["at"]) == (last["total"], last["at"])
+        assert "refresh unavailable" in shared["note"]
+    assert calls == ["delta"]
+
+
+def test_storage_status_keeps_the_default_report_when_cluster_settings_disappear(ncsa, monkeypatch):
+    ncsa.configure(managed_storage={})
+    settings = campaigns.settings
+
+    def read_settings():
+        if clusters.current() == "delta":
+            raise OSError("unavailable")
+        return settings()
+
+    monkeypatch.setattr(campaigns, "settings", read_settings)
+    status, report = http("GET", "/api/v1/storage")
+    assert status == 200 and "scan" in report
+    assert "Quota settings unavailable for delta." in report["summary"]
 
 
 def lustre_probe(tmp_path, lfs, kind="pi"):
