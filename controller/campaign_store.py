@@ -169,9 +169,14 @@ def _event(connection, campaign_id, task_id, kind, payload=None):
 _GRANTED = "(SELECT json_extract(a.receipt,'$.granted') FROM attempts a WHERE a.campaign_id=t.campaign_id AND a.task_id=t.task_id AND a.attempt=t.attempt) AS granted"
 
 
+# The first attempt of the task that Slurm got with a time limit below the declared one, or None.
+_SHORTENED = ("(SELECT MIN(a.attempt) FROM attempts a WHERE a.campaign_id=t.campaign_id AND a.task_id=t.task_id AND a.state!='rejected'"
+              " AND json_extract(a.receipt,'$.granted.walltime_seconds')<json_extract(t.spec,'$.resources.walltime_seconds')) AS shortened")
+
+
 def _decode(row):
     value = dict(row)
-    for key in ("spec", "observation", "artifacts", "receipt", "granted"):
+    for key in ("spec", "observation", "artifacts", "receipt", "granted", "resources"):
         if value.get(key):
             value[key] = json.loads(value[key])
     return value
@@ -183,7 +188,7 @@ def _campaign(con, identity, attempts=None):
     if row is None:
         raise FileNotFoundError(f"unknown campaign: {identity}")
     value = _decode(row)
-    value["tasks"] = [_decode(t) for t in con.execute(f"SELECT *,{_GRANTED} FROM tasks t WHERE campaign_id=? ORDER BY rowid", (identity,))]
+    value["tasks"] = [_decode(t) for t in con.execute(f"SELECT *,{_GRANTED},{_SHORTENED} FROM tasks t WHERE campaign_id=? ORDER BY rowid", (identity,))]
     if attempts:
         value["attempts"] = [_decode(t) for t in con.execute(f"SELECT {attempts} FROM attempts WHERE campaign_id=? ORDER BY task_id,attempt", (identity,))]
     return value
@@ -557,6 +562,19 @@ def tasks_in_states(states):
     for row in rows:
         row["campaign_backend"] = backends[row["campaign_id"]]
     return rows
+
+
+def attempts_for_hours(survey):
+    """The attempts that a survey of the hours that started at `survey` can leave out: the current attempt of each
+    task in Slurm, and each attempt that the controller first saw run or end after that time (observation seen_at)."""
+    states = tuple(sorted(lifecycle.IN_SLURM))
+    mine, cluster = _mine("(SELECT spec FROM campaigns c WHERE c.id=t.campaign_id)")
+    with _read() as con:
+        return [_decode(row) for row in con.execute(
+            "SELECT json_extract(t.spec,'$.resources') AS resources,json_extract(a.receipt,'$.granted') AS granted,a.observation"
+            " FROM attempts a JOIN tasks t ON t.campaign_id=a.campaign_id AND t.task_id=a.task_id"
+            f" WHERE {mine} AND (a.attempt=t.attempt AND t.state IN ({','.join('?' for _ in states)})"
+            " OR unixepoch(json_extract(a.observation,'$.seen_at'))>=unixepoch(?))", (*cluster, *states, survey))]
 
 
 def results(identity, after=0, limit=100):

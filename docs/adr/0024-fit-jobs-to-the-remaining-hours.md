@@ -16,11 +16,11 @@ The Worker checks each task at admission, after the other limits.
 2. **With a shorter limit.** If no partition fits, the limit becomes 1.5 times the longest completed run of the same model class on this cluster, and at least 15 minutes. This needs five earlier runs.
 3. **Later.** If that does not fit, only this task waits. Its `error` shows the missing hours and the time limits that fit now. Each pass checks it again, so it starts without a new request. If the campaign is cancelled, the `error` says that the task waited for hours.
 
-**A shorter limit never loses work.** A job that reaches it goes back to `waiting`, and its next attempt has the declared limit. This attempt does not depend on `max_attempts`. A `TIMEOUT` at a limit that Slurm or an administrator sets is a usual `TIMEOUT` and uses up an attempt.
+**A shorter limit never loses work.** A job that reaches it goes back to `waiting`, and its next attempt has the declared limit. A task gets a shorter limit only once, and that attempt uses nothing of `max_attempts`. A `TIMEOUT` at a limit that Slurm or an administrator sets is a usual `TIMEOUT` and uses up an attempt.
 
 **The submission intent records the granted limit.** It keeps the time limit and the partitions of the job as `granted` in the `receipt` of the attempt. The journal schema does not change, so older versions can still read it. The declaration keeps its time limit. An attempt from before version 0.38.1 has no record: it costs its declared limit in the most expensive allowed partition, and a `TIMEOUT` before its declared limit counts as a shorter limit.
 
-**The free hours are an estimate.** They are the hours that Slurm reported in the last survey, minus the cost of the tasks that wait in Slurm or started after the survey. The cost uses the granted limit in the granted partitions. A job started after the survey if the time of its observation minus its elapsed seconds is later than the survey. squeue gives no start time, and sacct gives the time of the cluster without a zone, so the Worker does not compare those times. Slurm still enforces the real limit.
+**The free hours are an estimate.** They are the hours that Slurm reported in the last survey, minus the cost of each attempt that the survey can leave out. An attempt counts from its intent until a survey that started after the controller first saw the job run or end. The observation keeps that first time as `seen_at`, in controller UTC. The survey time is the time before the remote read. A job in Slurm costs its granted limit in the most expensive of its partitions, and an ended job costs its elapsed time. squeue gives no start time, and sacct gives the time of the cluster without a zone, so the Worker does not use those times. Hours count as used only after a submission that can have made a job. Slurm still enforces the real limit.
 
 ## Rejected
 
@@ -31,4 +31,4 @@ The Worker checks each task at admission, after the other limits.
 ## Consequences
 
 - A cluster without a limit does not use this rule.
-- The estimate can hold a task for one survey interval longer than necessary, at most 15 minutes.
+- The estimate can hold a task for one survey interval longer than necessary, at most 15 minutes. A refresh of the survey can end this sooner.

@@ -110,6 +110,7 @@ def _retryable(observation, pool):
 def ran_out_of_shorter_limit(task, observation):
     """The job reached a time limit that the controller made shorter than the declared one to fit the allocation.
     "granted" is the time limit that the submission intent recorded. A lower limit of Slurm uses up attempts.
+    A task gets a shorter limit only once, so this occurs only once for each task.
     An attempt from before version 0.38.1 has no record, so a TIMEOUT before the declared limit counts."""
     if observation["state"] != "TIMEOUT":
         return False
@@ -126,9 +127,13 @@ def observed(task, observation, *, cancelling, max_attempts, now, pool=False):
         if task["state"] == SUBMITTING:
             return Decision(Step(UNCERTAIN, {"error": INTERRUPTED, "eligible_at": now + WITHDRAW_SECONDS}), None)
         return Decision(None, WITHDRAW if task["state"] == UNCERTAIN and task["eligible_at"] <= now else None)
-    carried = (task.get("observation") or {}).get("fetch_attempts", 0)
-    observation = {**observation, "fetch_attempts": carried}
+    before = task.get("observation") or {}
+    observation = {**observation, "fetch_attempts": before.get("fetch_attempts", 0)}
     state = observation["state"]
+    seen_at = before.get("seen_at") or state in SLURM_RUNNING | SLURM_TERMINAL and observation.get("observed_at")
+    if seen_at:
+        # The first time that the job ran or ended, in controller UTC. A later observation does not change it.
+        observation["seen_at"] = seen_at
     job = {"job_id": observation["job_id"], "observation": observation}
     if task["state"] == UNCERTAIN:
         job["eligible_at"] = 0
@@ -137,6 +142,8 @@ def observed(task, observation, *, cancelling, max_attempts, now, pool=False):
     if state not in SLURM_TERMINAL:
         return Decision(Step(RUNNING if state in SLURM_RUNNING else ACCEPTED, {**job, "error": None}), None)
     fetching = Step(FETCHING, job)
+    # The attempt with the shorter limit does not use up an attempt.
+    max_attempts += bool(task.get("shortened"))
     if (_ends_in_cancellation(observation, cancelling) or (_retryable(observation, pool) and task["attempt"] < max_attempts)
             or ran_out_of_shorter_limit(task, observation)):
         return Decision(fetching, SALVAGE)

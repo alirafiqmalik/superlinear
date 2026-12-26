@@ -73,34 +73,34 @@ def charge_hours(resources, partition, observed, settings):
     return round(units * resources["walltime_seconds"] / 3600 / settings["billing_units_per_hour"], 4)
 
 
-def _in_survey(task, observed):
-    """A running job is in the reservation of the survey if it ran when the survey read it. squeue gives no start time,
-    and sacct gives the time of the cluster without a zone. So the start is the time of the observation minus the
-    elapsed seconds, and a job that squeue alone shows started at the time of the observation at the latest."""
-    seen = task["observation"] or {}
+def _in_survey(attempt, survey):
+    """The survey includes a job if it started after the controller first saw the job run or end. seen_at is that
+    time in controller UTC. squeue gives no start time, and sacct gives the time of the cluster without a zone."""
     try:
-        started = datetime.fromisoformat(seen["observed_at"]).timestamp() - seen.get("elapsed_seconds", 0)
-        return task["state"] == "running" and started < datetime.fromisoformat(observed["observed_at"]).timestamp()
+        return datetime.fromisoformat(attempt["observation"]["seen_at"]) < datetime.fromisoformat(survey)
     except (KeyError, TypeError, ValueError):
         return False
 
 
-def _cost(task, observed, settings):
-    """The hours of the time limit and the partitions that the submission requested. An attempt from before
-    version 0.38.1 has no record, so it costs its declared limit in the most expensive allowed partition."""
-    granted = task.get("granted") or {"walltime_seconds": task["spec"]["resources"]["walltime_seconds"],
-                                      "partitions": settings["allowed_partitions"]}
-    resources = {**task["spec"]["resources"], "walltime_seconds": granted["walltime_seconds"]}
-    return max(charge_hours(resources, name, observed, settings) for name in granted["partitions"])
+def _cost(attempt, observed, settings):
+    """An ended job costs its use, a job in Slurm the time limit that it requested, in the most expensive of its
+    partitions. An attempt from before version 0.38.1 has no record, so it costs its declared limit in the most
+    expensive allowed partition."""
+    resources, seen = attempt["resources"], attempt["observation"] or {}
+    granted = attempt.get("granted") or {"walltime_seconds": resources["walltime_seconds"], "partitions": settings["allowed_partitions"]}
+    seconds = seen.get("elapsed_seconds", 0) if seen.get("state") in lifecycle.SLURM_TERMINAL else granted["walltime_seconds"]
+    return max(charge_hours({**resources, "walltime_seconds": seconds}, name, observed, settings) for name in granted["partitions"])
 
 
-def free_hours(observed, settings, tasks):
+def free_hours(observed, settings, attempts):
     """The hours that a new job can still reserve, or None for a cluster without a limit on billing. Slurm reports the
-    reservation of running jobs only, so this subtracts the tasks that wait in Slurm or started after the survey."""
+    reservation of running jobs only, and a survey can come before a job, so this subtracts each attempt that is in
+    Slurm or that the controller saw after the survey started, until the survey includes it."""
     remaining = [row["remaining_hours"] for row in report(observed, settings) if row.get("resource") == "billing"]
     if not remaining:
         return None
-    return min(remaining) - sum(_cost(task, observed, settings) for task in tasks() if not _in_survey(task, observed))
+    survey = observed["observed_at"]
+    return min(remaining) - sum(_cost(attempt, observed, settings) for attempt in attempts(survey) if not _in_survey(attempt, survey))
 
 
 def shorter_limit(resources, earlier_runs):

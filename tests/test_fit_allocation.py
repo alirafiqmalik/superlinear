@@ -1,11 +1,12 @@
 """A job starts as early as the remaining hours permit: as declared, with a shorter limit, or later by itself."""
 import copy
 import json
+from datetime import datetime, timezone
 
 import pytest
 
 import worker_pass
-from controller import allocation, campaign_store as store, campaigns, catalog, hardware_class
+from controller import allocation, campaign_lifecycle as lifecycle, campaign_store as store, campaigns, catalog, hardware_class
 from test_allocation import FLAGS, QOS, limited, read  # noqa: F401
 from test_campaigns import FakeSlurm, setup  # noqa: F401
 from test_clusters import delta, on  # noqa: F401
@@ -30,27 +31,26 @@ def test_the_declared_limit_comes_first_then_a_shorter_one(free, earlier, expect
     assert allocation.fit(HOUR, ["gpuA100x4", "gpuA40x4"], OBSERVED, SETTINGS, free, lambda: earlier) == expected
 
 
-def test_free_hours_leave_out_what_slurm_does_not_report_yet():
-    def task(state, observed_at=None, elapsed=None):
-        observation = observed_at and {"observed_at": observed_at, **({} if elapsed is None else {"elapsed_seconds": elapsed})}
-        return {"state": state, "observation": observation, "spec": {"resources": HOUR}}
-    tasks = [task("submitting"), task("accepted"), task("running", "2026-01-01T12:00:01+00:00"), task("running", "2026-01-01T12:10:00+00:00", 3600)]
-    assert allocation.free_hours(OBSERVED, SETTINGS, lambda: tasks) == 238 - 3
+def attempt(observation=None, granted=None):
+    return {"resources": HOUR, "granted": granted, "observation": observation}
+
+
+def test_free_hours_leave_out_what_the_survey_includes():
+    attempts = [attempt(), attempt({"state": "PENDING"}), attempt({"state": "RUNNING", "seen_at": "2026-01-01T12:00:01+00:00"}),
+                attempt({"state": "RUNNING", "seen_at": "2026-01-01T11:59:00+00:00"})]
+    assert allocation.free_hours(OBSERVED, SETTINGS, lambda survey: attempts) == 238 - 3
     assert allocation.free_hours({**OBSERVED, "allocation": None}, SETTINGS, None) is None
 
 
-@pytest.mark.parametrize("observation, counted", [
-    ({"state": "RUNNING", "observed_at": "2026-01-01T12:05:00+00:00"}, True),
-    ({"state": "RUNNING", "observed_at": "2026-01-01T12:05:00+00:00", "elapsed_seconds": 60}, True),
-    ({"state": "RUNNING", "observed_at": "2026-01-01T12:05:00+00:00", "elapsed_seconds": 600}, False),
-    ({"state": "RUNNING", "observed_at": "2026-01-01T11:59:00+00:00"}, False),
-    ({"state": "RUNNING", "observed_at": "2026-01-01T12:05:00+00:00", "elapsed_seconds": 60, "start": "2026-01-01T06:04:00"}, True),
-    ({"state": "RUNNING"}, True),
-], ids=["squeue-only", "started-after", "started-before", "seen-before-the-survey", "start-in-cluster-time", "no-time"])
-def test_a_running_job_counts_until_the_survey_can_include_it(observation, counted):
-    """squeue gives no start, and sacct gives the time of the cluster without a zone."""
-    running = {"state": "running", "observation": observation, "spec": {"resources": HOUR}}
-    assert allocation.free_hours(OBSERVED, SETTINGS, lambda: [running]) == 238 - counted
+@pytest.mark.parametrize("observation, charged", [
+    ({"state": "RUNNING", "observed_at": "2026-01-01T13:00:00+00:00", "seen_at": "2026-01-01T12:05:00+00:00"}, 1),
+    ({"state": "RUNNING", "observed_at": "2026-01-01T13:00:00+00:00", "seen_at": "2026-01-01T11:59:00+00:00"}, 0),
+    ({"state": "CANCELLED", "elapsed_seconds": 1800, "seen_at": "2026-01-01T12:05:00+00:00"}, 0.5),
+    ({"state": "RUNNING", "seen_at": "2026-01-01T12:05:00+00:00", "start": "2026-01-01T06:04:00"}, 1),
+    ({"state": "RUNNING"}, 1),
+], ids=["seen-after", "seen-before", "ended-after", "start-in-cluster-time", "no-time"])
+def test_a_job_counts_until_a_survey_that_started_after_the_controller_saw_it(observation, charged):
+    assert allocation.free_hours(OBSERVED, SETTINGS, lambda survey: [attempt(observation)]) == 238 - charged
 
 
 @pytest.mark.parametrize("granted, charged", [
@@ -60,8 +60,7 @@ def test_a_running_job_counts_until_the_survey_can_include_it(observation, count
     (None, 1),
 ], ids=["shorter-cheap", "shorter-both", "declared-cheap", "older-attempt"])
 def test_a_job_in_slurm_costs_its_granted_limit_in_its_partitions(granted, charged):
-    pending = {"state": "accepted", "observation": None, "granted": granted, "spec": {"resources": HOUR}}
-    assert allocation.free_hours(OBSERVED, SETTINGS, lambda: [pending]) == 238 - charged
+    assert allocation.free_hours(OBSERVED, SETTINGS, lambda survey: [attempt(granted=granted)]) == 238 - charged
 
 
 class Slurm(FakeSlurm):
@@ -79,11 +78,12 @@ class Slurm(FakeSlurm):
         self.observations[self.submissions[-1][0]] = {"job_id": str(len(self.jobs)), "state": state, "exit_code": "0:0", "elapsed_seconds": elapsed}
 
 
-def leave(hours):
-    """Set the hours that Slurm reports as free on delta."""
+def leave(hours, observed_at=None):
+    """Set the hours that Slurm reports as free on delta, and the time when the survey started."""
     path = on("delta", catalog.path)
     value = json.loads(path.read_text())
     value["allocation"]["limits"][0].update(limit=hours * 60000, used=0, reserved=0)
+    value["observed_at"] = observed_at or value["observed_at"]
     campaigns.paths.write_json(path, value)
 
 
@@ -208,7 +208,7 @@ def test_an_uncertain_submission_keeps_its_granted_limit(limited, monkeypatch):
     leave(0.45)
     campaign(limited, "short", 3600)
     tick(slurm)
-    [row] = on("delta", store.tasks_in_states, ["uncertain"])
+    [row] = on("delta", store.attempts_for_hours, now())
     assert row["granted"] == {"walltime_seconds": 900, "partitions": ["gpuA100x4", "gpuA40x4"]}
 
 
@@ -244,3 +244,110 @@ def test_a_cancelled_task_does_not_say_that_it_starts(limited):
     on("delta", campaigns.cancel, "large", slurm)
     ended = task("large")
     assert ended["state"] == "cancelled" and ended["error"] == "cancelled while it waited for hours of the allocation"
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def test_a_running_job_counts_once_after_a_survey_includes_it(limited):
+    """A queue-only observation gets a new time in each pass; the first time that the job ran does not change."""
+    slurm = Slurm()
+    leave(1, now())
+    campaign(limited, "one", 3600)
+    tick(slurm)
+    running = {"job_id": "1", "state": "RUNNING", "observed_at": now()}
+    slurm.observations[slurm.submissions[-1][0]] = running
+    tick(slurm)
+    leave(1, now())
+    campaign(limited, "two", 1800)
+    slurm.observations[slurm.submissions[-1][0]] = {**running, "observed_at": now()}
+    tick(slurm)
+    assert [name for name, _, _ in slurm.jobs] == ["t0", "t0"] and task("two")["state"] == "accepted"
+
+
+@pytest.mark.parametrize("cancelling", [False, True])
+def test_the_first_time_that_slurm_shows_the_job_stays(cancelling):
+    first = {"job_id": "1", "state": "RUNNING", "observed_at": "2026-01-01T12:00:00+00:00", "seen_at": "2026-01-01T12:00:00+00:00"}
+    before = {"state": "running", "attempt": 1, "observation": first, "spec": {"resources": HOUR}}
+    later = {"job_id": "1", "state": "RUNNING", "observed_at": "2026-01-01T13:00:00+00:00"}
+    step = lifecycle.observed(before, later, cancelling=cancelling, max_attempts=1, now=0).step
+    assert step.fields["observation"]["seen_at"] == "2026-01-01T12:00:00+00:00"
+    assert lifecycle.observed({**before, "observation": None}, later, cancelling=cancelling, max_attempts=1, now=0
+                              ).step.fields["observation"]["seen_at"] == "2026-01-01T13:00:00+00:00"
+
+
+def test_a_job_that_ended_after_the_survey_counts_its_use(limited):
+    slurm = Slurm()
+    leave(1, now())
+    campaign(limited, "one", 3600)
+    tick(slurm)
+    slurm.observations[slurm.submissions[-1][0]] = {"job_id": "1", "state": "FAILED", "exit_code": "1:0", "elapsed_seconds": 2700, "observed_at": now()}
+    tick(slurm)
+    assert task("one")["state"] == "failed"
+    campaign(limited, "two", 3600)
+    tick(slurm)
+    assert len(slurm.jobs) == 1 and "allocation" in task("two")["error"]
+    leave(1, now())
+    tick(slurm)
+    assert len(slurm.jobs) == 2
+
+
+def test_the_survey_time_is_the_time_before_the_remote_read(tmp_data_dir):
+    class Adapter:
+        def probe(self):
+            self.inside = now()
+            return {"observed_at": now(), "partitions": {}}
+    adapter = Adapter()
+    assert catalog.refresh(adapter)["observed_at"] <= adapter.inside
+
+
+def test_a_refused_submission_leaves_its_hours_to_the_next_job(limited):
+    class Refusing(Slurm):
+        def submit(self, campaign, task, placement):
+            super().submit(campaign, task, placement)
+            return {"outcome": "rejected", "error": "sbatch: error: invalid account"} if campaign["id"] == "big" else {"outcome": "accepted", "job_id": "9"}
+    slurm = Refusing()
+    leave(1)
+    campaign(limited, "big", 3600)
+    campaign(limited, "small", 1800)
+    tick(slurm)
+    assert task("big")["state"] == "rejected" and task("small")["state"] == "accepted"
+
+
+def shortened_then_withdrawn(limited, monkeypatch, max_attempts):
+    earlier_runs(monkeypatch, *[600] * 5)
+    slurm = Slurm()
+    leave(0.3)
+    campaign(limited, "one", 3600, max_attempts=max_attempts)
+    tick(slurm)
+    slurm.end("TIMEOUT", 930)
+    tick(slurm)
+    assert task("one")["state"] == "waiting" and slurm.jobs == [("t0", 900, ["gpuA100x4", "gpuA40x4"])]
+    return slurm
+
+
+def test_a_task_gets_a_shorter_limit_only_once(limited, monkeypatch):
+    """The full-limit intent after a short TIMEOUT is withdrawn after a crash. The TIMEOUT is then no longer
+    the current observation, and the task must not get a shorter limit and a free attempt again."""
+    slurm = shortened_then_withdrawn(limited, monkeypatch, 1)
+    leave(2)
+    submit = slurm.submit
+    slurm.submit = lambda *_: (_ for _ in ()).throw(RuntimeError("connection lost"))
+    tick(slurm)
+    assert task("one")["state"] == "uncertain" and task("one")["granted"]["walltime_seconds"] == 3600
+    step = lifecycle.withdrawn({"outcome": "withdrawn"}, cancelling=False, now=0)
+    on("delta", store.record_transition, "one", "t0", step.state, **step.fields)
+    slurm.submit = submit
+    leave(0.3)
+    tick(slurm)
+    assert len(slurm.jobs) == 1 and task("one")["state"] == "waiting" and "allocation" in task("one")["error"]
+
+
+def test_the_short_attempt_does_not_use_up_an_attempt(limited, monkeypatch):
+    slurm = shortened_then_withdrawn(limited, monkeypatch, 2)
+    leave(2)
+    tick(slurm)
+    slurm.end("NODE_FAIL", 60)
+    tick(slurm)
+    assert task("one")["state"] == "waiting" and task("one")["attempt"] == 2
