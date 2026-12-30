@@ -4,7 +4,7 @@
 Usage:
   python3 tests/formal/check_campaign_worker.py            # model, findings, and broken variants
   python3 tests/formal/check_campaign_worker.py --model    # the model only
-  python3 tests/formal/check_campaign_worker.py --keep DIR # keep TLC output and specs in DIR
+  python3 tests/formal/check_campaign_worker.py --keep DIR # keep TLC output and specs in the new directory DIR
 
 Every check must end as expected: the model passes, and each broken variant
 or recorded finding breaks the rule named next to it. A broken variant that
@@ -34,6 +34,12 @@ TLC_VERSION = "1.7.4"
 TLC_URL = f"https://github.com/tlaplus/tlaplus/releases/download/v{TLC_VERSION}/tla2tools.jar"
 TLC_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 CAPACITY = ("CapacityHeld", "QosLimitHeld", "AccountLimitHeld")
+
+# A run that ends within a few thousand states spends its time in the JVM, not in TLC:
+# the first compiler alone and one GC thread cut its CPU time by about two thirds.
+# A run over hundreds of thousands of states needs the full compiler.
+LARGE = ("-XX:+UseParallelGC",)
+SMALL = ("-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1")
 
 CHECKS = [
     ("model", "the code's design", {}, [], ()),
@@ -141,16 +147,28 @@ def tlc_jar():
         return Path(os.environ["TLA2TOOLS_JAR"])
     cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "unity-hpc"
     jar = cache / f"tla2tools-{TLC_VERSION}.jar"
-    if not jar.exists():
+    if not jar.exists() or hashlib.sha256(jar.read_bytes()).hexdigest() != TLC_SHA256:
         cache.mkdir(parents=True, exist_ok=True)
         print(f"downloading TLC {TLC_VERSION} ...", flush=True)
         data = urllib.request.urlopen(TLC_URL, timeout=120).read()
         if hashlib.sha256(data).hexdigest() != TLC_SHA256:
             sys.exit("tla2tools.jar checksum mismatch; refusing to run it")
-        partial = jar.with_suffix(".part")
+        # Both runners can download at the same time, so each writes its own partial file.
+        partial = jar.with_suffix(f".{os.getpid()}.part")
         partial.write_bytes(data)
         partial.replace(jar)
     return jar
+
+
+def work_directory(parser, keep, prefix):
+    """The directory for specs and TLC output: a temporary one, or a new one that the caller keeps."""
+    if not keep:
+        return Path(tempfile.mkdtemp(prefix=prefix))
+    try:
+        keep.mkdir(parents=True)
+    except FileExistsError:
+        parser.error("--keep must be a new directory")
+    return keep.resolve()
 
 
 def edited(text, edits, name):
@@ -184,22 +202,35 @@ def trace(output):
     return "\n".join(steps)
 
 
-def run(java, jar, work, name, changes, edits, workers, module="CampaignWorker", temporal="CancelFence"):
+def violated(output, config):
+    """The names of the rules that TLC reports as broken.
+
+    TLC names a broken invariant or action property. For a broken liveness property, TLC 1.7.4
+    prints only "Temporal properties were violated.", so the name comes from the config. With more
+    than one declared property the result names all of them, which no check expects.
+    """
+    broken = re.findall(r"(?:Invariant|[Pp]roperty) (\w+) is violated", output)
+    if "Temporal properties were violated" in output:
+        sections = re.findall(r"^PROPERT(?:Y|IES)\b(.*?)(?=^\S|\Z)", re.sub(r"\\\*.*", "", config), re.M | re.S)
+        broken.append(" or ".join(" ".join(sections).split()))
+    return broken
+
+
+def run(java, jar, work, name, changes, edits, workers=1, module="CampaignWorker", jvm=SMALL):
     """One TLC run. TLC unpacks its standard modules into java.io.tmpdir, so parallel runs need separate ones."""
     directory = work / name
     directory.mkdir(parents=True)
     spec = edited((HERE / f"{module}.tla").read_text(), edits, name)
     (directory / f"{module}.tla").write_text(spec)
     shutil.copy(HERE / f"MC{module}.tla", directory)
-    (directory / "MC.cfg").write_text(configured((HERE / f"MC{module}.cfg").read_text(), changes, name))
-    command = [java, "-XX:+UseParallelGC", f"-Djava.io.tmpdir={directory}", "-cp", str(jar), "tlc2.TLC", "-workers", str(workers),
+    config = configured((HERE / f"MC{module}.cfg").read_text(), changes, name)
+    (directory / "MC.cfg").write_text(config)
+    command = [java, *jvm, f"-Djava.io.tmpdir={directory}", "-cp", str(jar), "tlc2.TLC", "-workers", str(workers),
                "-cleanup", "-metadir", str(directory / "states"), "-config", "MC.cfg", f"MC{module}.tla"]
     result = subprocess.run(command, cwd=directory, capture_output=True, text=True)
     output = result.stdout + result.stderr
     (directory / "tlc.out").write_text(output)
-    broken = re.findall(r"(?:Invariant|Action property|property) (\w+) is violated", output)
-    if "Temporal properties were violated" in output:
-        broken.append(temporal)
+    broken = violated(output, config)
     states = re.findall(r"([\d,]+) distinct states found", output)
     passed = "Model checking completed. No error has been found." in output
     if not passed and not broken:
@@ -210,25 +241,22 @@ def run(java, jar, work, name, changes, edits, workers, module="CampaignWorker",
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", action="store_true", help="check the model only")
-    parser.add_argument("--keep", type=Path, help="keep specs and TLC output in this directory")
+    parser.add_argument("--keep", type=Path, help="keep specs and TLC output in this new directory")
     args = parser.parse_args()
     java = os.environ.get("JAVA") or shutil.which("java")
     if not java:
         sys.exit("Java 11 or later is required (set $JAVA or put java on PATH)")
     jar = tlc_jar()
-    work = args.keep or Path(tempfile.mkdtemp(prefix="campaign-worker-tlc-"))
-    if args.keep and work.exists():
-        shutil.rmtree(work)
-    work.mkdir(parents=True, exist_ok=True)
+    work = work_directory(parser, args.keep, "campaign-worker-tlc-")
     failures = 0
     cores = os.cpu_count() or 1
-    with ThreadPoolExecutor(4) as pool:
-        results = [run(java, jar, work, *CHECKS[0][:1], *CHECKS[0][2:4], cores)]
-        if not args.model:
-            results += pool.map(lambda check: run(java, jar, work, check[0], *check[2:4], max(1, cores // 4)), CHECKS[1:])
-        lanes = LANE_CHECKS[:1] if args.model else LANE_CHECKS
-        lane_results = [*pool.map(lambda check: run(java, jar, work, check[0], *check[2:4], 1, "ClusterLanes", "OthersDoNotWait"), lanes)]
-    for (name, why, _, _, expected), (passed, broken, states, output) in [*zip(CHECKS, results), *zip(lanes, lane_results)]:
+    variants, lanes = ([], LANE_CHECKS[:1]) if args.model else (CHECKS[1:], LANE_CHECKS)
+    model = run(java, jar, work, *CHECKS[0][:1], *CHECKS[0][2:4], cores, jvm=LARGE)
+    with ThreadPoolExecutor(cores) as pool:
+        # One TLC worker each: the shortest counterexample, and a core for every other check.
+        results = [model, *pool.map(lambda check: run(java, jar, work, check[0], *check[2:4]), variants),
+                   *pool.map(lambda check: run(java, jar, work, check[0], *check[2:4], module="ClusterLanes"), lanes)]
+    for (name, why, _, _, expected), (passed, broken, states, output) in zip([CHECKS[0], *variants, *lanes], results):
         if not expected:
             ok = passed
             verdict = f"holds over {states} distinct states" if passed else f"BROKEN: {', '.join(broken)}"

@@ -5,12 +5,13 @@ Usage:
   python3 tests/formal/check_campaign_storage.py            # model, good cases, broken variants
   python3 tests/formal/check_campaign_storage.py --model    # the model only
   python3 tests/formal/check_campaign_storage.py --traces   # print every shortest trace
-  python3 tests/formal/check_campaign_storage.py --keep DIR # keep TLC output and specs in DIR
+  python3 tests/formal/check_campaign_storage.py --keep DIR # keep TLC output and specs in the new directory DIR
 
 Every check must end as expected: the model passes; each good case reaches its
 end state (TLC reports its NotGood* witness invariant as broken, with the
 shortest path); each broken variant breaks the rule named next to it. TLC runs
-breadth-first on one worker, so each printed trace is a shortest one.
+breadth-first on one worker, so each printed trace is a shortest one. The
+checks run at the same time, one for each core.
 
 Bounds (MCCampaignStorage): campaigns c1 = {o1, o2} and c2 = {o2, o3} share
 o2; 2 publish attempts per campaign, 2 crashes, 2 cleanup runs, 2 reader runs.
@@ -27,12 +28,12 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_campaign_worker import edited, tlc_jar  # noqa: E402
+from check_campaign_worker import LARGE, SMALL, edited, tlc_jar, work_directory  # noqa: E402
 
 HERE = Path(__file__).resolve().parent / "campaign_storage"
 RULES = ("ReferenceProtected", "SourceKept", "LegacyKeptWhileActive", "ReadsComplete")
@@ -86,7 +87,7 @@ def path(output):
     return " > ".join(names[1:])
 
 
-def run(java, jar, work, name, invariants, edits):
+def run(java, jar, work, name, invariants, edits, jvm):
     directory = work / name
     directory.mkdir(parents=True)
     (directory / "CampaignStorage.tla").write_text(edited((HERE / "CampaignStorage.tla").read_text(), edits, name))
@@ -95,7 +96,7 @@ def run(java, jar, work, name, invariants, edits):
     if invariants:
         config += "INVARIANTS\n" + "".join(f"    {item}\n" for item in invariants)
     (directory / "MC.cfg").write_text(config)
-    command = [java, "-XX:+UseParallelGC", f"-Djava.io.tmpdir={directory}", "-cp", str(jar), "tlc2.TLC", "-workers", "1", "-deadlock", "-cleanup",
+    command = [java, *jvm, f"-Djava.io.tmpdir={directory}", "-cp", str(jar), "tlc2.TLC", "-workers", "1", "-deadlock", "-cleanup",
                "-metadir", str(directory / "states"), "-config", "MC.cfg", "MCCampaignStorage.tla"]
     result = subprocess.run(command, cwd=directory, capture_output=True, text=True)
     output = result.stdout + result.stderr
@@ -112,21 +113,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", action="store_true", help="check the model only")
     parser.add_argument("--traces", action="store_true", help="print every shortest trace with its changed variables")
-    parser.add_argument("--keep", type=Path, help="keep specs and TLC output in this directory")
+    parser.add_argument("--keep", type=Path, help="keep specs and TLC output in this new directory")
     args = parser.parse_args()
     java = os.environ.get("JAVA") or shutil.which("java")
     if not java:
         sys.exit("Java 11 or later is required (set $JAVA or put java on PATH)")
     jar = tlc_jar()
-    work = args.keep or Path(tempfile.mkdtemp(prefix="campaign-storage-tlc-"))
-    if args.keep:
-        try:
-            work.mkdir(parents=True)
-        except FileExistsError:
-            parser.error("--keep must be a new directory")
+    work = work_directory(parser, args.keep, "campaign-storage-tlc-")
     failures = 0
-    for name, why, invariants, edits, expected in CHECKS[:1] if args.model else CHECKS:
-        passed, broken, states, output = run(java, jar, work, name, invariants, edits)
+    checks = CHECKS[:1] if args.model else CHECKS
+    with ThreadPoolExecutor(os.cpu_count() or 1) as pool:
+        # The model and the good cases explore most of the state space; each broken variant ends early.
+        results = [*pool.map(lambda check: run(java, jar, work, check[0], *check[2:4], SMALL if check[3] else LARGE), checks)]
+    for (name, why, _, _, expected), (passed, broken, states, output) in zip(checks, results):
         if not expected:
             ok = passed
             verdict = f"holds over {states} distinct states" if passed else f"BROKEN: {', '.join(broken)}"

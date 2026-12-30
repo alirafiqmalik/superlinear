@@ -1,0 +1,14 @@
+{
+  "inputs": {
+    "inputs/documents.jsonl": "9383c7b650c16179714dd1963b6f9c6d1a9cf9992872d60cdfc433f40d9dd5fc",
+    "task.py": "0ffbee2e32a13fe1b98e4badb029a627119df9d953b2b9cd50ddbad1c94e8a2c"
+  },
+  "mode": "prepare",
+  "outputs": {
+    "prepared/chunks.jsonl": {
+      "sha256": "e1ea3ec8c324653a743f362c78dcf65c79f2b008a6fbdb34b3d3b603355b227c",
+      "size_bytes": 957
+    }
+  },
+  "schema_version": 1
+}

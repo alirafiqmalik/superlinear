@@ -326,8 +326,9 @@ SendScript ==
     /\ UNCHANGED <<task, campaign, jobs, lock, todo, reconciled, cur, snap, cand, counted, running, cancelOf, looks, staging>>
 
 (* SlurmAdapter.submit: sbatch can still create the job after a lost    *)
-(* reply. A refusal is final after the withdrawal marker is set.      *)
-(* proves that no job exists and a later try can succeed ("waiting").  *)
+(* reply. A refusal is final only after the withdrawal marker is set    *)
+(* ("rejected"). A full submit limit proves that no job exists and a    *)
+(* later try can succeed ("waiting").                                   *)
 Submit ==
     /\ pc = "script_ready"
     /\ \/ /\ jobs' = jobs \cup {NewJob(cand)} /\ reply' = "accepted" /\ UNCHANGED inflight

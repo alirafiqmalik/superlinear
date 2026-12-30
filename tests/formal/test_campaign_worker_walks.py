@@ -335,8 +335,9 @@ def walk(seed, profile_name, lane, tmp_path, monkeypatch):
             act(action, target)
 
     world.meanwhile = meanwhile
+    after = journal()
     for step in range(STEPS):
-        before = journal()
+        before = after
         action = rng.choices(["tick", "upload", "slurm", "cancel"], weights=[6, 4, 4, 1])[0]
         target = rng.choice(["c1", "c2"])
         world.log.append(f"{step}: {action}" + (f" {target}" if action == "cancel" else ""))
@@ -353,7 +354,8 @@ def walk(seed, profile_name, lane, tmp_path, monkeypatch):
         finally:
             world.faults = False
         clock.now += 1000
-        problems = violations(world, profile, before, journal())
+        after = journal()
+        problems = violations(world, profile, before, after)
         if store.read("bystander") != untouched:
             problems.append("the campaign of the other cluster changed")
         if problems:
