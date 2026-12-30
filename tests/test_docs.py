@@ -74,13 +74,13 @@ def test_every_relative_link_resolves():
 
 def test_every_task_state_is_in_the_figure_and_in_the_reference():
     figure = (ASSETS / "task-states.svg").read_text()
-    section = _section("docs/backend-campaigns.md", "Task and campaign states")
+    section = _section("docs/reference/backend-campaigns.md", "Task and campaign states")
     for state in lifecycle.TASK_STATES:
         assert f">{state}</text>" in figure and f"| `{state}` |" in section, state
 
 
 def test_every_backend_setting_is_in_the_reference():
-    section = _section("docs/backend-campaigns.md", "Backend settings")
+    section = _section("docs/reference/backend-campaigns.md", "Backend settings")
     assert set(re.findall(r"^\| `(\w+)` \|", section, re.M)) == set(campaigns.DEFAULTS)
 
 

@@ -9,9 +9,9 @@ Announce the use of unity-hpc:dispatch to submit through the controller.
 
 1. Use the project's runner to build campaign JSON from its experiment YAML.
    Set a stable `project_id` and choose `result_storage` before planning. The default uses configured Drive. Use `local` for controller storage.
-   With [managed storage](../../docs/managed-campaign-storage.md), declare peak scratch `storage_bytes`, retained `result_bytes` across attempts and any named assets with their `asset_sha256` pins. Keep credentials out of declarations and bundles.
-   The [runner contract](../../docs/runner-contract.md) gives the rules for assets, bindings, errors and receipts.
-   For a new adapter, read [the campaign contract](../../docs/backend-campaigns.md).
+   With [managed storage](../../docs/reference/managed-campaign-storage.md), declare peak scratch `storage_bytes`, retained `result_bytes` across attempts and any named assets with their `asset_sha256` pins. Keep credentials out of declarations and bundles.
+   The [runner contract](../../docs/reference/runner-contract.md) gives the rules for assets, bindings, errors and receipts.
+   For a new adapter, read [the campaign contract](../../docs/reference/backend-campaigns.md).
    If any GPU with enough memory gives a valid result, declare `gpu_count` and `min_gpu_memory_mb` and no hardware names. The controller chooses the models.
    To use a cluster other than the default one, set `cluster` to its name. `mcp__unity-hpc__unity_backend` lists the names in `clusters`. Give the task a new `model_class` there. Each cluster has its own list of assets, and a container for one CPU type does not run on a cluster with another type.
    If the queue wait is long, let the task accept several GPU models (`gpu_options`). For many independent units of work, use a work pool (`work_pool`) and not fixed shards. The campaign contract describes both.

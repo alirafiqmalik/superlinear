@@ -4,8 +4,8 @@
 
 - Use the [glossary](CONTEXT.md). Avoid the retired terms.
 - Read [architecture](ARCHITECTURE.md) and the [controller module map](controller/README.md).
-- Follow [ADR 0009](docs/adr/0009-headless-campaign-controller.md). The missing ADR numbers belong to deleted records of retired designs; Git history has them.
-- Check the [campaign reference](docs/backend-campaigns.md) for declarations, routes, and recovery.
+- Follow [ADR 0009](.superlinear/architecture/adr/0009-headless-campaign-controller.md). The missing ADR numbers belong to deleted records of retired designs; Git history has them.
+- Check the [campaign reference](docs/reference/backend-campaigns.md) for declarations, routes, and recovery.
 - Respect the [Unity measurement limits](docs/research/unity-backend-capabilities.md). Leave unknowns unknown.
 - Report GPU allocations and step peaks separately. Neither measures time-weighted utilization.
 
@@ -39,5 +39,5 @@
 - Bump both plugin manifest versions for shipped code changes. Run `scripts/release-check`.
 - Generate figures with `python3 docs/assets/figures.py`. `tests/test_docs.py` checks figures and links.
 - Never delete a `bkup/*` branch. Create one only on explicit user request.
-- Use `gh` for [GitHub Issues](docs/agents/issue-tracker.md) and the [triage labels](docs/agents/triage-labels.md).
-- Follow the [domain conventions](docs/agents/domain.md). Record decisions in `docs/adr/` and flag conflicts with existing decisions.
+- Use `gh` for [GitHub Issues](.superlinear/agents/issue-tracker.md) and the [triage labels](.superlinear/agents/triage-labels.md).
+- Follow the [domain conventions](.superlinear/agents/domain.md). Record decisions in `.superlinear/architecture/adr/` and flag conflicts with existing decisions.

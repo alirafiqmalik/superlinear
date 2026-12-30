@@ -5,7 +5,7 @@ Ported from the phd-agentic-tools marketplace suite when plugins moved into
 standalone repositories.
 
 Scoped to the shipped code and the shipped documentation: lib/, scripts/,
-controller/, cluster-intel/, skills/, docs/, tests/ and the root guides.
+controller/, cluster-intel/, skills/, docs/, .superlinear/, tests/ and the root guides.
 """
 
 import subprocess
@@ -14,8 +14,8 @@ from pathlib import Path
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
 CODE_DIRS = ("lib", "scripts", "tests", "controller", "cluster-intel")
-DOC_DIRS = ("skills", "docs")
-ROOT_DOCS = ("README.md", "ARCHITECTURE.md", "CONTEXT.md")
+DOC_DIRS = ("skills", "docs", ".superlinear")
+ROOT_DOCS = ("README.md", "AGENTS.md", "ARCHITECTURE.md", "CONTEXT.md")
 BANNED = ("pi_taqi_umass_edu", "ahmalik", "autoresearch")
 
 EXCLUDED = {Path(__file__).name}
@@ -73,7 +73,7 @@ def test_no_unresolvable_plugin_dir_placeholder():
 def _doc_files():
     for top in DOC_DIRS:
         for path in (PLUGIN_ROOT / top).rglob("*"):
-            if path.is_file() and not SKIP_PARTS & set(path.parts) and path.suffix in {".md", ".json"}:
+            if path.is_file() and not SKIP_PARTS & set(path.parts) and path.suffix in {".md", ".json", ".html"}:
                 yield path
     for name in ROOT_DOCS:
         yield PLUGIN_ROOT / name

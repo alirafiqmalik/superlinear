@@ -1,6 +1,6 @@
 # Runner contract, schema 1: assets, bindings, errors and receipts
 
-This page defines the contract between a project runner and the controller in [managed campaign storage](managed-campaign-storage.md) mode, extending the general [campaign contract](backend-campaigns.md). A project talks only to the controller endpoint and never runs SSH, file transfer, or Slurm commands directly, even as a fallback. [ADR 0016](adr/0016-pinned-assets-and-retryable-refusals.md) records the design decisions.
+This page defines the contract between a project runner and the controller in [managed campaign storage](managed-campaign-storage.md) mode, extending the general [campaign contract](backend-campaigns.md). A project talks only to the controller endpoint and never runs SSH, file transfer, or Slurm commands directly, even as a fallback. [ADR 0016](../../.superlinear/architecture/adr/0016-pinned-assets-and-retryable-refusals.md) records the design decisions.
 
 ## 1. Declaration fields
 
@@ -53,7 +53,7 @@ Unknown top-level keys are stored with the declaration and affect `request_hash`
 
 [Persistent Unity inputs](managed-campaign-storage.md#keep-inputs-on-unity) need no controller-host file. Planning checks the catalog offline. Acceptance verifies the Unity stamp and can restore a missing file from its pinned Drive backup. An unavailable or changed source returns 503 before reserving scratch. A Stager rechecks the stamp at staging, and each compute allocation hashes the file against its size and SHA-256 before running the task.
 
-Local inputs must be single-link regular files matching the pinned size with no symlink components at plan and acceptance. Otherwise the controller returns 503. On a scratch miss, a Stager hashes the local file, uploads it to a private temporary file, verifies the upload, and renames it under the digest lock. On a scratch hit, staging can skip the full read ([ADR 0018](adr/0018-scratch-asset-verification.md)) when the read-only file matches both the controller record and Unity stamp. `source_staged` reports skipped digests in `scratch_assets_reused` separately from `cache_hit` for the bundle.
+Local inputs must be single-link regular files matching the pinned size with no symlink components at plan and acceptance. Otherwise the controller returns 503. On a scratch miss, a Stager hashes the local file, uploads it to a private temporary file, verifies the upload, and renames it under the digest lock. On a scratch hit, staging can skip the full read ([ADR 0018](../../.superlinear/architecture/adr/0018-scratch-asset-verification.md)) when the read-only file matches both the controller record and Unity stamp. `source_staged` reports skipped digests in `scratch_assets_reused` separately from `cache_hit` for the bundle.
 
 A staging failure stops submission with campaign error `stage: <detail>` and retries with [doubling backoff](backend-campaigns.md#failure-and-recovery) up to ten minutes (`stage_backoff` in campaign detail). A verification failure inside an allocation ends that attempt before the task command runs.
 

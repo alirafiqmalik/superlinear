@@ -1,8 +1,8 @@
 # Index owned storage and give every write a lifetime
 
-Accepted on 2026-12-19. Steps 1 and 2 cover the controller's source snapshots. The [managed storage contract](../managed-campaign-storage.md) adds independent quota pools, allocated scratch and per-attempt result retention. General claims and automatic scratch renewal remain proposed.
+Accepted on 2026-12-19. Steps 1 and 2 cover the controller's source snapshots. The [managed storage contract](../../../docs/reference/managed-campaign-storage.md) adds independent quota pools, allocated scratch and per-attempt result retention. General claims and automatic scratch renewal remain proposed.
 
-The shared PI work quota fills again and again. Each time, the operator asks an agent why. The agent runs serial `du` over NFS, guesses which folders can go, and asks before each removal. This ADR makes storage a measured, attributed, and reclaimable resource. It builds on the reachability-based reclamation in [Placement without managed storage](../managed-campaign-storage.md#placement-without-managed-storage) and on [ADR 0013](0013-content-addressed-campaign-storage.md).
+The shared PI work quota fills again and again. Each time, the operator asks an agent why. The agent runs serial `du` over NFS, guesses which folders can go, and asks before each removal. This ADR makes storage a measured, attributed, and reclaimable resource. It builds on the reachability-based reclamation in [Placement without managed storage](../../../docs/reference/managed-campaign-storage.md#placement-without-managed-storage) and on [ADR 0013](0013-content-addressed-campaign-storage.md).
 
 ## What a measurement showed
 

@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Campaign submission through verified result cursor — superlinear</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper: #fafafa;
+      --color-ink: #18181b;
+      --color-muted: #52525b;
+      --color-accent: #6d28d9;
+      --font-sans: 'Geist', system-ui, sans-serif;
+      --font-serif: 'Instrument Serif', Georgia, serif;
+      --font-mono: 'Geist Mono', ui-monospace, monospace;
+    }
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 2rem;
+    }
+    .frame { max-width: 1104px; width: 100%; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      font-weight: 500;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.4rem;
+    }
+    h1 {
+      font-family: var(--font-serif);
+      font-size: 2rem;
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.25rem;
+    }
+    .caption {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: var(--color-muted);
+      margin-top: 0.85rem;
+      line-height: 1.5;
+    }
+    svg { width: 100%; min-width: 1040px; display: block; }
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">SEQUENCE · END-TO-END FLOW · BB8CF8A + LOCAL CHANGES</p>
+    <h1>Campaign submission through verified result cursor</h1>
+    <div class="diagram-container">
+      <svg viewBox="0 0 1040 656" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="campaign-flow-sequence-title campaign-flow-sequence-desc">
+        <title id="campaign-flow-sequence-title">Campaign submission through verified result cursor</title>
+        <desc id="campaign-flow-sequence-desc">Sequence diagram tracing a campaign declaration from runner submission through staging, durable submission intent, sbatch with receipt or uncertain withdrawal, hardware attestation, archiving, and cursor reads.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#52525b"/></marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#6d28d9"/></marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#1d4ed8"/></marker>
+          <marker id="arrow-open" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polyline points="0 0, 8 3, 0 6" fill="none" stroke="#52525b" stroke-width="1.2"/></marker>
+        </defs>
+        <rect width="100%" height="100%" fill="#fafafa"/>
+        <line x1="120" y1="100" x2="120" y2="572" stroke="rgba(24,24,27,0.20)" stroke-width="1" stroke-dasharray="3,3"/>
+        <line x1="320" y1="100" x2="320" y2="572" stroke="rgba(24,24,27,0.20)" stroke-width="1" stroke-dasharray="3,3"/>
+        <line x1="520" y1="100" x2="520" y2="572" stroke="rgba(24,24,27,0.20)" stroke-width="1" stroke-dasharray="3,3"/>
+        <line x1="720" y1="100" x2="720" y2="572" stroke="rgba(24,24,27,0.20)" stroke-width="1" stroke-dasharray="3,3"/>
+        <line x1="920" y1="100" x2="920" y2="572" stroke="rgba(24,24,27,0.20)" stroke-width="1" stroke-dasharray="3,3"/>
+        <rect x="692" y="344" width="268" height="124" rx="4" fill="rgba(24,24,27,0.02)" stroke="rgba(24,24,27,0.20)" stroke-width="1"/>
+        <rect x="692" y="344" width="40" height="16" rx="2" fill="#fafafa" stroke="rgba(24,24,27,0.20)" stroke-width="1"/>
+        <text x="712" y="355" fill="#52525b" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.12em">ALT</text>
+        <text x="704" y="376" fill="#52525b" font-size="8" font-family="'Geist Mono', monospace">[receipt OK]</text>
+        <line x1="700" y1="408" x2="952" y2="408" stroke="rgba(24,24,27,0.20)" stroke-width="1" stroke-dasharray="4,3"/>
+        <text x="704" y="424" fill="#52525b" font-size="8" font-family="'Geist Mono', monospace">[reply lost -> check .start]</text>
+        <rect x="316" y="128" width="8" height="60" fill="rgba(24,24,27,0.06)" stroke="#52525b" stroke-width="0.8"/>
+        <rect x="516" y="200" width="8" height="72" fill="rgba(24,24,27,0.06)" stroke="#52525b" stroke-width="0.8"/>
+        <rect x="716" y="280" width="8" height="212" fill="rgba(24,24,27,0.06)" stroke="#52525b" stroke-width="0.8"/>
+        <rect x="916" y="320" width="8" height="160" fill="rgba(24,24,27,0.06)" stroke="#52525b" stroke-width="0.8"/>
+        <rect x="46" y="40" width="148" height="56" rx="6" fill="#fafafa"/>
+        <rect x="46" y="40" width="148" height="56" rx="6" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="54" y="46" width="52" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="80" y="56" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">CLIENT</text>
+        <text x="120" y="72" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Project Runner</text>
+        <rect x="246" y="40" width="148" height="56" rx="6" fill="#fafafa"/>
+        <rect x="246" y="40" width="148" height="56" rx="6" fill="rgba(109,40,217,0.06)" stroke="#6d28d9" stroke-width="1.2"/>
+        <rect x="254" y="46" width="32" height="14" rx="2" fill="transparent" stroke="rgba(109,40,217,0.40)" stroke-width="0.8"/>
+        <text x="270" y="56" fill="#6d28d9" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">API</text>
+        <text x="320" y="72" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Controller &amp; Journal</text>
+        <rect x="446" y="40" width="148" height="56" rx="6" fill="#fafafa"/>
+        <rect x="446" y="40" width="148" height="56" rx="6" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="454" y="46" width="52" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="480" y="56" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">STAGER</text>
+        <text x="520" y="72" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Stager Thread</text>
+        <rect x="646" y="40" width="148" height="56" rx="6" fill="#fafafa"/>
+        <rect x="646" y="40" width="148" height="56" rx="6" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="654" y="46" width="52" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="680" y="56" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">WORKER</text>
+        <text x="720" y="72" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Worker Thread</text>
+        <rect x="846" y="40" width="148" height="56" rx="6" fill="#fafafa"/>
+        <rect x="846" y="40" width="148" height="56" rx="6" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="854" y="46" width="52" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="880" y="56" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">REMOTE</text>
+        <text x="920" y="72" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Slurm &amp; Archive</text>
+        <line x1="120" y1="136" x2="316" y2="136" stroke="#1d4ed8" stroke-width="1.1" marker-end="url(#arrow-link)"/>
+        <rect x="172" y="121" width="92" height="12" rx="2" fill="#fafafa"/>
+        <text x="218" y="130" fill="#1d4ed8" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">POST CAMPAIGNS</text>
+        <line x1="324" y1="164" x2="516" y2="164" stroke="#52525b" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow-open)"/>
+        <rect x="382" y="149" width="76" height="12" rx="2" fill="#fafafa"/>
+        <text x="420" y="158" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">WAKE STAGER</text>
+        <line x1="316" y1="184" x2="120" y2="184" stroke="#52525b" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <rect x="178" y="169" width="80" height="12" rx="2" fill="#fafafa"/>
+        <text x="218" y="178" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">202 ACCEPTED</text>
+        <line x1="524" y1="216" x2="920" y2="216" stroke="#1d4ed8" stroke-width="1.1" marker-end="url(#arrow-link)"/>
+        <rect x="676" y="201" width="92" height="12" rx="2" fill="#fafafa"/>
+        <text x="722" y="210" fill="#1d4ed8" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">STAGE + VERIFY</text>
+        <line x1="516" y1="248" x2="320" y2="248" stroke="#52525b" stroke-width="1.1" marker-end="url(#arrow)"/>
+        <rect x="374" y="233" width="88" height="12" rx="2" fill="#fafafa"/>
+        <text x="418" y="242" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">RECORD STAGED</text>
+        <line x1="524" y1="268" x2="716" y2="268" stroke="#52525b" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow-open)"/>
+        <rect x="582" y="253" width="76" height="12" rx="2" fill="#fafafa"/>
+        <text x="620" y="262" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">WAKE WORKER</text>
+        <line x1="716" y1="296" x2="320" y2="296" stroke="#6d28d9" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+        <rect x="474" y="281" width="88" height="12" rx="2" fill="#fafafa"/>
+        <text x="518" y="290" fill="#6d28d9" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">COMMIT INTENT</text>
+        <line x1="724" y1="328" x2="916" y2="328" stroke="#1d4ed8" stroke-width="1.1" marker-end="url(#arrow-link)"/>
+        <rect x="774" y="313" width="92" height="12" rx="2" fill="#fafafa"/>
+        <text x="820" y="322" fill="#1d4ed8" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">STDIN + SBATCH</text>
+        <line x1="916" y1="392" x2="724" y2="392" stroke="#52525b" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <rect x="774" y="377" width="92" height="12" rx="2" fill="#fafafa"/>
+        <text x="820" y="386" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">JOB ID RECEIPT</text>
+        <line x1="916" y1="448" x2="724" y2="448" stroke="#52525b" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <rect x="762" y="433" width="116" height="12" rx="2" fill="#fafafa"/>
+        <text x="820" y="442" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">NO JOB -&gt; WITHDRAW</text>
+        <line x1="920" y1="496" x2="320" y2="496" stroke="#1d4ed8" stroke-width="1.1" marker-end="url(#arrow-link)"/>
+        <rect x="568" y="481" width="104" height="12" rx="2" fill="#fafafa"/>
+        <text x="620" y="490" fill="#1d4ed8" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">ATTEST + ARCHIVE</text>
+        <line x1="120" y1="540" x2="320" y2="540" stroke="#1d4ed8" stroke-width="1.1" marker-end="url(#arrow-link)"/>
+        <rect x="162" y="525" width="116" height="12" rx="2" fill="#fafafa"/>
+        <text x="220" y="534" fill="#1d4ed8" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">GET RESULTS CURSOR</text>
+        <line x1="40" y1="600" x2="1000" y2="600" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <text x="40" y="620" fill="#52525b" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+        <line x1="116" y1="616" x2="140" y2="616" stroke="#1d4ed8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <text x="148" y="620" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">HTTP / SSH / Archive</text>
+        <line x1="284" y1="616" x2="308" y2="616" stroke="#6d28d9" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+        <text x="316" y="620" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Durable intent before sbatch</text>
+        <line x1="492" y1="616" x2="516" y2="616" stroke="#52525b" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <text x="524" y="620" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Return reply</text>
+        <line x1="620" y1="616" x2="644" y2="616" stroke="#52525b" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow-open)"/>
+        <text x="652" y="620" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Async wake signal</text>
+
+      </svg>
+    </div>
+    <p class="caption">Every attempt uses a unique job name and remote flock receipt lock. An uncertain attempt is never resubmitted blindly; withdrawal atomically claims the .start symlink.</p>
+  </div>
+</body>
+</html>

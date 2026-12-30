@@ -6,7 +6,7 @@ Campaign pages support limits, cursors, and campaign or task state filters. HTTP
 
 ## How to get to it (user POV)
 
-Run `hpc-campaign list --limit 1 --task-state waiting`, then pass `next_cursor` to `--after` for the next page.
+Run `scripts/hpc-campaign list --limit 1 --task-state waiting`, then pass `next_cursor` to `--after` for the next page.
 
 ## Driving it with the journey
 
@@ -14,4 +14,4 @@ Submit two waiting campaigns through HTTP. Verify the CLI lists the newest first
 
 ## Gotchas
 
-A task's `waiting` state uses `--task-state`. The campaign's state is `accepted`.
+A task's `waiting` state uses `--task-state`. The campaign's state is `accepted`. The detail route omits `bundle_manifest.files` unless `?include_files=true` is passed.

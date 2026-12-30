@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lock ordering across HTTP, Worker, Stagers, and Archive — superlinear</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper: #fafafa;
+      --color-ink: #18181b;
+      --color-muted: #52525b;
+      --color-accent: #6d28d9;
+      --font-sans: 'Geist', system-ui, sans-serif;
+      --font-serif: 'Instrument Serif', Georgia, serif;
+      --font-mono: 'Geist Mono', ui-monospace, monospace;
+    }
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 2rem;
+    }
+    .frame { max-width: 1104px; width: 100%; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      font-weight: 500;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.4rem;
+    }
+    h1 {
+      font-family: var(--font-serif);
+      font-size: 2rem;
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.25rem;
+    }
+    .caption {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: var(--color-muted);
+      margin-top: 0.85rem;
+      line-height: 1.5;
+    }
+    svg { width: 100%; min-width: 1040px; display: block; }
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">SWIMLANE · CONCURRENCY &amp; LOCK HIERARCHY · BB8CF8A + LOCAL CHANGES</p>
+    <h1>Lock ordering across HTTP, Worker, Stagers, and Archive</h1>
+    <div class="diagram-container">
+      <svg viewBox="0 0 1040 512" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="worker-pass-and-locking-title worker-pass-and-locking-desc">
+        <title id="worker-pass-and-locking-title">Lock ordering across HTTP, Worker, Stagers, and Archive</title>
+        <desc id="worker-pass-and-locking-desc">Horizontal swimlanes showing which operations run outside campaigns.lock, which acquire per-lane campaigns.lock, and which acquire global Level 3 locks (bundles.lock, settings.lock, storage_index._lock).</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#52525b"/></marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#6d28d9"/></marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#1d4ed8"/></marker>
+          <marker id="arrow-open" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polyline points="0 0, 8 3, 0 6" fill="none" stroke="#52525b" stroke-width="1.2"/></marker>
+        </defs>
+        <rect width="100%" height="100%" fill="#fafafa"/>
+        <line x1="40" y1="40" x2="1000" y2="40" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <text x="108" y="92" fill="#52525b" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">HTTP API</text>
+        <rect x="40" y="136" width="960" height="96" fill="rgba(24,24,27,0.02)"/>
+        <line x1="40" y1="136" x2="1000" y2="136" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <text x="108" y="188" fill="#52525b" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">WORKER PASS</text>
+        <line x1="40" y1="232" x2="1000" y2="232" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <text x="108" y="284" fill="#52525b" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">STAGERS</text>
+        <rect x="40" y="328" width="960" height="96" fill="rgba(24,24,27,0.02)"/>
+        <line x1="40" y1="328" x2="1000" y2="328" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <text x="108" y="380" fill="#52525b" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">ARCHIVE / INDEX</text>
+        <line x1="40" y1="424" x2="1000" y2="424" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <line x1="176" y1="40" x2="176" y2="424" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <text x="304" y="28" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.12em">OUTSIDE CAMPAIGNS.LOCK</text>
+        <text x="568" y="28" fill="#6d28d9" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.12em">LEVEL 2 · CAMPAIGNS.LOCK</text>
+        <text x="852" y="28" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.12em">LEVEL 3 · GLOBAL LOCAL</text>
+        <line x1="432" y1="36" x2="432" y2="424" stroke="rgba(24,24,27,0.12)" stroke-width="1" stroke-dasharray="4,4"/>
+        <line x1="704" y1="36" x2="704" y2="424" stroke="rgba(24,24,27,0.12)" stroke-width="1" stroke-dasharray="4,4"/>
+        <line x1="400" y1="88" x2="464" y2="88" stroke="#52525b" stroke-width="1.1" marker-end="url(#arrow)"/>
+        <line x1="672" y1="88" x2="736" y2="88" stroke="#6d28d9" stroke-width="1.3" marker-end="url(#arrow-accent)"/>
+        <line x1="400" y1="184" x2="464" y2="184" stroke="#6d28d9" stroke-width="1.3" marker-end="url(#arrow-accent)"/>
+        <line x1="672" y1="184" x2="736" y2="184" stroke="#52525b" stroke-width="1.1" marker-end="url(#arrow)"/>
+        <line x1="400" y1="280" x2="464" y2="280" stroke="#52525b" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <path d="M 568,248 V 224 Q 568,216 568,216" fill="none" stroke="#52525b" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <line x1="400" y1="376" x2="464" y2="376" stroke="#52525b" stroke-width="1.1" marker-end="url(#arrow)"/>
+        <line x1="672" y1="376" x2="736" y2="376" stroke="#52525b" stroke-width="1.1" marker-end="url(#arrow)"/>
+        <rect x="208" y="56" width="192" height="64" rx="6" fill="#fafafa"/>
+        <rect x="208" y="56" width="192" height="64" rx="6" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="216" y="62" width="40" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="236" y="72" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">READ</text>
+        <text x="304" y="94" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Plan &amp; Result Reads</text>
+        <text x="304" y="110" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">no lock · idempotent</text>
+        <rect x="464" y="56" width="208" height="64" rx="6" fill="#fafafa"/>
+        <rect x="464" y="56" width="208" height="64" rx="6" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="472" y="62" width="44" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="494" y="72" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">WRITE</text>
+        <text x="568" y="94" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Accept · Cancel · Config</text>
+        <text x="568" y="110" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">per-lane campaigns.lock</text>
+        <rect x="736" y="56" width="232" height="64" rx="6" fill="#fafafa"/>
+        <rect x="736" y="56" width="232" height="64" rx="6" fill="rgba(109,40,217,0.06)" stroke="#6d28d9" stroke-width="1.2"/>
+        <rect x="744" y="62" width="32" height="14" rx="2" fill="transparent" stroke="rgba(109,40,217,0.40)" stroke-width="0.8"/>
+        <text x="760" y="72" fill="#6d28d9" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">L3</text>
+        <text x="852" y="94" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">bundles / settings.lock</text>
+        <text x="852" y="110" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">no remote cmd under lock</text>
+        <rect x="208" y="152" width="192" height="64" rx="6" fill="#fafafa"/>
+        <rect x="208" y="152" width="192" height="64" rx="6" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="216" y="158" width="44" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="238" y="168" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">BATCH</text>
+        <text x="304" y="190" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Catalog &amp; _look (&lt;=200)</text>
+        <text x="304" y="206" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">squeue + sacct pre-lock</text>
+        <rect x="464" y="152" width="208" height="64" rx="6" fill="#fafafa"/>
+        <rect x="464" y="152" width="208" height="64" rx="6" fill="rgba(109,40,217,0.06)" stroke="#6d28d9" stroke-width="1.2"/>
+        <rect x="472" y="158" width="40" height="14" rx="2" fill="transparent" stroke="rgba(109,40,217,0.40)" stroke-width="0.8"/>
+        <text x="492" y="168" fill="#6d28d9" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">PASS</text>
+        <text x="568" y="190" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Reconcile -&gt; Admit</text>
+        <text x="568" y="206" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">intent + stdin sbatch</text>
+        <rect x="736" y="152" width="232" height="64" rx="6" fill="#fafafa"/>
+        <rect x="736" y="152" width="232" height="64" rx="6" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="744" y="158" width="44" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="766" y="168" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">LEASE</text>
+        <text x="852" y="190" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">scratch_lease.maintain</text>
+        <text x="852" y="206" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">NB arch locks + _lock</text>
+        <rect x="208" y="248" width="192" height="64" rx="6" fill="#fafafa"/>
+        <rect x="208" y="248" width="192" height="64" rx="6" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="216" y="254" width="44" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="238" y="264" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">L1 NB</text>
+        <text x="304" y="286" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Upload Source &amp; Assets</text>
+        <text x="304" y="302" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">staging-{0..7}.lock + claim</text>
+        <rect x="464" y="248" width="208" height="64" rx="6" fill="#fafafa"/>
+        <rect x="464" y="248" width="208" height="64" rx="6" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="472" y="254" width="40" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="492" y="264" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">DONE</text>
+        <text x="568" y="286" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">record_staged / recover</text>
+        <text x="568" y="302" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">short SQLite tx; wakes pass</text>
+        <rect x="208" y="344" width="192" height="64" rx="6" fill="#fafafa"/>
+        <rect x="208" y="344" width="192" height="64" rx="6" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="216" y="350" width="44" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="238" y="360" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">L1 NB</text>
+        <text x="304" y="382" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Drive &amp; Checkpoints</text>
+        <text x="304" y="398" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">drive.lock (global) · ckpt</text>
+        <rect x="464" y="344" width="208" height="64" rx="6" fill="#fafafa"/>
+        <rect x="464" y="344" width="208" height="64" rx="6" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="472" y="350" width="52" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="498" y="360" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">BUDGET</text>
+        <text x="568" y="382" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">_staging_budget</text>
+        <text x="568" y="398" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">staging.lock -&gt; campaigns</text>
+        <rect x="736" y="344" width="232" height="64" rx="6" fill="#fafafa"/>
+        <rect x="736" y="344" width="232" height="64" rx="6" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="744" y="350" width="44" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="766" y="360" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">INDEX</text>
+        <text x="852" y="382" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Storage Index &amp; CLI</text>
+        <text x="852" y="398" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">storage_index._lock · sweep</text>
+        <line x1="40" y1="456" x2="1000" y2="456" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <text x="40" y="476" fill="#52525b" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+        <rect x="116" y="466" width="16" height="12" rx="2" fill="rgba(109,40,217,0.06)" stroke="#6d28d9" stroke-width="1.2"/>
+        <text x="140" y="476" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Critical ordering locks</text>
+        <rect x="291" y="466" width="16" height="12" rx="2" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="315" y="476" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Acquires Level 2 lock</text>
+        <line x1="456" y1="472" x2="480" y2="472" stroke="#6d28d9" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+        <text x="488" y="476" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Primary serialized handoff</text>
+        <line x1="654" y1="472" x2="678" y2="472" stroke="#52525b" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <text x="686" y="476" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Lock-free / wake signal</text>
+
+      </svg>
+    </div>
+    <p class="caption">Partial order: L1 non-blocking locks -&gt; L2 per-lane campaigns.lock -&gt; L3 global local locks (bundles.lock, settings.lock). No back-edge blocks, preventing deadlocks.</p>
+  </div>
+</body>
+</html>

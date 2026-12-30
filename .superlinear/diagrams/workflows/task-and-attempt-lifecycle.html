@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Task states, retries, and withdrawal transitions — superlinear</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper: #fafafa;
+      --color-ink: #18181b;
+      --color-muted: #52525b;
+      --color-accent: #6d28d9;
+      --font-sans: 'Geist', system-ui, sans-serif;
+      --font-serif: 'Instrument Serif', Georgia, serif;
+      --font-mono: 'Geist Mono', ui-monospace, monospace;
+    }
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 2rem;
+    }
+    .frame { max-width: 1064px; width: 100%; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      font-weight: 500;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.4rem;
+    }
+    h1 {
+      font-family: var(--font-serif);
+      font-size: 2rem;
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.25rem;
+    }
+    .caption {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: var(--color-muted);
+      margin-top: 0.85rem;
+      line-height: 1.5;
+    }
+    svg { width: 100%; min-width: 1000px; display: block; }
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">STATE MACHINE · LIFECYCLE PHASE MAP · BB8CF8A + LOCAL CHANGES</p>
+    <h1>Task states, retries, and withdrawal transitions</h1>
+    <div class="diagram-container">
+      <svg viewBox="0 0 1000 548" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="task-and-attempt-lifecycle-title task-and-attempt-lifecycle-desc">
+        <title id="task-and-attempt-lifecycle-title">Task states, retries, and withdrawal transitions</title>
+        <desc id="task-and-attempt-lifecycle-desc">Lifecycle state machine covering all 12 task states, recovery of uncertain submissions via atomic start markers, retryable refusals, infrastructure retries, cancellation, and terminal outcomes.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#52525b"/></marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#6d28d9"/></marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#1d4ed8"/></marker>
+          <marker id="arrow-open" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polyline points="0 0, 8 3, 0 6" fill="none" stroke="#52525b" stroke-width="1.2"/></marker>
+        </defs>
+        <rect width="100%" height="100%" fill="#fafafa"/>
+        <rect x="268" y="44" width="432" height="96" rx="8" fill="rgba(24,24,27,0.02)" stroke="rgba(24,24,27,0.12)" stroke-width="1" stroke-dasharray="4,4"/>
+        <rect x="280" y="48" width="156" height="16" rx="2" fill="#fafafa"/>
+        <text x="358" y="59" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">UNCERTAIN RECOVERY</text>
+        <rect x="40" y="156" width="920" height="180" rx="8" fill="rgba(24,24,27,0.02)" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <rect x="520" y="160" width="136" height="16" rx="2" fill="#fafafa"/>
+        <text x="588" y="171" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">ACTIVE LIFECYCLE</text>
+        <rect x="40" y="352" width="920" height="120" rx="8" fill="rgba(24,24,27,0.02)" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <rect x="52" y="356" width="148" height="16" rx="2" fill="#fafafa"/>
+        <text x="126" y="367" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">TERMINAL OUTCOMES</text>
+        <circle cx="56" cy="220" r="6" fill="#18181b"/>
+        <line x1="62" y1="220" x2="76" y2="220" stroke="#18181b" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="204" y1="220" x2="244" y2="220" stroke="#52525b" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="372" y1="220" x2="412" y2="220" stroke="#52525b" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="540" y1="220" x2="580" y2="220" stroke="#52525b" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="708" y1="220" x2="748" y2="220" stroke="#52525b" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <path d="M 308,196 V 104 Q 308,96 316,96 H 328" fill="none" stroke="#6d28d9" stroke-width="1.3" marker-end="url(#arrow-accent)"/>
+        <rect x="204" y="125" width="68" height="12" rx="2" fill="#fafafa"/>
+        <text x="238" y="134" fill="#6d28d9" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">LOST REPLY</text>
+        <path d="M 456,96 H 468 Q 476,96 476,104 V 196" fill="none" stroke="#52525b" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <rect x="488" y="125" width="64" height="12" rx="2" fill="#fafafa"/>
+        <text x="520" y="134" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">FOUND JOB</text>
+        <path d="M 328,84 H 148 Q 140,84 140,92 V 196" fill="none" stroke="#52525b" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <rect x="158" y="67" width="116" height="12" rx="2" fill="#fafafa"/>
+        <text x="216" y="76" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">WITHDRAWN (.start)</text>
+        <path d="M 876,208 H 900 Q 908,208 908,200 V 32 Q 908,24 900,24 H 124 Q 116,24 116,32 V 196" fill="none" stroke="#52525b" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <rect x="536" y="11" width="208" height="12" rx="2" fill="#fafafa"/>
+        <text x="640" y="20" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">NODE_FAIL / PREEMPTED / WORK POOL</text>
+        <path d="M 280,244 V 260 Q 280,268 272,268 H 172 Q 164,268 164,260 V 244" fill="none" stroke="#52525b" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <rect x="166" y="273" width="112" height="12" rx="2" fill="#fafafa"/>
+        <text x="222" y="282" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">RETRYABLE REFUSAL</text>
+        <path d="M 476,244 V 290 Q 476,298 484,298 H 504" fill="none" stroke="#52525b" stroke-width="1.1" marker-end="url(#arrow)"/>
+        <path d="M 644,244 V 290 Q 644,298 636,298 H 632" fill="none" stroke="#52525b" stroke-width="1.1" marker-end="url(#arrow)"/>
+        <line x1="140" y1="244" x2="140" y2="388" stroke="#52525b" stroke-width="1.1" marker-end="url(#arrow)"/>
+        <line x1="308" y1="244" x2="308" y2="388" stroke="#52525b" stroke-width="1.1" marker-end="url(#arrow)"/>
+        <path d="M 568,320 V 336 Q 568,344 560,344 H 484 Q 476,344 476,352 V 388" fill="none" stroke="#52525b" stroke-width="1.1" marker-end="url(#arrow)"/>
+        <path d="M 780,244 V 336 Q 780,344 772,344 H 652 Q 644,344 644,352 V 388" fill="none" stroke="#52525b" stroke-width="1.1" marker-end="url(#arrow)"/>
+        <line x1="820" y1="244" x2="820" y2="388" stroke="#6d28d9" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+        <rect x="328" y="72" width="128" height="48" rx="8" fill="#fafafa"/>
+        <rect x="328" y="72" width="128" height="48" rx="8" fill="rgba(109,40,217,0.06)" stroke="#6d28d9" stroke-width="1.2"/>
+        <text x="392" y="94" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">uncertain</text>
+        <text x="392" y="110" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">check .start / sacct</text>
+        <rect x="76" y="196" width="128" height="48" rx="8" fill="#fafafa"/>
+        <rect x="76" y="196" width="128" height="48" rx="8" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="140" y="218" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">waiting</text>
+        <text x="140" y="234" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">deps / stage / hours</text>
+        <rect x="244" y="196" width="128" height="48" rx="8" fill="#fafafa"/>
+        <rect x="244" y="196" width="128" height="48" rx="8" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="308" y="218" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">submitting</text>
+        <text x="308" y="234" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">intent recorded</text>
+        <rect x="412" y="196" width="128" height="48" rx="8" fill="#fafafa"/>
+        <rect x="412" y="196" width="128" height="48" rx="8" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="476" y="218" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">accepted</text>
+        <text x="476" y="234" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">queued in Slurm</text>
+        <rect x="580" y="196" width="128" height="48" rx="8" fill="#fafafa"/>
+        <rect x="580" y="196" width="128" height="48" rx="8" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="644" y="218" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">running</text>
+        <text x="644" y="234" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">job runs / completing</text>
+        <rect x="748" y="196" width="128" height="48" rx="8" fill="#fafafa"/>
+        <rect x="748" y="196" width="128" height="48" rx="8" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="812" y="218" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">fetching</text>
+        <text x="812" y="234" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">slot free; archiving</text>
+        <rect x="504" y="276" width="128" height="44" rx="8" fill="#fafafa"/>
+        <rect x="504" y="276" width="128" height="44" rx="8" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="568" y="296" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">cancelling</text>
+        <text x="568" y="312" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">scancel requested</text>
+        <rect x="76" y="388" width="128" height="48" rx="8" fill="#fafafa"/>
+        <rect x="76" y="388" width="128" height="48" rx="8" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="140" y="410" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">blocked</text>
+        <text x="140" y="426" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">dependency failed</text>
+        <rect x="244" y="388" width="128" height="48" rx="8" fill="#fafafa"/>
+        <rect x="244" y="388" width="128" height="48" rx="8" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="308" y="410" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">rejected</text>
+        <text x="308" y="426" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">final Slurm refusal</text>
+        <rect x="412" y="388" width="128" height="48" rx="8" fill="#fafafa"/>
+        <rect x="412" y="388" width="128" height="48" rx="8" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="476" y="410" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">cancelled</text>
+        <text x="476" y="426" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">stopped or withdrawn</text>
+        <rect x="580" y="388" width="128" height="48" rx="8" fill="#fafafa"/>
+        <rect x="580" y="388" width="128" height="48" rx="8" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="644" y="410" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">failed</text>
+        <text x="644" y="426" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">error / idle / missing</text>
+        <rect x="748" y="388" width="128" height="48" rx="8" fill="#fafafa"/>
+        <rect x="748" y="388" width="128" height="48" rx="8" fill="rgba(109,40,217,0.06)" stroke="#6d28d9" stroke-width="1.2"/>
+        <text x="812" y="410" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">completed</text>
+        <text x="812" y="426" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">outputs + GPU OK</text>
+        <circle cx="812" cy="454" r="8" fill="none" stroke="#18181b" stroke-width="1.2"/>
+        <circle cx="812" cy="454" r="4.5" fill="#6d28d9"/>
+        <line x1="40" y1="492" x2="960" y2="492" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <text x="40" y="512" fill="#52525b" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+        <rect x="116" y="502" width="16" height="12" rx="2" fill="rgba(109,40,217,0.06)" stroke="#6d28d9" stroke-width="1.2"/>
+        <text x="140" y="512" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Focal check &amp; success state</text>
+        <line x1="311" y1="508" x2="335" y2="508" stroke="#52525b" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <text x="343" y="512" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Retry / withdrawal return</text>
+        <rect x="504" y="502" width="16" height="12" rx="2" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="528" y="512" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Cancelling or terminal end state</text>
+        <line x1="724" y1="508" x2="748" y2="508" stroke="#52525b" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <text x="756" y="512" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">State transition</text>
+
+      </svg>
+    </div>
+    <p class="caption">Campaign roll-up (store.roll_up): completed when all tasks complete (or 1 in a work_pool); cancelled if only completed/cancelled; otherwise failed.</p>
+  </div>
+</body>
+</html>

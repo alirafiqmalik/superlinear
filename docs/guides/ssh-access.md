@@ -6,7 +6,7 @@ Keep passphrases out of configuration files, arguments, environment variables, a
 
 ## Select the key and agent
 
-Use the same alias and identity in the [backend settings](../backend-campaigns.md#backend-settings) and [telemetry settings](operate.md#collect-telemetry).
+Use the same alias and identity in the [backend settings](../reference/backend-campaigns.md#backend-settings) and [telemetry settings](operate.md#collect-telemetry).
 Replace `unity` with your alias. Check the host, user, `IdentityFile`, and `IdentityAgent`.
 
 ```sh
@@ -40,7 +40,7 @@ The connection keeps the group membership of its login. Restart the controller a
 
 ## Use a cluster with a manual login
 
-Some clusters ask for a password and a second factor at each login. Set `manual_login` to `true` in the [settings](../backend-campaigns.md#backend-settings) of such a cluster.
+Some clusters ask for a password and a second factor at each login. Set `manual_login` to `true` in the [settings](../reference/backend-campaigns.md#backend-settings) of such a cluster.
 The controller then uses only a login that you opened. It never starts one. Give the alias a shared connection in your SSH configuration:
 
 ```text

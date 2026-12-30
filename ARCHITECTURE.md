@@ -2,7 +2,7 @@
 
 ## Ownership
 
-The [campaign contract](docs/adr/0009-headless-campaign-controller.md) separates scientific decisions from cluster operations. Only the runner needs Unity-specific settings in a project.
+The [campaign contract](.superlinear/architecture/adr/0009-headless-campaign-controller.md) separates scientific decisions from cluster operations. Only the runner needs Unity-specific settings in a project.
 
 | Component | Owns | Interface |
 |---|---|---|
@@ -71,16 +71,16 @@ The Worker records a step without an effect directly.
 
 The journal commits the intent, attempt row, task state, and result event together.
 If the receipt is missing, the Worker looks up the unique job name. It never resubmits an uncertain attempt.
-A start marker on Unity lets only one of two parties go on: the job of the attempt, or the controller that withdraws it. After a withdrawal the task gets a new attempt with a new job name. See [ADR 0009](docs/adr/0009-headless-campaign-controller.md).
+A start marker on Unity lets only one of two parties go on: the job of the attempt, or the controller that withdraws it. After a withdrawal the task gets a new attempt with a new job name. See [ADR 0009](.superlinear/architecture/adr/0009-headless-campaign-controller.md).
 When the failure proves that Slurm holds no job, the task returns to `waiting` and the attempt number is used again.
 The journal derives campaign state from task states. In a work pool, one completed task triggers cancellation of the remaining work.
-See [states](docs/backend-campaigns.md#task-and-campaign-states) and [failure and recovery](docs/backend-campaigns.md#failure-and-recovery).
+See [states](docs/reference/backend-campaigns.md#task-and-campaign-states) and [failure and recovery](docs/reference/backend-campaigns.md#failure-and-recovery).
 
 ## Lanes
 
 Each configured cluster has a lane: its own settings, Catalog, limits, `campaigns.lock`, Worker, Stagers, and archive threads. So a cluster that does not answer delays no other cluster.
 [`clusters.lane`](controller/clusters.py) sets the cluster that a thread serves. The settings, locks, and journal queries for work follow it. The frozen SSH alias of a campaign selects its lane.
-Lanes share the journal, the bundle objects, the activity log, and Google Drive. While the login to a cluster with a [manual login](docs/guides/ssh-access.md#use-a-cluster-with-a-manual-login) is closed, its lane waits, except for uploads to Google Drive. See [ADR 0023](docs/adr/0023-one-lane-for-each-cluster.md).
+Lanes share the journal, the bundle objects, the activity log, and Google Drive. While the login to a cluster with a [manual login](docs/guides/ssh-access.md#use-a-cluster-with-a-manual-login) is closed, its lane waits, except for uploads to Google Drive. See [ADR 0023](.superlinear/architecture/adr/0023-one-lane-for-each-cluster.md).
 
 ## Worker pass
 
@@ -102,7 +102,7 @@ Holding the lock through submission prevents cancellation between the eligibilit
 
 The Worker counts the tasks, nodes, CPUs, and GPUs of the task slots by QOS and across the account. Each task uses its own QOS or its campaign's frozen default.
 A task holds its slot from the submission intent until Slurm reports that its job ended. Result transfer holds no slot.
-On a cluster with a limit of hours, a task also needs [enough free hours](docs/adr/0024-fit-jobs-to-the-remaining-hours.md), or it waits.
+On a cluster with a limit of hours, a task also needs [enough free hours](.superlinear/architecture/adr/0024-fit-jobs-to-the-remaining-hours.md), or it waits.
 Accepted and uncertain submissions add to the totals. After an admission exception, the Worker recounts because an intent may already have committed.
 A campaign error leaves other campaigns eligible for the pass unless the journal cannot record the error.
 
@@ -116,7 +116,7 @@ A slow upload would delay unrelated jobs if it ran in the Worker pass. These two
 
 ![One job finished within 34 minutes of acceptance while the other campaign spent more than 38 minutes in staging.](docs/assets/phase-times.svg)
 
-[Stagers](docs/adr/0021-uploads-outside-the-worker-pass.md) claim ready campaigns in order of readiness. File locks enforce `max_concurrent_stagings` across processes.
+[Stagers](.superlinear/architecture/adr/0021-uploads-outside-the-worker-pass.md) claim ready campaigns in order of readiness. File locks enforce `max_concurrent_stagings` across processes.
 Claims prevent concurrent uploads to the same source or asset. Staging can proceed even when all task slots are full.
 A Stager holds a staging claim and reads bundle objects or a legacy archive without `campaigns.lock`.
 The claim protects the campaign, its storage, and the legacy archive even after cancellation.
@@ -126,22 +126,22 @@ A Stager checks the Unity source cache under a lock for the bundle digest.
 It requires real directories and a matching digest marker. It preserves unexpected links and conflicting files for inspection.
 On a miss, it transfers a temporary archive to a private directory and verifies the archive digest.
 It extracts the source and removes the archive before it publishes the read-only snapshot.
-The campaign links to that snapshot. A legacy source directory can stay in place if its archive marker matches. See [source paths and timing](docs/backend-campaigns.md#source-reuse-and-delivery-latency).
+The campaign links to that snapshot. A legacy source directory can stay in place if its archive marker matches. See [source paths and timing](docs/reference/backend-campaigns.md#source-reuse-and-delivery-latency).
 
 ## Hardware class
 
 The journal locks each GPU model class to a fingerprint across campaigns.
-One exact GPU model uses typed GRES. A list of [GPU options](docs/backend-campaigns.md#accept-several-gpu-models) uses an untyped count and a feature constraint. The fingerprint covers the whole list. The attestation records the assigned model.
+One exact GPU model uses typed GRES. A list of [GPU options](docs/reference/backend-campaigns.md#accept-several-gpu-models) uses an untyped count and a feature constraint. The fingerprint covers the whole list. The attestation records the assigned model.
 The job and controller use the same [device match rule](controller/attestation.py) before the command and after retrieval.
 Only a single-model request also binds the observed device names and memory.
-A [minimum GPU memory](docs/backend-campaigns.md#let-the-cluster-choose-the-gpu) names no hardware. The Planner fits it to the campaign's cluster as GPU options, and the fingerprint covers the request.
+A [minimum GPU memory](docs/reference/backend-campaigns.md#let-the-cluster-choose-the-gpu) names no hardware. The Planner fits it to the campaign's cluster as GPU options, and the fingerprint covers the request.
 The lock of a class also names its cluster. A lock without a name belongs to the default cluster.
 
 ## Cluster access
 
 Every part of the controller reaches Unity through Cluster access.
 The production transport runs commands, sends scripts, and transfers files through the configured SSH alias.
-Campaign commands and transfers [share one connection](docs/guides/ssh-access.md#share-one-connection). For a cluster with a manual login, no command starts a login. See [ADR 0022](docs/adr/0022-cluster-name-neutral-gpu-request-shared-connection.md).
+Campaign commands and transfers [share one connection](docs/guides/ssh-access.md#share-one-connection). For a cluster with a manual login, no command starts a login. See [ADR 0022](.superlinear/architecture/adr/0022-cluster-name-neutral-gpu-request-shared-connection.md).
 Tests run the same protocols with local Bash and rsync.
 The health route checks identity locally. The [SSH test](docs/guides/ssh-access.md) connects to Unity.
 
@@ -153,7 +153,7 @@ The Worker loads one copy at the first placement of each pass. Wall time determi
 ## Data
 
 The controller keeps these files under `$UNITY_HPC_DATA/controller/`.
-See [state and backups](docs/backend-campaigns.md#state-and-backups) before you move or restore them.
+See [state and backups](docs/reference/backend-campaigns.md#state-and-backups) before you move or restore them.
 
 | Path | Contents |
 |---|---|
@@ -163,7 +163,7 @@ See [state and backups](docs/backend-campaigns.md#state-and-backups) before you 
 | `bundle-objects/` | Immutable file bytes shared across experiment bundles |
 | `campaigns/` | Retrieved files, checkpoints, local archives, and any [legacy archives](docs/guides/operate.md#import-and-retire-legacy-archives) |
 | `asset-verifications/` | Local records of asset checks |
-| `storage-index.db` | [Storage index](docs/managed-campaign-storage.md#storage-index) for owned roots and quota pools |
+| `storage-index.db` | [Storage index](docs/reference/managed-campaign-storage.md#storage-index) for owned roots and quota pools |
 | `events.jsonl` | Controller activity log, separate from campaign result events |
 
 Each journal operation uses one SQLite transaction. Readers see a consistent snapshot. Acceptance verifies bundle objects before it commits references to them.
@@ -171,16 +171,16 @@ The separate [telemetry archive](docs/guides/operate.md#collect-telemetry) under
 
 ## Managed storage
 
-[Managed storage](docs/managed-campaign-storage.md) reserves scratch and result space at acceptance.
+[Managed storage](docs/reference/managed-campaign-storage.md) reserves scratch and result space at acceptance.
 A Stager checks asset verification stamps. Each compute allocation checks the full digest.
 The Worker checks the scratch lease against the task walltime before submission.
 Archive threads preserve checkpoints, retrieve results, and publish them on the controller host or Google Drive. Task completion and Drive verification have separate receipts. A task can finish before Drive verification.
-Another cluster has managed storage without a lease, and clusters with one file system can share the assets. See [ADR 0026](docs/adr/0026-managed-storage-on-each-cluster.md).
-A cluster without managed storage uses only the last step: the Worker collects the results, and the archive thread sends them to the Drive of the default cluster. See [ADR 0025](docs/adr/0025-send-results-of-each-cluster-through-the-controller.md).
+Another cluster has managed storage without a lease, and clusters with one file system can share the assets. See [ADR 0026](.superlinear/architecture/adr/0026-managed-storage-on-each-cluster.md).
+A cluster without managed storage uses only the last step: the Worker collects the results, and the archive thread sends them to the Drive of the default cluster. See [ADR 0025](.superlinear/architecture/adr/0025-send-results-of-each-cluster-through-the-controller.md).
 
 ## Interfaces
 
-The CLI and the controller's single loopback MCP endpoint use the same [HTTP routes](docs/backend-campaigns.md#http-routes).
+The CLI and the controller's single loopback MCP endpoint use the same [HTTP routes](docs/reference/backend-campaigns.md#http-routes).
 The [module map](controller/README.md) identifies the implementation of each operation.
 
 ## Scheduling limits

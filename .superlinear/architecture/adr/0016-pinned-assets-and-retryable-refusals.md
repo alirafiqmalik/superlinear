@@ -26,7 +26,7 @@ An offline check of plugin version 0.24.0 with a synthetic two-campaign fixture 
 - **503 for unavailable storage.** A new `Unavailable` error (a `CampaignError` with status 503) covers the scratch lease, scratch quota, result pool, ordered storage location and asset source refusals. Nothing is accepted or reserved. Worker paths keep their text in `campaign.error`; their behavior does not change.
 - **Status in every error body.** HTTP and MCP error bodies contain `"status": <HTTP status>`.
 
-[The runner contract](../runner-contract.md) gives the full rules and the test plan.
+[The runner contract](../../../docs/reference/runner-contract.md) gives the full rules and the test plan.
 
 ## Consequences
 

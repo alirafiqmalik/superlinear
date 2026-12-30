@@ -1,6 +1,6 @@
 # Controller module map
 
-See [architecture](../ARCHITECTURE.md) for the order of operations and [the campaign reference](../docs/backend-campaigns.md) for the HTTP contract.
+See [architecture](../ARCHITECTURE.md) for the order of operations and [the campaign reference](../docs/reference/backend-campaigns.md) for the HTTP contract.
 
 | Module | Responsibility |
 |---|---|

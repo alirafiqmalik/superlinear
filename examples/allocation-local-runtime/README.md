@@ -1,6 +1,6 @@
 # Stage a Lean runtime on a compute node
 
-Use this example when the Lean toolchain and source tree exceed the [bundle limit](../../docs/backend-campaigns.md#declare-a-campaign).
+Use this example when the Lean toolchain and source tree exceed the [bundle limit](../../docs/reference/backend-campaigns.md#declare-a-campaign).
 The project calls the helper inside each allocation. The controller does not install the runtime.
 
 ## Prepare the inputs

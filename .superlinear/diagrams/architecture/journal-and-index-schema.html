@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Campaign journal and storage index tables — superlinear</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper: #fafafa;
+      --color-ink: #18181b;
+      --color-muted: #52525b;
+      --color-accent: #6d28d9;
+      --font-sans: 'Geist', system-ui, sans-serif;
+      --font-serif: 'Instrument Serif', Georgia, serif;
+      --font-mono: 'Geist Mono', ui-monospace, monospace;
+    }
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 2rem;
+    }
+    .frame { max-width: 1224px; width: 100%; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      font-weight: 500;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.4rem;
+    }
+    h1 {
+      font-family: var(--font-serif);
+      font-size: 2rem;
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.25rem;
+    }
+    .caption {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: var(--color-muted);
+      margin-top: 0.85rem;
+      line-height: 1.5;
+    }
+    svg { width: 100%; min-width: 1160px; display: block; }
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">DATABASE SCHEMA · PERSISTENCE · BB8CF8A + LOCAL CHANGES</p>
+    <h1>Campaign journal and storage index tables</h1>
+    <div class="diagram-container">
+      <svg viewBox="0 0 1160 692" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="journal-and-index-schema-title journal-and-index-schema-desc">
+        <title id="journal-and-index-schema-title">Campaign journal and storage index tables</title>
+        <desc id="journal-and-index-schema-desc">Physical SQLite tables and column-level foreign keys inside campaigns.db alongside companion journal tables, storage-index.db, and on-disk controller directories.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#52525b"/></marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#6d28d9"/></marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#1d4ed8"/></marker>
+          <marker id="arrow-open" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polyline points="0 0, 8 3, 0 6" fill="none" stroke="#52525b" stroke-width="1.2"/></marker>
+        </defs>
+        <rect width="100%" height="100%" fill="#fafafa"/>
+        <rect x="40" y="40" width="1080" height="424" rx="8" fill="rgba(24,24,27,0.02)" stroke="rgba(24,24,27,0.12)" stroke-width="1" stroke-dasharray="4,4"/>
+        <rect x="52" y="44" width="392" height="16" rx="2" fill="#fafafa"/>
+        <text x="248" y="55" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">CAMPAIGNS.DB · SQLITE WAL · SCHEMA V3 (5 CORE TABLES SHOWN)</text>
+        <line x1="364" y1="120" x2="304" y2="120" stroke="#52525b" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <rect x="324" y="103" width="20" height="12" rx="2" fill="#fafafa"/>
+        <text x="334" y="112" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">FK</text>
+        <path d="M 68,352 H 56 Q 48,352 48,344 V 128 Q 48,120 56,120 H 68" fill="none" stroke="#6d28d9" stroke-width="1.3" marker-end="url(#arrow-accent)"/>
+        <rect x="88" y="287" width="52" height="12" rx="2" fill="#fafafa"/>
+        <text x="114" y="296" fill="#6d28d9" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">RETAINS</text>
+        <line x1="648" y1="120" x2="588" y2="120" stroke="#52525b" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <rect x="608" y="103" width="20" height="12" rx="2" fill="#fafafa"/>
+        <text x="618" y="112" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">FK</text>
+        <line x1="648" y1="144" x2="588" y2="144" stroke="#52525b" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <path d="M 872,328 H 896 Q 904,328 904,320 V 176 Q 904,168 896,168 H 872" fill="none" stroke="#1d4ed8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <rect x="916" y="243" width="80" height="12" rx="2" fill="#fafafa"/>
+        <text x="956" y="252" fill="#1d4ed8" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">FK · ATTEMPT</text>
+        <rect x="68" y="80" width="236" height="196" rx="6" fill="#fafafa"/>
+        <rect x="68" y="80" width="236" height="28" rx="6" fill="#f1f1f4"/>
+        <rect x="68" y="100" width="236" height="8" fill="#f1f1f4"/>
+        <line x1="68" y1="108" x2="304" y2="108" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <rect x="68" y="80" width="236" height="196" rx="6" fill="none" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="78" y="98" fill="#18181b" font-size="11" font-weight="600" font-family="'Geist', sans-serif">campaigns</text>
+        <rect x="260" y="87" width="36" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.7"/>
+        <text x="278" y="97" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">TABLE</text>
+        <text x="78" y="123" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">id</text>
+        <rect x="194" y="113" width="22" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.7"/>
+        <text x="205" y="123" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle">PK</text>
+        <text x="294" y="123" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">TEXT</text>
+        <rect x="69" y="132" width="234" height="24" fill="rgba(24,24,27,0.02)"/>
+        <text x="78" y="147" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">spec</text>
+        <text x="294" y="147" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">JSON</text>
+        <text x="78" y="171" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">request_hash</text>
+        <rect x="194" y="161" width="22" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.7"/>
+        <text x="205" y="171" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle">UQ</text>
+        <text x="294" y="171" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">TEXT</text>
+        <rect x="69" y="180" width="234" height="24" fill="rgba(24,24,27,0.02)"/>
+        <text x="78" y="195" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">state</text>
+        <text x="294" y="195" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">TEXT</text>
+        <text x="78" y="219" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">staged</text>
+        <text x="294" y="219" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">INT</text>
+        <rect x="69" y="228" width="234" height="24" fill="rgba(24,24,27,0.02)"/>
+        <text x="78" y="243" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">stage_failures</text>
+        <text x="294" y="243" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">INT</text>
+        <text x="78" y="267" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">created_at</text>
+        <text x="294" y="267" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">REAL</text>
+        <rect x="68" y="312" width="236" height="148" rx="6" fill="#fafafa"/>
+        <rect x="68" y="312" width="236" height="28" rx="6" fill="rgba(109,40,217,0.06)"/>
+        <rect x="68" y="332" width="236" height="8" fill="rgba(109,40,217,0.06)"/>
+        <line x1="68" y1="340" x2="304" y2="340" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <rect x="68" y="312" width="236" height="148" rx="6" fill="none" stroke="#6d28d9" stroke-width="1"/>
+        <text x="78" y="330" fill="#18181b" font-size="11" font-weight="600" font-family="'Geist', sans-serif">staging_claims</text>
+        <rect x="260" y="319" width="36" height="14" rx="2" fill="transparent" stroke="#6d28d9" stroke-width="0.7"/>
+        <text x="278" y="329" fill="#6d28d9" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">TABLE</text>
+        <text x="78" y="355" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">campaign_id</text>
+        <rect x="194" y="345" width="22" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.7"/>
+        <text x="205" y="355" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle">PK</text>
+        <text x="294" y="355" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">TEXT</text>
+        <rect x="69" y="364" width="234" height="24" fill="rgba(24,24,27,0.02)"/>
+        <text x="78" y="379" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">slot</text>
+        <text x="294" y="379" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">INT</text>
+        <text x="78" y="403" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">replaced</text>
+        <text x="294" y="403" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">JSON</text>
+        <rect x="69" y="412" width="234" height="24" fill="rgba(24,24,27,0.02)"/>
+        <text x="78" y="427" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">processes</text>
+        <text x="294" y="427" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">JSON</text>
+        <text x="78" y="451" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">fences</text>
+        <text x="294" y="451" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">JSON</text>
+        <rect x="364" y="80" width="224" height="196" rx="6" fill="#fafafa"/>
+        <rect x="364" y="80" width="224" height="28" rx="6" fill="#f1f1f4"/>
+        <rect x="364" y="100" width="224" height="8" fill="#f1f1f4"/>
+        <line x1="364" y1="108" x2="588" y2="108" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <rect x="364" y="80" width="224" height="196" rx="6" fill="none" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="374" y="98" fill="#18181b" font-size="11" font-weight="600" font-family="'Geist', sans-serif">tasks</text>
+        <rect x="544" y="87" width="36" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.7"/>
+        <text x="562" y="97" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">TABLE</text>
+        <text x="374" y="123" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">campaign_id</text>
+        <rect x="478" y="113" width="22" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.7"/>
+        <text x="489" y="123" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle">PK</text>
+        <text x="578" y="123" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">TEXT</text>
+        <rect x="365" y="132" width="222" height="24" fill="rgba(24,24,27,0.02)"/>
+        <text x="374" y="147" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">task_id</text>
+        <rect x="478" y="137" width="22" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.7"/>
+        <text x="489" y="147" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle">PK</text>
+        <text x="578" y="147" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">TEXT</text>
+        <text x="374" y="171" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">state</text>
+        <text x="578" y="171" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">TEXT</text>
+        <rect x="365" y="180" width="222" height="24" fill="rgba(24,24,27,0.02)"/>
+        <text x="374" y="195" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">attempt</text>
+        <text x="578" y="195" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">INT</text>
+        <text x="374" y="219" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">job_id / name</text>
+        <text x="578" y="219" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">TEXT</text>
+        <rect x="365" y="228" width="222" height="24" fill="rgba(24,24,27,0.02)"/>
+        <text x="374" y="243" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">eligible_at</text>
+        <text x="578" y="243" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">REAL</text>
+        <text x="374" y="267" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">artifacts</text>
+        <text x="578" y="267" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">JSON</text>
+        <rect x="648" y="80" width="224" height="196" rx="6" fill="#fafafa"/>
+        <rect x="648" y="80" width="224" height="28" rx="6" fill="#f1f1f4"/>
+        <rect x="648" y="100" width="224" height="8" fill="#f1f1f4"/>
+        <line x1="648" y1="108" x2="872" y2="108" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <rect x="648" y="80" width="224" height="196" rx="6" fill="none" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="658" y="98" fill="#18181b" font-size="11" font-weight="600" font-family="'Geist', sans-serif">attempts</text>
+        <rect x="828" y="87" width="36" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.7"/>
+        <text x="846" y="97" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">TABLE</text>
+        <text x="658" y="123" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">campaign_id</text>
+        <rect x="762" y="113" width="22" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.7"/>
+        <text x="773" y="123" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle">PK</text>
+        <text x="862" y="123" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">TEXT</text>
+        <rect x="649" y="132" width="222" height="24" fill="rgba(24,24,27,0.02)"/>
+        <text x="658" y="147" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">task_id</text>
+        <rect x="762" y="137" width="22" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.7"/>
+        <text x="773" y="147" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle">PK</text>
+        <text x="862" y="147" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">TEXT</text>
+        <text x="658" y="171" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">attempt</text>
+        <rect x="762" y="161" width="22" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.7"/>
+        <text x="773" y="171" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle">PK</text>
+        <text x="862" y="171" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">INT</text>
+        <rect x="649" y="180" width="222" height="24" fill="rgba(24,24,27,0.02)"/>
+        <text x="658" y="195" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">job_name</text>
+        <text x="862" y="195" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">TEXT</text>
+        <text x="658" y="219" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">state</text>
+        <text x="862" y="219" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">TEXT</text>
+        <rect x="649" y="228" width="222" height="24" fill="rgba(24,24,27,0.02)"/>
+        <text x="658" y="243" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">receipt</text>
+        <text x="862" y="243" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">JSON</text>
+        <text x="658" y="267" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">observation</text>
+        <text x="862" y="267" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">JSON</text>
+        <rect x="648" y="288" width="224" height="172" rx="6" fill="#fafafa"/>
+        <rect x="648" y="288" width="224" height="28" rx="6" fill="#f1f1f4"/>
+        <rect x="648" y="308" width="224" height="8" fill="#f1f1f4"/>
+        <line x1="648" y1="316" x2="872" y2="316" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <rect x="648" y="288" width="224" height="172" rx="6" fill="none" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="658" y="306" fill="#18181b" font-size="11" font-weight="600" font-family="'Geist', sans-serif">result_archives</text>
+        <rect x="828" y="295" width="36" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.7"/>
+        <text x="846" y="305" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">TABLE</text>
+        <text x="658" y="331" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">campaign_id</text>
+        <rect x="762" y="321" width="22" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.7"/>
+        <text x="773" y="331" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle">PK</text>
+        <text x="862" y="331" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">TEXT</text>
+        <rect x="649" y="340" width="222" height="24" fill="rgba(24,24,27,0.02)"/>
+        <text x="658" y="355" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">task_id</text>
+        <rect x="762" y="345" width="22" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.7"/>
+        <text x="773" y="355" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle">PK</text>
+        <text x="862" y="355" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">TEXT</text>
+        <text x="658" y="379" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">attempt</text>
+        <rect x="762" y="369" width="22" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.7"/>
+        <text x="773" y="379" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle">PK</text>
+        <text x="862" y="379" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">INT</text>
+        <rect x="649" y="388" width="222" height="24" fill="rgba(24,24,27,0.02)"/>
+        <text x="658" y="403" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">state</text>
+        <text x="862" y="403" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">TEXT</text>
+        <text x="658" y="427" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">staged_bytes</text>
+        <text x="862" y="427" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">INT</text>
+        <rect x="649" y="436" width="222" height="24" fill="rgba(24,24,27,0.02)"/>
+        <text x="658" y="451" fill="#18181b" font-size="10" font-family="'Geist Mono', monospace">extra_bytes</text>
+        <text x="862" y="451" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">INT</text>
+        <rect x="932" y="80" width="168" height="132" rx="6" fill="#fafafa"/>
+        <rect x="932" y="80" width="168" height="132" rx="6" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="940" y="86" width="40" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="960" y="96" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">MORE</text>
+        <text x="1016" y="152" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">+5 Journal Tables</text>
+        <text x="1016" y="168" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">hardware_locks · events</text>
+        <text x="1016" y="178" fill="#52525b" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">bundle_inventories · meta</text>
+        <text x="1016" y="191" fill="#52525b" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">campaign_bundles</text>
+        <rect x="40" y="488" width="1080" height="128" rx="8" fill="rgba(24,24,27,0.02)" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <rect x="52" y="492" width="564" height="16" rx="2" fill="#fafafa"/>
+        <text x="334" y="503" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">STORAGE-INDEX.DB (6 TABLES) &amp; ON-DISK CONTROLLER DATA ($UNITY_HPC_DATA/controller/)</text>
+        <rect x="68" y="524" width="240" height="72" rx="6" fill="#fafafa"/>
+        <rect x="68" y="524" width="240" height="72" rx="6" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="76" y="530" width="64" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="108" y="540" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">INDEX DB</text>
+        <text x="188" y="566" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">storage-index.db</text>
+        <text x="188" y="582" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">scans · items · largest · pool_quota</text>
+        <rect x="332" y="524" width="228" height="72" rx="6" fill="#fafafa"/>
+        <rect x="332" y="524" width="228" height="72" rx="6" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="340" y="530" width="64" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="372" y="540" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">INDEX DB</text>
+        <text x="446" y="566" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Quota &amp; Reclaim</text>
+        <text x="446" y="582" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">reclaims · quota_readings (WAL)</text>
+        <rect x="584" y="524" width="248" height="72" rx="6" fill="#fafafa"/>
+        <rect x="584" y="524" width="248" height="72" rx="6" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="592" y="530" width="44" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="614" y="540" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">FILES</text>
+        <text x="708" y="566" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Immutable &amp; Results</text>
+        <text x="708" y="582" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">bundle-objects/ · campaigns/</text>
+        <rect x="856" y="524" width="244" height="72" rx="6" fill="#fafafa"/>
+        <rect x="856" y="524" width="244" height="72" rx="6" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="864" y="530" width="44" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="886" y="540" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">STATE</text>
+        <text x="978" y="566" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Settings &amp; Logs</text>
+        <text x="978" y="582" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">backend.json · clusters/ · events.jsonl</text>
+        <line x1="40" y1="636" x2="1120" y2="636" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <text x="40" y="656" fill="#52525b" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+        <rect x="116" y="646" width="16" height="12" rx="2" fill="rgba(109,40,217,0.06)" stroke="#6d28d9" stroke-width="1.2"/>
+        <text x="140" y="656" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Retains storage during uploads</text>
+        <line x1="326" y1="652" x2="350" y2="652" stroke="#1d4ed8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <text x="358" y="656" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Archive receipt FK to attempts</text>
+        <line x1="544" y1="652" x2="568" y2="652" stroke="#52525b" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <text x="576" y="656" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Campaign/task hierarchy FK</text>
+        <rect x="742" y="646" width="16" height="12" rx="2" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="766" y="656" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Additional SQLite tables</text>
+
+      </svg>
+    </div>
+    <p class="caption">All journal writes use BEGIN IMMEDIATE single transactions with foreign_keys=ON and synchronous=FULL. Reads use PRAGMA query_only=ON.</p>
+  </div>
+</body>
+</html>

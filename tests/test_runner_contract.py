@@ -1,4 +1,4 @@
-"""Runner contract, schema 1 (docs/runner-contract.md), with the shared synthetic fixture, offline.
+"""Runner contract, schema 1 (docs/reference/runner-contract.md), with the shared synthetic fixture, offline.
 
 Each test uses the in-process HTTP handler or a loopback server on port 0 with its explicit URL, never
 the default controller URL. Scratch, home and PI are temporary directories with synthetic quota

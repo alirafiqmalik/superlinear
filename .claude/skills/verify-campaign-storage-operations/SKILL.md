@@ -7,7 +7,7 @@ description: Drive Unity HPC campaign listings, bundle reuse, and legacy import 
 
 ## Launch
 
-Run from the repository root with Python, pytest, and rsync available.
+Run from the repository root with Python and pytest available (staging uses `tar`, `cat`, and `sha256sum` over the local-shell adapter, not `rsync`).
 
 ```sh
 .claude/skills/verify-campaign-storage-operations/scripts/drive /absolute/evidence-directory

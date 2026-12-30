@@ -15,5 +15,5 @@ trap cleanup EXIT
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../../.." && pwd)
 cd -- "$repo"
 export PYTHONDONTWRITEBYTECODE=1 CAMPAIGN_STORAGE_EVIDENCE="$evidence/journey.json"
-python3 -m pytest -q tests/test_campaign_storage.py -k storage_operator_journey --basetemp "$scratch/data" | tee "$evidence/drive.txt"
+python3 -m pytest -q -p no:cacheprovider tests/test_campaign_storage.py -k storage_operator_journey --basetemp "$scratch/data" | tee "$evidence/drive.txt"
 test -s "$evidence/journey.json"

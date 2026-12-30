@@ -35,4 +35,4 @@ Aim to reduce consistently unused requests while preserving completion and room 
 2. Regenerate a candidate declaration with the project's runner in plan-only mode or with its declaration-generation command. Check the emitted task resources against the intended values. Run the project's relevant local checks and use `mcp__unity-hpc__unity_campaign_plan` or `hpc-campaign plan` for the controller's read-only fit check. A changed declaration uses a fresh campaign ID for any future submission.
 3. Report the jobs that support each change, requested versus measured resources, and the configuration path and old and new values. Include checks run and any measurement gaps. Submit a follow-up campaign only when separately authorized. Compare its completed attempts on a similar workload to check whether the changes improved usage.
 
-See [backend operations](../../docs/backend-campaigns.md) for the accounting fields and campaign declaration.
+See [backend operations](../../docs/reference/backend-campaigns.md) for the accounting fields and campaign declaration.

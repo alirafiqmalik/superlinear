@@ -69,5 +69,5 @@ Project registration routes answer HTTP 410.
 On 2026-10-08 the repository dropped the compatibility mode: the project registry, workspace modules, scaffold templates, agent personas, dashboards, and their tests were removed.
 Existing data directories keep their old files; the controller reads only the campaign journal and the telemetry archive.
 
-The interface and operator procedure are in [backend-campaigns.md](../backend-campaigns.md).
-The live evidence is in [unity-backend-capabilities.md](../research/unity-backend-capabilities.md).
+The interface and operator procedure are in [backend-campaigns.md](../../../docs/reference/backend-campaigns.md).
+The live evidence is in [unity-backend-capabilities.md](../../../docs/research/unity-backend-capabilities.md).

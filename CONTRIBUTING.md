@@ -1,6 +1,6 @@
 # Contributing
 
-Read the [glossary](CONTEXT.md), [ownership table](ARCHITECTURE.md#ownership), and [campaign contract](docs/adr/0009-headless-campaign-controller.md).
+Read the [glossary](CONTEXT.md), [ownership table](ARCHITECTURE.md#ownership), and [campaign contract](.superlinear/architecture/adr/0009-headless-campaign-controller.md).
 Use the [module map](controller/README.md) to locate the code.
 Check the [verification requirements](AGENTS.md#before-a-change) before you edit it.
 
@@ -30,11 +30,11 @@ UNITY_CONTROLLER=http://127.0.0.1:9 python3 -B -m pytest -q -p no:cacheprovider 
 
 ## Propose a change
 
-Report bugs in [GitHub Issues](https://github.com/alirafiqmalik/superlinear/issues) using the [issue conventions](docs/agents/issue-tracker.md).
+Report bugs in [GitHub Issues](https://github.com/alirafiqmalik/superlinear/issues) using the [issue conventions](.superlinear/agents/issue-tracker.md).
 Include a reproducible command, versions, expected behavior, and the actual result.
 Remove private details. Keep local settings and raw cluster records out of the repository.
 
-Record new ownership or execution decisions in [an ADR](docs/adr/).
+Record new ownership or execution decisions in [an ADR](.superlinear/architecture/adr/).
 Bump both plugin manifest versions when shipped code changes.
 Include test results in the pull request. Report any live Slurm checks separately.
 Local fixtures cannot establish access to Unity.

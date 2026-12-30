@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Scheduled telemetry, retention, and usage feedback — superlinear</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper: #fafafa;
+      --color-ink: #18181b;
+      --color-muted: #52525b;
+      --color-accent: #6d28d9;
+      --font-sans: 'Geist', system-ui, sans-serif;
+      --font-serif: 'Instrument Serif', Georgia, serif;
+      --font-mono: 'Geist Mono', ui-monospace, monospace;
+    }
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 2rem;
+    }
+    .frame { max-width: 1104px; width: 100%; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      font-weight: 500;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.4rem;
+    }
+    h1 {
+      font-family: var(--font-serif);
+      font-size: 2rem;
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.25rem;
+    }
+    .caption {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: var(--color-muted);
+      margin-top: 0.85rem;
+      line-height: 1.5;
+    }
+    svg { width: 100%; min-width: 1040px; display: block; }
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">DATA FLOW · TELEMETRY &amp; USAGE · BB8CF8A + LOCAL CHANGES</p>
+    <h1>Scheduled telemetry, retention, and usage feedback</h1>
+    <div class="diagram-container">
+      <svg viewBox="0 0 1040 464" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="telemetry-and-usage-pipeline-title telemetry-and-usage-pipeline-desc">
+        <title id="telemetry-and-usage-pipeline-title">Scheduled telemetry, retention, and usage feedback</title>
+        <desc id="telemetry-and-usage-pipeline-desc">Data flow from the login-node tmux collector session through additive rsync synchronization, summaries.db rollups, remote pruning, 90-day compressed local retention, planner wait rankings, usage reports, and IMAP email parsing.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#52525b"/></marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#6d28d9"/></marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#1d4ed8"/></marker>
+          <marker id="arrow-open" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polyline points="0 0, 8 3, 0 6" fill="none" stroke="#52525b" stroke-width="1.2"/></marker>
+        </defs>
+        <rect width="100%" height="100%" fill="#fafafa"/>
+        <rect x="40" y="40" width="232" height="344" rx="8" fill="rgba(24,24,27,0.02)" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <rect x="52" y="44" width="148" height="16" rx="2" fill="#fafafa"/>
+        <text x="126" y="55" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">REMOTE LOGIN NODE</text>
+        <rect x="320" y="40" width="408" height="344" rx="8" fill="rgba(24,24,27,0.02)" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <rect x="332" y="44" width="240" height="16" rx="2" fill="#fafafa"/>
+        <text x="452" y="55" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">CONTROLLER ARCHIVE (SYNC.LOCK)</text>
+        <rect x="776" y="40" width="224" height="344" rx="8" fill="rgba(24,24,27,0.02)" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <rect x="788" y="44" width="104" height="16" rx="2" fill="#fafafa"/>
+        <text x="840" y="55" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">CONSUMERS</text>
+        <path d="M 248,252 H 288 Q 296,252 296,244 V 136 Q 296,128 304,128 H 344" fill="none" stroke="#1d4ed8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <rect x="276" y="179" width="40" height="12" rx="2" fill="#fafafa"/>
+        <text x="296" y="188" fill="#1d4ed8" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">RSYNC</text>
+        <line x1="504" y1="128" x2="544" y2="128" stroke="#6d28d9" stroke-width="1.3" marker-end="url(#arrow-accent)"/>
+        <path d="M 596,164 V 240 Q 596,248 588,248 H 504" fill="none" stroke="#52525b" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <line x1="652" y1="164" x2="652" y2="288" stroke="#52525b" stroke-width="1.1" marker-end="url(#arrow)"/>
+        <line x1="704" y1="128" x2="800" y2="128" stroke="#6d28d9" stroke-width="1.3" marker-end="url(#arrow-accent)"/>
+        <rect x="724" y="107" width="56" height="12" rx="2" fill="#fafafa"/>
+        <text x="752" y="116" fill="#6d28d9" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">P50 WAIT</text>
+        <path d="M 704,144 H 740 Q 748,144 748,152 V 236 Q 748,244 756,244 H 800" fill="none" stroke="#52525b" stroke-width="1.1" marker-end="url(#arrow)"/>
+        <line x1="156" y1="164" x2="156" y2="216" stroke="#52525b" stroke-width="1.1" marker-end="url(#arrow)"/>
+        <rect x="64" y="92" width="184" height="72" rx="6" fill="#fafafa"/>
+        <rect x="64" y="92" width="184" height="72" rx="6" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="72" y="98" width="40" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="92" y="108" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">TMUX</text>
+        <text x="156" y="134" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">cluster_session.py</text>
+        <text x="156" y="150" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">TMOUT auto-close · once</text>
+        <rect x="64" y="216" width="184" height="72" rx="6" fill="#fafafa"/>
+        <rect x="64" y="216" width="184" height="72" rx="6" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="72" y="222" width="44" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="94" y="232" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SLURM</text>
+        <text x="156" y="258" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">collector.sh + parse</text>
+        <text x="156" y="274" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">sinfo · squeue · sacct (7d)</text>
+        <rect x="344" y="92" width="160" height="72" rx="6" fill="#fafafa"/>
+        <rect x="344" y="92" width="160" height="72" rx="6" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="352" y="98" width="40" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="372" y="108" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SYNC</text>
+        <text x="424" y="134" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">sync-telemetry.sh</text>
+        <text x="424" y="150" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">additive rsync · no --delete</text>
+        <rect x="544" y="92" width="160" height="72" rx="6" fill="#fafafa"/>
+        <rect x="544" y="92" width="160" height="72" rx="6" fill="rgba(109,40,217,0.06)" stroke="#6d28d9" stroke-width="1.2"/>
+        <rect x="552" y="98" width="52" height="14" rx="2" fill="transparent" stroke="rgba(109,40,217,0.40)" stroke-width="0.8"/>
+        <text x="578" y="108" fill="#6d28d9" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">ROLLUP</text>
+        <text x="624" y="134" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">summaries.db</text>
+        <text x="624" y="150" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">hourly/daily · task_run</text>
+        <rect x="344" y="216" width="160" height="72" rx="6" fill="#fafafa"/>
+        <rect x="344" y="216" width="160" height="72" rx="6" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="352" y="222" width="44" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="374" y="232" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">PRUNE</text>
+        <text x="424" y="258" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">hpc-remote-prune</text>
+        <text x="424" y="274" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">summarised days != today</text>
+        <rect x="544" y="288" width="160" height="72" rx="6" fill="#fafafa"/>
+        <rect x="544" y="288" width="160" height="72" rx="6" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="552" y="294" width="52" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="578" y="304" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">RETAIN</text>
+        <text x="624" y="330" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">hpc-local-retention</text>
+        <text x="624" y="346" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">90d live + .tar.gz / .gz</text>
+        <rect x="800" y="92" width="176" height="72" rx="6" fill="#fafafa"/>
+        <rect x="800" y="92" width="176" height="72" rx="6" fill="rgba(109,40,217,0.06)" stroke="#6d28d9" stroke-width="1.2"/>
+        <rect x="808" y="98" width="40" height="14" rx="2" fill="transparent" stroke="rgba(109,40,217,0.40)" stroke-width="0.8"/>
+        <text x="828" y="108" fill="#6d28d9" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">PLAN</text>
+        <text x="888" y="134" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Campaign Planner</text>
+        <text x="888" y="150" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">partition wait ranking</text>
+        <rect x="800" y="208" width="176" height="72" rx="6" fill="#fafafa"/>
+        <rect x="800" y="208" width="176" height="72" rx="6" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="808" y="214" width="44" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="830" y="224" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">USAGE</text>
+        <text x="888" y="250" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">usage.py Reports</text>
+        <text x="888" y="266" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">alloc vs step peak CSV</text>
+        <rect x="800" y="296" width="176" height="68" rx="6" fill="#fafafa"/>
+        <rect x="800" y="296" width="176" height="68" rx="6" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="808" y="302" width="44" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="830" y="312" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EMAIL</text>
+        <text x="888" y="336" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">unity_usage_email.py</text>
+        <text x="888" y="352" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">IMAP TLS account report</text>
+        <line x1="40" y1="408" x2="1000" y2="408" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <text x="40" y="428" fill="#52525b" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+        <rect x="116" y="418" width="16" height="12" rx="2" fill="rgba(109,40,217,0.06)" stroke="#6d28d9" stroke-width="1.2"/>
+        <text x="140" y="428" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Summary DB &amp; planner consumer</text>
+        <line x1="321" y1="424" x2="345" y2="424" stroke="#1d4ed8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <text x="353" y="428" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">SSH / rsync pull</text>
+        <line x1="469" y1="424" x2="493" y2="424" stroke="#6d28d9" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+        <text x="501" y="428" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Rollup &amp; p50 wait feed</text>
+        <line x1="647" y1="424" x2="671" y2="424" stroke="#52525b" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <text x="679" y="428" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Remote day prune trigger</text>
+
+      </svg>
+    </div>
+    <p class="caption">Default cluster only (ADR 0003, 0004, 0005, 0007). GPU allocations and step peaks are reported separately; neither measures time-weighted utilization.</p>
+  </div>
+</body>
+</html>

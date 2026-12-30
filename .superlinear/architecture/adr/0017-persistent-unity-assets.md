@@ -18,4 +18,4 @@ The Worker rechecks the stamp before submission. The compute node hashes the pin
 
 Scratch can expire between campaigns without invalidating the inputs. The PI location must be readable on compute nodes. Its quota and lifetime now cover these shared files. Automatic scratch release, result reclamation and source reclamation cannot retire them.
 
-A longer scratch lease would postpone the next upload. A second cache on scratch would spend capacity and copy time on every fresh lease. Direct bindings avoid both costs. The operator can migrate selected pins independently, keep their original files for rollback and verify new campaigns before retiring those files. See the [operator procedure](../managed-campaign-storage.md#keep-inputs-on-unity).
+A longer scratch lease would postpone the next upload. A second cache on scratch would spend capacity and copy time on every fresh lease. Direct bindings avoid both costs. The operator can migrate selected pins independently, keep their original files for rollback and verify new campaigns before retiring those files. See the [operator procedure](../../../docs/reference/managed-campaign-storage.md#keep-inputs-on-unity).

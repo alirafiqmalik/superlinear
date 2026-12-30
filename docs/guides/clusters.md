@@ -28,13 +28,13 @@ JSON
 ```
 
 The controller starts to serve the cluster immediately. The other clusters continue without a restart.
-The same request changes the settings later. The [settings reference](../backend-campaigns.md#backend-settings) gives each key.
+The same request changes the settings later. The [settings reference](../reference/backend-campaigns.md#backend-settings) gives each key.
 
 | Property of the cluster | Setting |
 |---|---|
 | Slurm accepts only a QOS with the name of the account | Set `qos` to that name. |
 | The nodes have no feature that names the GPU model | Set `feature` to `null` in each GPU model. |
-| The account has a number of hours | Set `billing_units_per_hour`, so that the [remaining hours](../backend-campaigns.md#remaining-hours) agree with the tool of the site. For NCSA Delta it is 1000. |
+| The account has a number of hours | Set `billing_units_per_hour`, so that the [remaining hours](../reference/backend-campaigns.md#remaining-hours) agree with the tool of the site. For NCSA Delta it is 1000. |
 | The account cannot run jobs without a GPU | Set `cpu_partitions` to `[]`. The plan then refuses such a task. |
 | A partition holds more than one GPU model | Put each model of the partition in `gpu_models`, or leave the partition out. |
 
@@ -54,7 +54,7 @@ Then plan a campaign with `"cluster": "delta"`. A plan submits nothing.
 
 ## Shared models, datasets, and containers
 
-With [managed storage](../managed-campaign-storage.md), a campaign can use named containers, models, and datasets, and the controller checks the free quota before it accepts a campaign. On a cluster that is not the default one, it has two locations:
+With [managed storage](../reference/managed-campaign-storage.md), a campaign can use named containers, models, and datasets, and the controller checks the free quota before it accepts a campaign. On a cluster that is not the default one, it has two locations:
 
 | Location | Contents | Rule |
 |---|---|---|
@@ -97,7 +97,7 @@ The default cluster still reports its Storage index fields. A status request sta
 
 All clusters use one Google Drive: the one in `managed_storage.drive` of the default cluster, if it has an `rclone_remote`. The controller collects the results of a job, verifies them, and sends them to Drive. The cluster needs no Google credential.
 
-- The files are in the [same layout](../managed-campaign-storage.md#project-result-storage) as the results of the default cluster. The `cluster` field in `manifest.json` names the cluster.
+- The files are in the [same layout](../reference/managed-campaign-storage.md#project-result-storage) as the results of the default cluster. The `cluster` field in `manifest.json` names the cluster.
 - A campaign needs a `project_id`. To keep its results only on the controller, set `result_storage` to `local`.
 - An upload continues while the login to the cluster is closed.
 
@@ -116,4 +116,4 @@ What the controller keeps depends on the settings of the cluster:
 - Automatic scratch, automatic cleanup, the Storage index, and telemetry work only on the default cluster.
 - An asset of another cluster has no backup in Drive. Keep the source, or keep a copy.
 - A model class belongs to one cluster. Use a new class for the same work on a different cluster.
-- To stop the use of a cluster, finish or cancel its campaigns. Stop the controller, and move `clusters/<alias>/` out of the [controller directory](../backend-campaigns.md#state-and-backups). If the cluster has a manual login, its campaigns then wait until you add the cluster again, and their status says so. Their local results still go to Drive. A cancel ends at once only a task that was never submitted. A task with a Slurm job, or an uncertain submission without a job ID, stays `cancelling` until you add the cluster again.
+- To stop the use of a cluster, finish or cancel its campaigns. Stop the controller, and move `clusters/<alias>/` out of the [controller directory](../reference/backend-campaigns.md#state-and-backups). If the cluster has a manual login, its campaigns then wait until you add the cluster again, and their status says so. Their local results still go to Drive. A cancel ends at once only a task that was never submitted. A task with a Slurm job, or an uncertain submission without a job ID, stays `cancelling` until you add the cluster again.

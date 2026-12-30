@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>One independent lane per configured cluster — superlinear</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper: #fafafa;
+      --color-ink: #18181b;
+      --color-muted: #52525b;
+      --color-accent: #6d28d9;
+      --font-sans: 'Geist', system-ui, sans-serif;
+      --font-serif: 'Instrument Serif', Georgia, serif;
+      --font-mono: 'Geist Mono', ui-monospace, monospace;
+    }
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 2rem;
+    }
+    .frame { max-width: 1104px; width: 100%; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      font-weight: 500;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.4rem;
+    }
+    h1 {
+      font-family: var(--font-serif);
+      font-size: 2rem;
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.25rem;
+    }
+    .caption {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: var(--color-muted);
+      margin-top: 0.85rem;
+      line-height: 1.5;
+    }
+    svg { width: 100%; min-width: 1040px; display: block; }
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">ARCHITECTURE · MULTI-CLUSTER ISOLATION · BB8CF8A + LOCAL CHANGES</p>
+    <h1>One independent lane per configured cluster</h1>
+    <div class="diagram-container">
+      <svg viewBox="0 0 1040 528" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="multi-cluster-lanes-title multi-cluster-lanes-desc">
+        <title id="multi-cluster-lanes-title">One independent lane per configured cluster</title>
+        <desc id="multi-cluster-lanes-desc">Each configured cluster runs its own thread-local lane with separate settings, catalog, locks, and 13 daemon threads while sharing campaigns.db, global local locks, quota pool accounting, and Google Drive.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#52525b"/></marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#6d28d9"/></marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#1d4ed8"/></marker>
+          <marker id="arrow-open" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polyline points="0 0, 8 3, 0 6" fill="none" stroke="#52525b" stroke-width="1.2"/></marker>
+        </defs>
+        <rect width="100%" height="100%" fill="#fafafa"/>
+        <rect x="40" y="40" width="272" height="408" rx="8" fill="rgba(24,24,27,0.02)" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <rect x="52" y="44" width="156" height="16" rx="2" fill="#fafafa"/>
+        <text x="130" y="55" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">DEFAULT LANE (NONE)</text>
+        <rect x="384" y="40" width="272" height="408" rx="8" fill="rgba(24,24,27,0.02)" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <rect x="396" y="44" width="160" height="16" rx="2" fill="#fafafa"/>
+        <text x="476" y="55" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">SHARED ACROSS LANES</text>
+        <rect x="728" y="40" width="272" height="408" rx="8" fill="rgba(24,24,27,0.02)" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <rect x="740" y="44" width="172" height="16" rx="2" fill="#fafafa"/>
+        <text x="826" y="55" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">SECONDARY LANE (ALIAS)</text>
+        <line x1="288" y1="128" x2="408" y2="128" stroke="#6d28d9" stroke-width="1.3" marker-end="url(#arrow-accent)"/>
+        <rect x="316" y="107" width="64" height="12" rx="2" fill="#fafafa"/>
+        <text x="348" y="116" fill="#6d28d9" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">SQLITE TX</text>
+        <line x1="288" y1="244" x2="408" y2="244" stroke="#52525b" stroke-width="1.1" marker-end="url(#arrow)"/>
+        <rect x="332" y="223" width="32" height="12" rx="2" fill="#fafafa"/>
+        <text x="348" y="232" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">LOCK</text>
+        <line x1="288" y1="360" x2="408" y2="360" stroke="#1d4ed8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <rect x="328" y="339" width="40" height="12" rx="2" fill="#fafafa"/>
+        <text x="348" y="348" fill="#1d4ed8" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">DRIVE</text>
+        <line x1="752" y1="128" x2="632" y2="128" stroke="#6d28d9" stroke-width="1.3" marker-end="url(#arrow-accent)"/>
+        <rect x="660" y="107" width="64" height="12" rx="2" fill="#fafafa"/>
+        <text x="692" y="116" fill="#6d28d9" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">SQLITE TX</text>
+        <line x1="752" y1="244" x2="632" y2="244" stroke="#52525b" stroke-width="1.1" marker-end="url(#arrow)"/>
+        <rect x="676" y="223" width="32" height="12" rx="2" fill="#fafafa"/>
+        <text x="692" y="232" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">LOCK</text>
+        <line x1="752" y1="360" x2="632" y2="360" stroke="#1d4ed8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <rect x="672" y="339" width="40" height="12" rx="2" fill="#fafafa"/>
+        <text x="692" y="348" fill="#1d4ed8" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">DRIVE</text>
+        <line x1="176" y1="164" x2="176" y2="208" stroke="#52525b" stroke-width="1.1" marker-end="url(#arrow)"/>
+        <line x1="176" y1="280" x2="176" y2="324" stroke="#52525b" stroke-width="1.1" marker-end="url(#arrow)"/>
+        <line x1="864" y1="164" x2="864" y2="208" stroke="#52525b" stroke-width="1.1" marker-end="url(#arrow)"/>
+        <line x1="864" y1="280" x2="864" y2="324" stroke="#52525b" stroke-width="1.1" marker-end="url(#arrow)"/>
+        <rect x="64" y="92" width="224" height="72" rx="6" fill="#fafafa"/>
+        <rect x="64" y="92" width="224" height="72" rx="6" fill="rgba(109,40,217,0.06)" stroke="#6d28d9" stroke-width="1.2"/>
+        <rect x="72" y="98" width="52" height="14" rx="2" fill="transparent" stroke="rgba(109,40,217,0.40)" stroke-width="0.8"/>
+        <text x="98" y="108" fill="#6d28d9" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">LANE 0</text>
+        <text x="176" y="134" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Worker + 8 Stagers</text>
+        <text x="176" y="150" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">clusters.lane(None) · 13 thr</text>
+        <rect x="64" y="208" width="224" height="72" rx="6" fill="#fafafa"/>
+        <rect x="64" y="208" width="224" height="72" rx="6" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="72" y="214" width="52" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="98" y="224" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">POLICY</text>
+        <text x="176" y="250" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">backend.json + Catalog</text>
+        <text x="176" y="266" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">locks/campaigns.lock + lease</text>
+        <rect x="64" y="324" width="224" height="72" rx="6" fill="#fafafa"/>
+        <rect x="64" y="324" width="224" height="72" rx="6" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="72" y="330" width="32" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="88" y="340" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">OPS</text>
+        <text x="176" y="366" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Index &amp; Telemetry</text>
+        <text x="176" y="382" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">default only · ControlMaster</text>
+        <rect x="408" y="92" width="224" height="72" rx="6" fill="#fafafa"/>
+        <rect x="408" y="92" width="224" height="72" rx="6" fill="rgba(109,40,217,0.06)" stroke="#6d28d9" stroke-width="1.2"/>
+        <rect x="416" y="98" width="56" height="14" rx="2" fill="transparent" stroke="rgba(109,40,217,0.40)" stroke-width="0.8"/>
+        <text x="444" y="108" fill="#6d28d9" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">JOURNAL</text>
+        <text x="520" y="134" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">campaigns.db + objects</text>
+        <text x="520" y="150" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">WAL · _mine() lane filter</text>
+        <rect x="408" y="208" width="224" height="72" rx="6" fill="#fafafa"/>
+        <rect x="408" y="208" width="224" height="72" rx="6" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="416" y="214" width="44" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="438" y="224" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">LOCKS</text>
+        <text x="520" y="250" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">bundles / settings / drive</text>
+        <text x="520" y="266" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">no remote cmd in bundles.lock</text>
+        <rect x="408" y="324" width="224" height="72" rx="6" fill="#fafafa"/>
+        <rect x="408" y="324" width="224" height="72" rx="6" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="416" y="330" width="52" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="442" y="340" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SHARED</text>
+        <text x="520" y="366" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Google Drive &amp; Pools</text>
+        <text x="520" y="382" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">shared quota pools + rclone</text>
+        <rect x="752" y="92" width="224" height="72" rx="6" fill="#fafafa"/>
+        <rect x="752" y="92" width="224" height="72" rx="6" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="760" y="98" width="52" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="786" y="108" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">LANE N</text>
+        <text x="864" y="134" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Worker + 8 Stagers</text>
+        <text x="864" y="150" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">clusters/&lt;alias&gt;/ · 13 thr</text>
+        <rect x="752" y="208" width="224" height="72" rx="6" fill="#fafafa"/>
+        <rect x="752" y="208" width="224" height="72" rx="6" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="760" y="214" width="52" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="786" y="224" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">POLICY</text>
+        <text x="864" y="250" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">clusters/&lt;alias&gt;/backend</text>
+        <text x="864" y="266" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">per-lane lock + Catalog</text>
+        <rect x="752" y="324" width="224" height="72" rx="6" fill="#fafafa"/>
+        <rect x="752" y="324" width="224" height="72" rx="6" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="760" y="330" width="40" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="780" y="340" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">GATE</text>
+        <text x="864" y="366" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Manual Login Gate</text>
+        <text x="864" y="382" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">pauses lane; Drive still runs</text>
+        <line x1="40" y1="472" x2="1000" y2="472" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <text x="40" y="492" fill="#52525b" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+        <rect x="116" y="482" width="16" height="12" rx="2" fill="rgba(109,40,217,0.06)" stroke="#6d28d9" stroke-width="1.2"/>
+        <text x="140" y="492" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Default worker &amp; shared journal</text>
+        <line x1="331" y1="488" x2="355" y2="488" stroke="#6d28d9" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+        <text x="363" y="492" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Single-tx journal access</text>
+        <line x1="519" y1="488" x2="543" y2="488" stroke="#52525b" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <text x="551" y="492" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Global local lock (no SSH)</text>
+        <line x1="717" y1="488" x2="741" y2="488" stroke="#1d4ed8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <text x="749" y="492" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Shared Drive relay</text>
+
+      </svg>
+    </div>
+    <p class="caption">A closed manual login pauses only that cluster&#x27;s remote work; Drive uploads for already-local results continue on that cluster&#x27;s lane, and on the default lane for laneless campaigns (ADR 0023, ADR 0025, ADR 0026, ADR 0027).</p>
+  </div>
+</body>
+</html>

@@ -1,5 +1,7 @@
 # Separate repository identity from plugin identity
 
+> Documentation-layout paragraphs superseded by [ADR 0031](0031-documentation-separation.md). Repository and plugin identity separation remains active.
+
 Accepted on 2026-10-26.
 
 Amended on 2026-12-23: the repository is now named `superlinear`, with the icon

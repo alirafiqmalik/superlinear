@@ -22,4 +22,4 @@ description: Check headless controller health, backend configuration, catalog fr
    To free controller space, call `action: reclaim` and show the plan. Call it with `apply: true` only after the operator agrees.
 
 The controller needs no project registration and no project-owned dispatcher.
-Read [backend operations](../../docs/backend-campaigns.md) for configuration and recovery commands.
+Read [backend operations](../../docs/reference/backend-campaigns.md) for configuration and recovery commands.

@@ -2,7 +2,7 @@
 
 Use managed campaign storage to run tasks in an allocated scratch directory, stage selected results under an owned home or PI root, and publish verified outputs to Google Drive or the controller host. Leave `managed_storage` empty for fixed-root or ordered placement. Settings changes never relocate an accepted attempt. For declaration fields, assets, bindings, errors, and receipts, see the [runner contract](runner-contract.md).
 
-This page describes the default cluster. [Another cluster](guides/clusters.md#shared-models-datasets-and-containers) has no lease, no home location, and no automatic cleanup.
+This page describes the default cluster. [Another cluster](../guides/clusters.md#shared-models-datasets-and-containers) has no lease, no home location, and no automatic cleanup.
 
 ## Operator settings
 
@@ -40,15 +40,15 @@ The Storage index uses `quota_path` only for quota readings and `roots` as its s
 
 The Planner checks declarations without probing or reserving Unity storage. Acceptance checks quotas under `campaigns.lock`. For results and persistent assets, the controller tries the home root first, then the PI root, and returns HTTP 503 with nothing reserved if neither fits. Jobs and projects do not depend on which root holds a file, so a move to PI is normal operation. The home test requires `100 * (used + unconsumed reservations + incoming) < (100 - buffer_percent) * limit`, plus `headroom_bytes`. The PI pool checks its own `headroom_bytes`. The frozen selection and fallback reason live in `spec.backend.managed_storage`. An identical resend reuses them. A new `campaign_id` selects again.
 
-![Home quota usage on one day shows persistent assets, files outside the controller root, the reserved free buffer, and remaining room.](assets/home-quota.svg)
+![Home quota usage on one day shows persistent assets, files outside the controller root, the reserved free buffer, and remaining room.](../assets/home-quota.svg)
 
 This chart shows one measurement from one day. Run `scripts/hpc-storage status` to read the current numbers.
 
 ## Keep inputs on Unity
 
-Models, runtimes, images, and datasets stay on Unity between campaigns. The controller places each persistent asset under the home root first, then under the PI root when home has no room, or returns HTTP 503 if neither fits ([ADR 0019](adr/0019-home-first-assets-and-idle-retirement.md)).
+Models, runtimes, images, and datasets stay on Unity between campaigns. The controller places each persistent asset under the home root first, then under the PI root when home has no room, or returns HTTP 503 if neither fits ([ADR 0019](../../.superlinear/architecture/adr/0019-home-first-assets-and-idle-retirement.md)).
 
-![Persistent assets move between the home root, the PI root, and private Drive, while attempt results move to Drive or local storage.](assets/asset-lifetime.svg)
+![Persistent assets move between the home root, the PI root, and private Drive, while attempt results move to Drive or local storage.](../assets/asset-lifetime.svg)
 
 `asset_idle_seconds` defaults to `0`, which turns off both promotion from scratch and retirement to Drive. Removing delivered results from Unity also stays off until you set `automatic_reclaim: true` or run explicit `--apply`. To retire unused assets after 15 days, run:
 
@@ -125,7 +125,7 @@ Set `project_id` and optional `result_storage` on each campaign. Acceptance free
 | `gdrive` | Requires a configured Drive folder. Reads verify each requested object against its frozen receipt. |
 | `local` | Keeps verified files on the controller host. Needs no Drive credentials or connectivity. |
 
-Omit `managed_storage.drive` for a local-only setup, or supply only `retention_seconds`. On the default cluster, unmanaged campaigns keep local retrieval and reject explicit `gdrive`. On another cluster, they [use the same Drive](guides/clusters.md#results-in-google-drive).
+Omit `managed_storage.drive` for a local-only setup, or supply only `retention_seconds`. On the default cluster, unmanaged campaigns keep local retrieval and reject explicit `gdrive`. On another cluster, they [use the same Drive](../guides/clusters.md#results-in-google-drive).
 
 ## Transfers and recovery
 

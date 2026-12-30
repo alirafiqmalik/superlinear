@@ -105,7 +105,7 @@ The controller reads the latest matching email over TLS in read-only mode. Its p
 
 ## Import and retire legacy archives
 
-Stop the controller before changing local data. Verify the [backup unit](../backend-campaigns.md#state-and-backups).
+Stop the controller before changing local data. Verify the [backup unit](../reference/backend-campaigns.md#state-and-backups).
 Allow space for new objects and the SQLite write-ahead log. Rehearse on an isolated copy first.
 Set `STAGED_DATA` to the copy. Pass each `next_cursor` as `--after` until the plan ends.
 

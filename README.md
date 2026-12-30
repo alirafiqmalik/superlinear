@@ -64,7 +64,7 @@ scripts/hpc-campaign watch cpu-result-example
 scripts/hpc-campaign results cpu-result-example
 ```
 
-See [Submit and retrieve](docs/backend-campaigns.md#submit-and-retrieve) to read files or resume from a saved cursor.
+See [Submit and retrieve](docs/reference/backend-campaigns.md#submit-and-retrieve) to read files or resume from a saved cursor.
 
 ## Connect a coding agent
 
@@ -94,7 +94,7 @@ If your host already supplies `unity-hpc`, use the same name in Claude's user co
 ## Further reading
 
 - [Documentation index](docs/README.md) and [controller module map](controller/README.md)
-- [Campaign settings and HTTP routes](docs/backend-campaigns.md) and [runner contract](docs/runner-contract.md)
-- [Controller data](ARCHITECTURE.md#data) and [managed campaign storage](docs/managed-campaign-storage.md)
+- [Campaign settings and HTTP routes](docs/reference/backend-campaigns.md) and [runner contract](docs/reference/runner-contract.md)
+- [Controller data](ARCHITECTURE.md#data) and [managed campaign storage](docs/reference/managed-campaign-storage.md)
 - [Unity measurements and their limits](docs/research/unity-backend-capabilities.md)
 - [Contributing](CONTRIBUTING.md) and [MIT license](LICENSE)

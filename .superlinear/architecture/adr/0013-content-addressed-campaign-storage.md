@@ -1,6 +1,6 @@
 # Separate campaign state from experiment bytes
 
-Accepted on 2026-12-19. See [Import and retire legacy archives](../guides/operate.md#import-and-retire-legacy-archives).
+Accepted on 2026-12-19. See [Import and retire legacy archives](../../../docs/guides/operate.md#import-and-retire-legacy-archives).
 
 The controller tracks campaigns, stages immutable experiment bundles, and delivers verified results. These objects have different identities and lifetimes. A campaign ID identifies tasks and their attempts. A bundle digest identifies the ordered file inventory. A file digest identifies bytes that can be shared across bundles. The campaign journal should keep references to those bytes and answer scheduling and status questions from indexed records.
 
@@ -43,7 +43,7 @@ The staged implementation keeps inventories in SQLite and file bytes in `bundle-
 3. Import existing bundles in bounded batches. Stream each archive, check every path, mode, size, and file digest, and verify the accepted bundle and request hashes before recording references. Run a restore drill for journal IDs, attempts, artifact receipts, and Result cursors before retiring any legacy copy. Preserve the original archive while an active campaign relies on its legacy staging marker. Account for archives without journal records in the migration report.
 4. Add explicit result handoff and storage limits after the import can report where every retained object is recoverable. Update the HTTP contract, CLI examples, MCP schemas, and runner skills with the new interfaces.
 
-The Worker still records a submission intent before invoking Slurm. Reconciliation fences uncertain attempts, and completion requires the declared outputs and hardware evidence. Apply the [Worker verification checks](../../.claude/skills/verify-campaign-worker/SKILL.md) when switching its journal reads.
+The Worker still records a submission intent before invoking Slurm. Reconciliation fences uncertain attempts, and completion requires the declared outputs and hardware evidence. Apply the [Worker verification checks](../../../.claude/skills/verify-campaign-worker/SKILL.md) when switching its journal reads.
 
 An offline prototype imported the files from two existing archives, reconstructed both inventories and their accepted request hashes, and reimported one bundle without adding any file objects. The import check compares the archive bytes with the recorded inventory. The full inventory audit relies on the recorded file hashes and sizes.
 

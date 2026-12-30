@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Result archiving, checkpoints, and Drive delivery — superlinear</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper: #fafafa;
+      --color-ink: #18181b;
+      --color-muted: #52525b;
+      --color-accent: #6d28d9;
+      --font-sans: 'Geist', system-ui, sans-serif;
+      --font-serif: 'Instrument Serif', Georgia, serif;
+      --font-mono: 'Geist Mono', ui-monospace, monospace;
+    }
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 2rem;
+    }
+    .frame { max-width: 1104px; width: 100%; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      font-weight: 500;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.4rem;
+    }
+    h1 {
+      font-family: var(--font-serif);
+      font-size: 2rem;
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.25rem;
+    }
+    .caption {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: var(--color-muted);
+      margin-top: 0.85rem;
+      line-height: 1.5;
+    }
+    svg { width: 100%; min-width: 1040px; display: block; }
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">STATE MACHINE &amp; DATA FLOW · RESULTS · BB8CF8A + LOCAL CHANGES</p>
+    <h1>Result archiving, checkpoints, and Drive delivery</h1>
+    <div class="diagram-container">
+      <svg viewBox="0 0 1040 516" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="result-archiving-and-drive-title result-archiving-and-drive-desc">
+        <title id="result-archiving-and-drive-title">Result archiving, checkpoints, and Drive delivery</title>
+        <desc id="result-archiving-and-drive-desc">Lifecycle of result_archives records from pending scratch outputs through staging, local verification, Drive Route A or Route B delivery, blocked conflicts, checkpoint recovery, and reclamation.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#52525b"/></marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#6d28d9"/></marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#1d4ed8"/></marker>
+          <marker id="arrow-open" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polyline points="0 0, 8 3, 0 6" fill="none" stroke="#52525b" stroke-width="1.2"/></marker>
+        </defs>
+        <rect width="100%" height="100%" fill="#fafafa"/>
+        <rect x="40" y="40" width="960" height="224" rx="8" fill="rgba(24,24,27,0.02)" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <rect x="52" y="44" width="232" height="16" rx="2" fill="#fafafa"/>
+        <text x="168" y="55" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">RESULT_ARCHIVES STATE MACHINE</text>
+        <rect x="40" y="288" width="960" height="148" rx="8" fill="rgba(24,24,27,0.02)" stroke="rgba(24,24,27,0.12)" stroke-width="1" stroke-dasharray="4,4"/>
+        <rect x="52" y="292" width="328" height="16" rx="2" fill="#fafafa"/>
+        <text x="216" y="303" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">CHECKPOINTS, ROUTES &amp; CROSS-CLUSTER RELAY</text>
+        <line x1="208" y1="120" x2="256" y2="120" stroke="#52525b" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="400" y1="120" x2="448" y2="120" stroke="#52525b" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="600" y1="120" x2="648" y2="120" stroke="#6d28d9" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+        <line x1="792" y1="120" x2="840" y2="120" stroke="#52525b" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <path d="M 136,144 V 208 Q 136,216 144,216 H 256" fill="none" stroke="#52525b" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <rect x="162" y="195" width="68" height="12" rx="2" fill="#fafafa"/>
+        <text x="196" y="204" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">STAGE FAIL</text>
+        <path d="M 400,216 H 516 Q 524,216 524,208 V 144" fill="none" stroke="#52525b" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <rect x="432" y="195" width="56" height="12" rx="2" fill="#fafafa"/>
+        <text x="460" y="204" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">RECOVERY</text>
+        <path d="M 548,144 V 208 Q 548,216 556,216 H 648" fill="none" stroke="#52525b" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <rect x="572" y="195" width="56" height="12" rx="2" fill="#fafafa"/>
+        <text x="600" y="204" fill="#5c606a" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">CONFLICT</text>
+        <line x1="628" y1="364" x2="688" y2="364" stroke="#1d4ed8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <path d="M 816,324 V 176 Q 816,168 808,168 H 768 Q 760,168 760,160 V 144" fill="none" stroke="#1d4ed8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <rect x="64" y="96" width="144" height="48" rx="8" fill="#fafafa"/>
+        <rect x="64" y="96" width="144" height="48" rx="8" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="136" y="118" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">pending</text>
+        <text x="136" y="134" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">scratch output</text>
+        <rect x="256" y="96" width="144" height="48" rx="8" fill="#fafafa"/>
+        <rect x="256" y="96" width="144" height="48" rx="8" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="328" y="118" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">staged</text>
+        <text x="328" y="134" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">home / pi copy</text>
+        <rect x="448" y="96" width="152" height="48" rx="8" fill="#fafafa"/>
+        <rect x="448" y="96" width="152" height="48" rx="8" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="524" y="118" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">local / _verified</text>
+        <text x="524" y="134" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">SHA-256 on host</text>
+        <rect x="648" y="96" width="144" height="48" rx="8" fill="#fafafa"/>
+        <rect x="648" y="96" width="144" height="48" rx="8" fill="rgba(109,40,217,0.06)" stroke="#6d28d9" stroke-width="1.2"/>
+        <text x="720" y="118" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">verified</text>
+        <text x="720" y="134" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Drive manifest OK</text>
+        <rect x="840" y="96" width="136" height="48" rx="8" fill="#fafafa"/>
+        <rect x="840" y="96" width="136" height="48" rx="8" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="908" y="118" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">reclaimed</text>
+        <text x="908" y="134" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">remote deleted</text>
+        <rect x="256" y="192" width="144" height="48" rx="8" fill="#fafafa"/>
+        <rect x="256" y="192" width="144" height="48" rx="8" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="328" y="214" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">protected</text>
+        <text x="328" y="230" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">local recovery copy</text>
+        <rect x="648" y="192" width="144" height="48" rx="8" fill="#fafafa"/>
+        <rect x="648" y="192" width="144" height="48" rx="8" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <text x="720" y="214" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">blocked</text>
+        <text x="720" y="230" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">--retry-drive</text>
+        <rect x="64" y="324" width="224" height="76" rx="6" fill="#fafafa"/>
+        <rect x="64" y="324" width="224" height="76" rx="6" fill="#fafafa" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="72" y="330" width="40" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="92" y="340" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">CKPT</text>
+        <text x="176" y="368" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Checkpoint Recovery</text>
+        <text x="176" y="384" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">30s poll · flock · atomic pull</text>
+        <rect x="348" y="324" width="280" height="76" rx="6" fill="#fafafa"/>
+        <rect x="348" y="324" width="280" height="76" rx="6" fill="#f1f1f4" stroke="rgba(24,24,27,0.26)" stroke-width="1"/>
+        <rect x="356" y="330" width="44" height="14" rx="2" fill="transparent" stroke="rgba(24,24,27,0.26)" stroke-width="0.8"/>
+        <text x="378" y="340" fill="#5c606a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">RELAY</text>
+        <text x="488" y="368" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Cross-Cluster Unmanaged</text>
+        <text x="488" y="384" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Worker collects -&gt; default Drive</text>
+        <rect x="688" y="324" width="288" height="76" rx="6" fill="#fafafa"/>
+        <rect x="688" y="324" width="288" height="76" rx="6" fill="rgba(109,40,217,0.06)" stroke="#6d28d9" stroke-width="1.2"/>
+        <rect x="696" y="330" width="44" height="14" rx="2" fill="transparent" stroke="rgba(109,40,217,0.40)" stroke-width="0.8"/>
+        <text x="718" y="340" fill="#6d28d9" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">DRIVE</text>
+        <text x="832" y="368" fill="#18181b" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Route B -&gt; Route A Fallback</text>
+        <text x="832" y="384" fill="#52525b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">rclone layout OR API pre-gen ID</text>
+        <line x1="40" y1="460" x2="1000" y2="460" stroke="rgba(24,24,27,0.12)" stroke-width="1"/>
+        <text x="40" y="480" fill="#52525b" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+        <rect x="116" y="470" width="16" height="12" rx="2" fill="rgba(109,40,217,0.06)" stroke="#6d28d9" stroke-width="1.2"/>
+        <text x="140" y="480" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Verified Drive state &amp; router</text>
+        <line x1="321" y1="476" x2="345" y2="476" stroke="#6d28d9" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+        <text x="353" y="480" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Drive upload &amp; manifest verify</text>
+        <line x1="539" y1="476" x2="563" y2="476" stroke="#1d4ed8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <text x="571" y="480" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Route A / B transfer path</text>
+        <line x1="732" y1="476" x2="756" y2="476" stroke="#52525b" stroke-width="1.1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <text x="764" y="480" fill="#52525b" font-size="9" font-family="'Geist', sans-serif">Staging fail / conflict path</text>
+
+      </svg>
+    </div>
+    <p class="caption">Task completion requires only local verification; Drive verification commits separately. Empty outputs end as empty. Route B falls back to Route A reusing the same pre-generated Drive ID.</p>
+  </div>
+</body>
+</html>

@@ -1,6 +1,6 @@
 # Campaign reference
 
-For installation, see the [quick start](../README.md). For service and telemetry tasks, see [Operate the controller](guides/operate.md).
+For installation, see the [quick start](../../README.md). For service and telemetry tasks, see [Operate the controller](../guides/operate.md).
 
 ## Declare a campaign
 
@@ -37,20 +37,20 @@ Never put credentials in declarations, bundles, arguments, environment variables
 | Field | Meaning |
 |---|---|
 | `campaign_id` | Durable identity of the declaration and experiment bundle |
-| `cluster` | SSH alias of the cluster for this campaign. A name that is not [configured](guides/clusters.md) fails. Default: the default cluster. |
+| `cluster` | SSH alias of the cluster for this campaign. A name that is not [configured](../guides/clusters.md) fails. Default: the default cluster. |
 | `bundle.path` | Existing directory on the controller host. Use an absolute path. Relative paths resolve against the controller's working directory. |
 | `bundle.exclude` | Extra patterns for file and directory names or relative paths. Default `[]`. |
 | `bundle.sha256` | Optional pin for the ordered inventory of paths, modes, sizes, and file digests |
 | `storage_bytes` | With `storage_locations`, reserve at least the bundle size. Maximum 2⁶³ − 1 bytes. |
 | `tasks` | 1 to 10000 tasks with unique `task_id` values |
-| `max_concurrent` | [Task slots](../CONTEXT.md#campaigns) of this campaign, 1 to 128. Default 4. |
+| `max_concurrent` | [Task slots](../../CONTEXT.md#campaigns) of this campaign, 1 to 128. Default 4. |
 | `max_attempts` | Attempts per task, including the first, 1 to 10 or 1 to 100 for a work pool. Default 2. |
 | `work_pool` | Whether tasks share a work list. Default `false`. |
 
 Acceptance freezes the local directory. Default exclusions include Git metadata, virtual environments, key files, `.env`, and Python caches.
 The remaining bundle must contain files, fit in 256 MiB, and contain no symlinks or hard links.
 See the [runner contract](runner-contract.md#1-declaration-fields) for managed inputs, checkpoints, and result storage.
-For a large external runtime, see the [allocation-local example](../examples/allocation-local-runtime/README.md).
+For a large external runtime, see the [allocation-local example](../../examples/allocation-local-runtime/README.md).
 
 ### Task fields
 
@@ -125,7 +125,7 @@ The model class binds the list. All GPUs in a job must match one option. Record 
 
 These estimates come from one measurement on one evening. The operator must measure again with `sbatch --test-only` for the intended request.
 
-![Slurm estimated different waits for one and four GPUs as the model choice and QOS changed.](assets/start-estimates.svg)
+![Slurm estimated different waits for one and four GPUs as the model choice and QOS changed.](../assets/start-estimates.svg)
 
 ## Share one work list between jobs
 
@@ -133,12 +133,12 @@ Set `work_pool` to `true` for interchangeable tasks. Omit dependencies.
 The project stores work, claims, and finished blocks in the shared writable `HPC_POOL_DIR`.
 Make blocks safe to repeat. Exit 75 to continue in another attempt. Exit 0 with required outputs only when the list is complete.
 
-![The first task to complete the shared list triggers cancellation of the other tasks.](assets/work-pool.svg)
+![The first task to complete the shared list triggers cancellation of the other tasks.](../assets/work-pool.svg)
 
 ## Backend settings
 
 `PATCH /api/v1/backend` replaces the supplied top-level keys in `$UNITY_HPC_DATA/controller/backend.json`.
-These are the settings of the default cluster. With `?cluster=NAME`, the request adds or changes [another cluster](guides/clusters.md), whose settings are in `clusters/NAME/backend.json`. Each cluster has its own values and limits.
+These are the settings of the default cluster. With `?cluster=NAME`, the request adds or changes [another cluster](../guides/clusters.md), whose settings are in `clusters/NAME/backend.json`. Each cluster has its own values and limits.
 Unknown keys fail validation. New means the controller freezes the value at acceptance.
 Live means a change can affect an existing campaign. Lower limits leave submitted jobs intact.
 An identifier starts with an ASCII letter or digit and can also contain dots, underscores, and hyphens.
@@ -147,7 +147,7 @@ An identifier starts with an ASCII letter or digit and can also contain dots, un
 |---|---|---|---|
 | `ssh_host` | `unity` | SSH alias, identifier up to 64 characters. For another cluster it is always the name of the cluster. | New |
 | `ssh_identity` | `""` | Single-line key path up to 512 characters. Empty uses telemetry identity or SSH config. | New |
-| `manual_login` | `false` | Boolean. Each login to the cluster needs a person. The controller uses only an [open login](guides/ssh-access.md#use-a-cluster-with-a-manual-login). | Live |
+| `manual_login` | `false` | Boolean. Each login to the cluster needs a person. The controller uses only an [open login](../guides/ssh-access.md#use-a-cluster-with-a-manual-login). | Live |
 | `account` | `""` | Slurm identifier required for probe and acceptance | New |
 | `remote_root` | `""` | Absolute owned directory without whitespace or parent traversal for fixed placement | New |
 | `storage_locations` | `[]` | Ordered [locations](managed-campaign-storage.md#placement-without-managed-storage). Empty with managed storage. | New |
@@ -176,10 +176,10 @@ An identifier starts with an ASCII letter or digit and can also contain dots, un
 | `retry_backoff_seconds` | 60 | 1 to 86400 for the initial delay | New |
 | `max_fetch_attempts` | 5 | 1 to 100 retrieval attempts | New |
 
-For another cluster, `allowed_partitions`, `cpu_partitions`, and `gpu_models` have no default. Its `managed_storage` has [two locations and no lease](guides/clusters.md#shared-models-datasets-and-containers). It does not accept `storage_index`, `automatic_scratch`, `automatic_reclaim`, or the idle delays.
+For another cluster, `allowed_partitions`, `cpu_partitions`, and `gpu_models` have no default. Its `managed_storage` has [two locations and no lease](../guides/clusters.md#shared-models-datasets-and-containers). It does not accept `storage_index`, `automatic_scratch`, `automatic_reclaim`, or the idle delays.
 Service overrides for the default cluster are `UNITY_ACCOUNT` for `account` and `UNITY_CONTROLLER_REMOTE_ROOT` for `remote_root`.
 Automatic scratch defaults missing `storage_index.reclaim_grace_hours` and `managed_storage.drive.retention_seconds` to zero.
-The [catalog](../ARCHITECTURE.md#catalog) refreshes every 15 minutes during work. A missing or stale catalog blocks only new submissions.
+The [catalog](../../ARCHITECTURE.md#catalog) refreshes every 15 minutes during work. A missing or stale catalog blocks only new submissions.
 
 ## Submit and retrieve
 
@@ -222,7 +222,7 @@ The controller never refuses a campaign because of the remaining hours. When a j
 2. If there are none, it gets a shorter time limit from at least five earlier runs of the same model class. If it reaches this limit, the next attempt has the declared limit and uses nothing of `max_attempts`. A lower limit that Slurm sets uses up attempts.
 3. Otherwise only this task stays `waiting`. Its `error` gives the missing hours and the time limits that fit now. The task starts by itself when enough hours are free.
 
-See [ADR 0024](adr/0024-fit-jobs-to-the-remaining-hours.md).
+See [ADR 0024](../../.superlinear/architecture/adr/0024-fit-jobs-to-the-remaining-hours.md).
 
 ## HTTP routes
 
@@ -249,7 +249,7 @@ Keep the service on loopback. The CLI uses `--url`, then `UNITY_CONTROLLER`, the
 | POST | `/api/v1/campaigns/{id}/close-uncertain` | Withdraw one uncertain attempt. Send `task_id`, `attempt`, `operator`, and `reason`. |
 | GET | `/api/v1/jobs` | Recorded job and task IDs |
 | GET | `/api/v1/results` | Managed attempts for `project_id` |
-| GET | `/api/v1/storage` | [Configured quota pools](guides/clusters.md#check-storage-quotas) and the default cluster's Storage index. Filter by `pool` or inspect an indexed `path`. |
+| GET | `/api/v1/storage` | [Configured quota pools](../guides/clusters.md#check-storage-quotas) and the default cluster's Storage index. Filter by `pool` or inspect an indexed `path`. |
 | GET, PATCH | `/api/v1/storage/policy` | Read or edit limits and cleanup delays |
 | POST | `/api/v1/storage/scan` | Request an owned-root scan |
 | POST | `/api/v1/storage/reclaim` | Preview snapshot removal. Show the plan and obtain approval before `apply: true`. |
@@ -272,7 +272,7 @@ Use `summary=true` on backend reads, probe, plan, or reclaim for counts in place
 
 ## Task and campaign states
 
-![A task returns to waiting when Slurm holds no job for it, when the controller withdraws an uncertain attempt, or after an infrastructure failure.](assets/task-states.svg)
+![A task returns to waiting when Slurm holds no job for it, when the controller withdraws an uncertain attempt, or after an infrastructure failure.](../assets/task-states.svg)
 
 | Task state | Meaning |
 |---|---|
@@ -345,7 +345,7 @@ Campaign detail, listings, and `hpc-campaign queue` show the campaign's `error`.
 | `scratch_lease:` | Confirm that the scratch lease covers the job before submission |
 | `admission:` | Admit a task, including recording submission intent |
 
-While a [manual login](guides/ssh-access.md#use-a-cluster-with-a-manual-login) is closed, the campaigns of that cluster wait and use up no attempt. The activity log records `cluster-login`.
+While a [manual login](../guides/ssh-access.md#use-a-cluster-with-a-manual-login) is closed, the campaigns of that cluster wait and use up no attempt. The activity log records `cluster-login`.
 When the controller cannot read one job, the other active tasks of the campaign still advance, and the campaign submits no new task until the error clears. When `scancel` fails, the cancel request stays recorded and the next pass sends it again.
 The activity log records changes as `campaign-error`. A new error replaces the previous one. Success at the same step clears it. Terminal campaigns retain unresolved errors.
 After an upload failure, `stage_backoff` reports `failures`, `reason`, and `next_try_at`. Delays double up to 600 seconds. A short lease alone adds no delay.
@@ -362,7 +362,7 @@ Stop the controller before changing local data. Under `$UNITY_HPC_DATA/controlle
 | `bundle-objects/` | Immutable file bytes by digest |
 | `campaigns/` | Each campaign's `results/`, `archives/`, `checkpoints/`, and any legacy source archives |
 
-A local archive can be the only copy. See [legacy archive import](guides/operate.md#import-and-retire-legacy-archives) before removal. Restart the controller after a journal restore.
+A local archive can be the only copy. See [legacy archive import](../guides/operate.md#import-and-retire-legacy-archives) before removal. Restart the controller after a journal restore.
 The same directory holds `backend-catalog.json`, `storage-index.db`, `events.jsonl`, and rebuildable `asset-verifications/`.
 
 ## Source reuse and delivery latency
@@ -370,5 +370,5 @@ The same directory holds `backend-catalog.json`, `storage-index.db`, `events.jso
 Under the selected remote root, `campaigns/<id>/source` links to `source-cache/<manifest-sha256>/source/`.
 The parent holds `.controller-source-manifest-sha256`. The lock is `source-cache/locks/<manifest-sha256>.lock`.
 Reuse trusts the read-only snapshot and marker without hashing every file again.
-The `source_staged` event reports the digest, path, cache result, and elapsed time. See [staging](../ARCHITECTURE.md#staging).
+The `source_staged` event reports the digest, path, cache result, and elapsed time. See [staging](../../ARCHITECTURE.md#staging).
 Use the [Storage index](managed-campaign-storage.md#storage-index) for space questions. Work only under owned roots. Never scan, change, or delete another user's files.
