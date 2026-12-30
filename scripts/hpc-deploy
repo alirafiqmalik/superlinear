@@ -21,7 +21,8 @@ NAME="$(date -u +%Y%m%dT%H%M%SZ)-$REVISION"
 mkdir -p "$RELEASES"
 rsync -a --delete \
   --exclude .git --exclude .temp --exclude .research_notes --exclude .pytest_cache \
-  --exclude __pycache__ --exclude .venv --exclude tests --exclude '*.pyc' \
+  --exclude __pycache__ --exclude .venv --exclude tests --exclude .tests \
+  --exclude .superlinear --exclude '*.pyc' \
   "$SOURCE/" "$RELEASES/$NAME/"
 PREVIOUS="$(readlink "$RELEASES/current" 2>/dev/null || true)"
 ln -sfn "$NAME" "$RELEASES/current.new"

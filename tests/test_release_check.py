@@ -78,6 +78,19 @@ def test_test_and_workflow_changes_do_not_require_bump(release_repo):
     assert "no shipped file changed" in result.stdout
 
 
+def test_internal_tests_and_superlinear_changes_do_not_require_bump(release_repo):
+    (release_repo / ".tests").mkdir()
+    (release_repo / ".tests/run.sh").write_text("#!/usr/bin/env bash\n")
+    (release_repo / ".superlinear").mkdir()
+    (release_repo / ".superlinear/INDEX.md").write_text("# Index\n")
+    _commit(release_repo)
+
+    result = _check(release_repo)
+
+    assert result.returncode == 0, result.stderr
+    assert "no shipped file changed" in result.stdout
+
+
 def test_shipped_change_with_both_versions_bumped_passes(release_repo):
     (release_repo / "lib/feature.py").write_text("changed\n")
     for manifest in MANIFESTS:

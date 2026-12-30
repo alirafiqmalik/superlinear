@@ -28,7 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 MANIFESTS = (".claude-plugin/plugin.json", ".codex-plugin/plugin.json")
 
-_IGNORED_DIRS = ("tests/", ".github/")
+_IGNORED_DIRS = ("tests/", ".tests/", ".superlinear/", ".github/")
 _IGNORED_FILES = {"scripts/release-check"}
 
 
