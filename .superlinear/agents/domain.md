@@ -4,9 +4,9 @@ How the engineering skills should consume this repo's domain documentation when 
 
 ## Before exploring, read these
 
-- **`CONTEXT.md`** at the repo root: the glossary, with the retired terms to avoid.
+- **`.superlinear/agents/CONTEXT.md`**: the glossary, with the retired terms to avoid.
 - **`.superlinear/architecture/adr/`**: read the ADRs that touch the area you're about to work in. ADR 0009 is the current contract; ADR 0031 defines the current documentation layout. ADRs 0003, 0004, 0005, and 0007 still govern telemetry collection and its archive. ADRs 0001, 0002, 0006, and 0008 described retired designs and were deleted; Git history has them.
-- **`ARCHITECTURE.md`**: ownership, execution flow, data stores, and limits.
+- **`.superlinear/architecture/ARCHITECTURE.md`**: ownership, execution flow, data stores, and limits.
 
 If a file does not exist, proceed silently. Do not suggest creating it upfront.
 

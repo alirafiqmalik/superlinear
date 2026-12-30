@@ -1,6 +1,6 @@
 # Contributing
 
-Read the [glossary](CONTEXT.md), [ownership table](ARCHITECTURE.md#ownership), and [campaign contract](.superlinear/architecture/adr/0009-headless-campaign-controller.md).
+Read the [glossary](.superlinear/agents/CONTEXT.md), [ownership table](.superlinear/architecture/ARCHITECTURE.md#ownership), and [campaign contract](.superlinear/architecture/adr/0009-headless-campaign-controller.md).
 Use the [module map](controller/README.md) to locate the code.
 Check the [verification requirements](AGENTS.md#before-a-change) before you edit it.
 

@@ -13,8 +13,8 @@
 | Write a project runner | [Runner contract](reference/runner-contract.md) |
 | Start a runtime inside a job | [Allocation-local runtime example](../examples/allocation-local-runtime/README.md) |
 | Interpret cluster measurements | [Unity capabilities and limits](research/unity-backend-capabilities.md) |
-| Look up a term | [Glossary](../CONTEXT.md) |
-| Trace a campaign or locate its data | [Architecture](../ARCHITECTURE.md) |
+| Look up a term | [Glossary](../.superlinear/agents/CONTEXT.md) |
+| Trace a campaign or locate its data | [Architecture](../.superlinear/architecture/ARCHITECTURE.md) |
 | Find the code for a behavior | [Controller module map](../controller/README.md) |
 | Check why a design changed | [Architecture decisions](../.superlinear/architecture/adr/) |
 | Test and propose a change | [Contributing](../CONTRIBUTING.md) |

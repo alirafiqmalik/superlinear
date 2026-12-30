@@ -1,7 +1,5 @@
 # Headless campaign architecture
 
-> Mirror of [`ARCHITECTURE.md`](../../ARCHITECTURE.md) — edit the canonical source outside `.superlinear/`.
-
 ## Ownership
 
 The [campaign contract](adr/0009-headless-campaign-controller.md) separates scientific decisions from cluster operations. Only the runner needs Unity-specific settings in a project.

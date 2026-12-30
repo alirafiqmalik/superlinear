@@ -5,7 +5,7 @@ The cluster in `backend.json` is the default cluster. A campaign that names no `
 
 ## Prepare the login
 
-1. Add an SSH alias for the cluster. The alias is the [name of the cluster](../../CONTEXT.md#cluster-and-telemetry) in declarations and settings.
+1. Add an SSH alias for the cluster. The alias is the [name of the cluster](../../.superlinear/agents/CONTEXT.md#cluster-and-telemetry) in declarations and settings.
 2. If the cluster asks for a password or a second factor, [open a login](ssh-access.md#use-a-cluster-with-a-manual-login).
 3. Create the workspace directory on the cluster. Its name must be `<alias>-controller-workspace`, because two clusters can share one file system.
 

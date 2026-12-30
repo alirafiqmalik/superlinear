@@ -2,8 +2,8 @@
 
 ## Read first
 
-- Use the [glossary](CONTEXT.md). Avoid the retired terms.
-- Read [architecture](ARCHITECTURE.md) and the [controller module map](controller/README.md).
+- Use the [glossary](.superlinear/agents/CONTEXT.md). Avoid the retired terms.
+- Read [architecture](.superlinear/architecture/ARCHITECTURE.md), the [internal index](.superlinear/INDEX.md), and the [controller module map](controller/README.md).
 - Follow [ADR 0009](.superlinear/architecture/adr/0009-headless-campaign-controller.md). The missing ADR numbers belong to deleted records of retired designs; Git history has them.
 - Check the [campaign reference](docs/reference/backend-campaigns.md) for declarations, routes, and recovery.
 - Respect the [Unity measurement limits](docs/research/unity-backend-capabilities.md). Leave unknowns unknown.

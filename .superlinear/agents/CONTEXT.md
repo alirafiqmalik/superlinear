@@ -1,7 +1,5 @@
 # Unity HPC glossary
 
-> Mirror of [`CONTEXT.md`](../../CONTEXT.md) — edit the canonical source outside `.superlinear/`.
-
 ## Campaigns
 
 **Campaign**<br>

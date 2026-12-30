@@ -43,7 +43,7 @@ Never put credentials in declarations, bundles, arguments, environment variables
 | `bundle.sha256` | Optional pin for the ordered inventory of paths, modes, sizes, and file digests |
 | `storage_bytes` | With `storage_locations`, reserve at least the bundle size. Maximum 2⁶³ − 1 bytes. |
 | `tasks` | 1 to 10000 tasks with unique `task_id` values |
-| `max_concurrent` | [Task slots](../../CONTEXT.md#campaigns) of this campaign, 1 to 128. Default 4. |
+| `max_concurrent` | [Task slots](../../.superlinear/agents/CONTEXT.md#campaigns) of this campaign, 1 to 128. Default 4. |
 | `max_attempts` | Attempts per task, including the first, 1 to 10 or 1 to 100 for a work pool. Default 2. |
 | `work_pool` | Whether tasks share a work list. Default `false`. |
 
@@ -179,7 +179,7 @@ An identifier starts with an ASCII letter or digit and can also contain dots, un
 For another cluster, `allowed_partitions`, `cpu_partitions`, and `gpu_models` have no default. Its `managed_storage` has [two locations and no lease](../guides/clusters.md#shared-models-datasets-and-containers). It does not accept `storage_index`, `automatic_scratch`, `automatic_reclaim`, or the idle delays.
 Service overrides for the default cluster are `UNITY_ACCOUNT` for `account` and `UNITY_CONTROLLER_REMOTE_ROOT` for `remote_root`.
 Automatic scratch defaults missing `storage_index.reclaim_grace_hours` and `managed_storage.drive.retention_seconds` to zero.
-The [catalog](../../ARCHITECTURE.md#catalog) refreshes every 15 minutes during work. A missing or stale catalog blocks only new submissions.
+The [catalog](../../.superlinear/architecture/ARCHITECTURE.md#catalog) refreshes every 15 minutes during work. A missing or stale catalog blocks only new submissions.
 
 ## Submit and retrieve
 
@@ -370,5 +370,5 @@ The same directory holds `backend-catalog.json`, `storage-index.db`, `events.jso
 Under the selected remote root, `campaigns/<id>/source` links to `source-cache/<manifest-sha256>/source/`.
 The parent holds `.controller-source-manifest-sha256`. The lock is `source-cache/locks/<manifest-sha256>.lock`.
 Reuse trusts the read-only snapshot and marker without hashing every file again.
-The `source_staged` event reports the digest, path, cache result, and elapsed time. See [staging](../../ARCHITECTURE.md#staging).
+The `source_staged` event reports the digest, path, cache result, and elapsed time. See [staging](../../.superlinear/architecture/ARCHITECTURE.md#staging).
 Use the [Storage index](managed-campaign-storage.md#storage-index) for space questions. Work only under owned roots. Never scan, change, or delete another user's files.

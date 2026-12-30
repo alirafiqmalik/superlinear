@@ -1,6 +1,6 @@
 """Every copy in .superlinear/ and .tests/ agrees with its source, so an edit to only one of the two fails here.
 
-The sources are the root guides, controller/README.md, skills/, .claude/skills/, and tests/.
+The sources are controller/README.md, skills/, .claude/skills/, and tests/.
 """
 
 import os
@@ -19,9 +19,6 @@ def _mirrors():
     """Each mirror document in .superlinear/ and its source, as paths from the repository root."""
     verification = ".superlinear/workflows/verification"
     return {
-        ".superlinear/agents/AGENTS.md": "AGENTS.md",
-        ".superlinear/agents/CONTEXT.md": "CONTEXT.md",
-        ".superlinear/architecture/ARCHITECTURE.md": "ARCHITECTURE.md",
         ".superlinear/architecture/controller-modules.md": "controller/README.md",
         **{f".superlinear/workflows/plugin-skills/{skill.parent.name}.md": f"skills/{skill.parent.name}/SKILL.md"
            for skill in ROOT.glob("skills/*/SKILL.md")},

@@ -15,7 +15,7 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
 CODE_DIRS = ("lib", "scripts", "tests", "controller", "cluster-intel")
 DOC_DIRS = ("skills", "docs", ".superlinear")
-ROOT_DOCS = ("README.md", "AGENTS.md", "ARCHITECTURE.md", "CONTEXT.md")
+ROOT_DOCS = ("README.md", "AGENTS.md", "CONTRIBUTING.md")
 BANNED = ("pi_taqi_umass_edu", "ahmalik", "autoresearch")
 
 EXCLUDED = {Path(__file__).name}

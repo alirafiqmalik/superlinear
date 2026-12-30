@@ -4,7 +4,7 @@ Single lookup index for agent-facing rules, internal architecture, ADRs, workflo
 
 - **End-user docs:** [`../docs/README.md`](../docs/README.md) (quickstart, guides, reference contracts, research, figures)
 - **Verification & tests:** [`../.tests/INDEX.md`](../.tests/INDEX.md) (`.tests/run.sh`, unit/integration suite, live journeys, TLC formal checks)
-- **Setup & config files** remain outside `.superlinear/` (`.claude-plugin/`, `.codex-plugin/`, `.github/`, `scripts/`, `skills/`, `.claude/skills/`, `README.md`, `CONTRIBUTING.md`).
+- **Setup & config files** remain outside `.superlinear/` (`.claude-plugin/`, `.codex-plugin/`, `.github/`, `scripts/`, `skills/`, `.claude/skills/`, `AGENTS.md`, `README.md`, `CONTRIBUTING.md`). Root `AGENTS.md` stays at the repository root for coding-agent harness auto-discovery.
 
 ## Directory layout
 
@@ -12,13 +12,12 @@ Single lookup index for agent-facing rules, internal architecture, ADRs, workflo
 .superlinear/
 ├── INDEX.md                              # This master lookup index
 ├── agents/                               # Contributor-agent rules, glossary & tracker conventions
-│   ├── AGENTS.md                         # Mirror of root AGENTS.md
-│   ├── CONTEXT.md                        # Mirror of root CONTEXT.md (glossary & retired terms)
+│   ├── CONTEXT.md                        # Canonical glossary & retired terms
 │   ├── domain.md                         # Canonical domain-doc consumption & ADR rules
 │   ├── issue-tracker.md                  # Canonical GitHub Issues & blocking-edge conventions
 │   └── triage-labels.md                  # Canonical triage label vocabulary
 ├── architecture/                         # Internal architecture, module map & ADRs
-│   ├── ARCHITECTURE.md                   # Mirror of root ARCHITECTURE.md
+│   ├── ARCHITECTURE.md                   # Canonical internal architecture
 │   ├── controller-modules.md             # Mirror of controller/README.md
 │   └── adr/                              # Canonical Architecture Decision Records (0003–0031)
 ├── workflows/                            # Human-reviewable Markdown mirrors of skill workflows
@@ -58,7 +57,7 @@ Single lookup index for agent-facing rules, internal architecture, ADRs, workflo
 | Need to understand… | Read | Diagram |
 |---|---|---|
 | Terminology & retired words | [`agents/CONTEXT.md`](agents/CONTEXT.md) | — |
-| Non-negotiable controller rules | [`agents/AGENTS.md`](agents/AGENTS.md) | [`worker-pass-and-locking.html`](diagrams/workflows/worker-pass-and-locking.html) |
+| Non-negotiable controller rules | [`AGENTS.md`](../AGENTS.md) | [`worker-pass-and-locking.html`](diagrams/workflows/worker-pass-and-locking.html) |
 | Overall system ownership & components | [`architecture/ARCHITECTURE.md`](architecture/ARCHITECTURE.md) | [`system-architecture.html`](diagrams/architecture/system-architecture.html) |
 | Which Python module owns a behavior | [`architecture/controller-modules.md`](architecture/controller-modules.md) | — |
 | Multi-cluster Lanes & manual logins | [ADR 0023](architecture/adr/0023-one-lane-for-each-cluster.md), [ADR 0026](architecture/adr/0026-managed-storage-on-each-cluster.md) | [`multi-cluster-lanes.html`](diagrams/architecture/multi-cluster-lanes.html) |

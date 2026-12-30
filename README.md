@@ -95,6 +95,6 @@ If your host already supplies `unity-hpc`, use the same name in Claude's user co
 
 - [Documentation index](docs/README.md) and [controller module map](controller/README.md)
 - [Campaign settings and HTTP routes](docs/reference/backend-campaigns.md) and [runner contract](docs/reference/runner-contract.md)
-- [Controller data](ARCHITECTURE.md#data) and [managed campaign storage](docs/reference/managed-campaign-storage.md)
+- [Controller data](.superlinear/architecture/ARCHITECTURE.md#data) and [managed campaign storage](docs/reference/managed-campaign-storage.md)
 - [Unity measurements and their limits](docs/research/unity-backend-capabilities.md)
 - [Contributing](CONTRIBUTING.md) and [MIT license](LICENSE)
